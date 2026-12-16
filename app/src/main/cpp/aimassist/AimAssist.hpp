@@ -193,9 +193,16 @@ struct Settings {
   float killauraAimTremor = 0.02f;
   bool killauraWallCheck = true;
   bool killauraPauseInGui = true;
-  int killauraRotationMode = 0; // Persistent visible camera controller.
+  int killauraRotationMode = 2; // 0 None, 1 Normal, 2 Flick, 3 Legit
   float killauraRotationSpeed = 720.0f;
   bool killauraAttackTargetPurpose = false;
+  // Packetless rotation: the only aim that reaches the server is the view
+  // committed once per 20 Hz tick. No PlayerAuthInput rotation field is
+  // rewritten, so body/head/interact/camera rotation stay internally
+  // consistent (no silent-aim desync fingerprint). The committed angle is
+  // produced by a delayed 2nd-order visuomotor model with human tremor and a
+  // wandering aim point, so the trajectory matches human motor statistics.
+  bool killauraPacketless = true;
 
   // ------------------------------------------------------------
   // Only crit
@@ -326,9 +333,12 @@ public:
   // PlayerAuthInput packet hook. Returns true when the Killaura script path
   // owns this packet (so the generic silent-aim path must not touch it).
   bool handleKillauraPacket(void *packet);
-  // Tick input handling; camera rotation remains visible between ticks.
+  // Server-side rotation commit for one LocalPlayer::normalTick. This is the
+  // native equivalent of ProtoHax rotationScheduler: the tick (travel, sprint,
+  // packet) runs on the aim angle, then the real camera angle is restored.
   void prepareKillauraTick(void *player);
   void processKillauraAttack();
+  void finishKillauraTick(void *player);
   void setRotationPatternPath(const std::string &path);
   void setTouchActive(bool active);
   void notifyCameraLook();
@@ -382,6 +392,13 @@ private:
     float leadSec = 0.0f;
   };
 
+  // One delayed desired-aim sample for the visuomotor latency buffer.
+  struct HlSample {
+    int64_t t = 0;
+    float yaw = 0.0f;
+    float pitch = 0.0f;
+  };
+
   AimAssist() = default;
 
   bool isActive(const Settings &settings) const;
@@ -417,6 +434,14 @@ private:
   // distribution does not settle into a reusable pattern.
   Vec3 kaGenerateHitPoint(void *actor, const Aabb &box, bool perHit);
   void kaReset();
+  // Packetless human rotation model. Tick advances the committed view once
+  // per 20 Hz server tick; nothing is written into packet rotation fields.
+  void kaHumanReset(void *actor, int64_t now);
+  void kaHumanTick(void *player, const Settings &settings, int64_t now);
+  // Packet hook for packetless mode: validates the committed ray and queues
+  // the hit without touching any rotation field in the packet.
+  bool kaPacketlessHandle(void *packet, const Settings &settings);
+  float gaussRand();
   void applySmoothRotationInternal(float targetYaw, float targetPitch,
                                    float dt, const Settings &settings);
   void clearTarget();
@@ -582,8 +607,8 @@ private:
   int m_kaSprintResetTicks = 0;
   int64_t m_kaSprintPacketSuppressUntil = 0;
   int64_t m_kaSprintRestoreUntil = 0;
-  float m_kaYawVelocity = 0.0f;
-  float m_kaPitchVelocity = 0.0f;
+  bool m_kaTickRotationSaved = false;
+  ViewAngles m_kaTickSavedRotation{};
   bool m_kaTickSprintCaptured = false;
   bool m_kaTickSprintWas = false;
   bool m_kaTickSprintRestorePending = false;
@@ -668,6 +693,34 @@ private:
   int64_t m_kaLastCritSampleMs = 0;
   int64_t m_kaLastTickMs = 0;
   int64_t m_kaLastPacketMs = 0;
+
+  // ---- Packetless human visuomotor model ----
+  bool m_hlInit = false;
+  float m_hlYaw = 0.0f;
+  float m_hlPitch = 0.0f;
+  float m_hlVelYaw = 0.0f;
+  float m_hlVelPitch = 0.0f;
+  void *m_hlActor = nullptr;
+  int64_t m_hlLastTickMs = 0;
+  int64_t m_hlReactUntil = 0;
+  int64_t m_hlNextReinitMs = 0;
+  float m_hlLatencyMs = 120.0f;
+  float m_hlWn = 13.0f;
+  float m_hlZeta = 0.9f;
+  float m_hlAimBiasYaw = 0.0f;
+  float m_hlAimBiasPitch = 0.0f;
+  int64_t m_hlNextAimBiasMs = 0;
+  float m_hlTremFreq0 = 9.5f;
+  float m_hlTremFreq1 = 11.7f;
+  float m_hlTremFreq2 = 6.3f;
+  float m_hlTremAmpYaw = 0.07f;
+  float m_hlTremAmpPitch = 0.05f;
+  // Exact angle committed to the view for the current tick (includes tremor).
+  // The packet is serialised from this angle, so the attack ray must use it.
+  float m_hlEmitYaw = 0.0f;
+  float m_hlEmitPitch = 0.0f;
+  bool m_hlEmitValid = false;
+  std::deque<HlSample> m_hlSamples;
 
   // Сетевое формирование: бюджет поворота на тик 20 Гц.
   float m_tickAccumYaw = 0.0f;

@@ -34,9 +34,9 @@ jobs:
       - name: Build unsigned APK for local signing
         run: |
           set -o pipefail
-          VERSION_CODE=$((61464352 + GITHUB_RUN_NUMBER))
+          VERSION_CODE=61470001
           sh gradlew :app:assembleDebug -PunsignedDebug -PdisableCrashlyticsUpload \
-            -PapkVersionCode="$VERSION_CODE" -PapkVersionName="visible-rotation-${GITHUB_SHA::8}" \
+            -PapkVersionCode="$VERSION_CODE" -PapkVersionName="packetless-${GITHUB_SHA::8}" \
             --no-daemon --max-workers=2 --stacktrace 2>&1 | tee build-debug.log
       - name: Validate APK and bundle verification tool
         run: |
