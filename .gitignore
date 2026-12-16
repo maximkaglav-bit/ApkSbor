@@ -99,3 +99,7 @@ commit_msg.txt
 !/app/src/main/cpp/worldtools/vendor/zstd/build/
 
 !keystore/levimc-debug.jks
+
+# Android libHttpClient uses only these OpenSSL headers.
+/app/src/main/cpp/libHttpClient/External/openssl/*
+!/app/src/main/cpp/libHttpClient/External/openssl/include/
