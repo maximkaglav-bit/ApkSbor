@@ -1,0 +1,75 @@
+name: Build visible rotation APK
+
+on:
+  push:
+    branches: ['build/visible-rotation-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android toolchain
+        run: |
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Validate release resources
+        run: python3 scripts/validate_release_content.py
+      - name: Build unsigned APK for local signing
+        run: |
+          set -o pipefail
+          VERSION_CODE=$((61464352 + GITHUB_RUN_NUMBER))
+          sh gradlew :app:assembleDebug -PunsignedDebug -PdisableCrashlyticsUpload \
+            -PapkVersionCode="$VERSION_CODE" -PapkVersionName="visible-rotation-${GITHUB_SHA::8}" \
+            --no-daemon --max-workers=2 --stacktrace 2>&1 | tee build-debug.log
+      - name: Validate APK and bundle verification tool
+        run: |
+          set -euo pipefail
+          mkdir -p apk-result
+          APK=$(find app/build/outputs/apk/debug -maxdepth 1 -name '*-unsigned.apk' -print -quit)
+          test -n "$APK"
+          cp "$APK" apk-result/LeviLauncher-visible-rotation-unsigned.apk
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$APK" > apk-result/manifest.txt
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 -v 4 "$APK" > apk-result/alignment.txt
+          cp "$ANDROID_HOME/build-tools/36.0.0/lib/apksigner.jar" apk-result/apksigner.jar
+          python3 - <<'PY'
+          import re, zipfile
+          from pathlib import Path
+          line = Path('apk-result/manifest.txt').read_text().splitlines()[0]
+          assert "name='org.levimc.launcher'" in line, line
+          version = int(re.search(r"versionCode='(\d+)'", line).group(1))
+          assert version > 61464352, version
+          with zipfile.ZipFile('apk-result/LeviLauncher-visible-rotation-unsigned.apk') as z:
+              assert 'lib/arm64-v8a/libaimassist.so' in z.namelist()
+              assert z.testzip() is None
+          print(line)
+          PY
+          sha256sum apk-result/LeviLauncher-visible-rotation-unsigned.apk | tee apk-result/unsigned-sha256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: visible-rotation-unsigned
+          path: apk-result/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Save build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build-debug.log
+          if-no-files-found: ignore
+          retention-days: 7
