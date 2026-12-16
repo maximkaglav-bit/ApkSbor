@@ -193,7 +193,7 @@ struct Settings {
   float killauraAimTremor = 0.02f;
   bool killauraWallCheck = true;
   bool killauraPauseInGui = true;
-  int killauraRotationMode = 0; // Persistent visible camera controller.
+  int killauraRotationMode = 2; // 0 None, 1 Normal, 2 Flick, 3 Legit
   float killauraRotationSpeed = 720.0f;
   bool killauraAttackTargetPurpose = false;
 
@@ -326,9 +326,12 @@ public:
   // PlayerAuthInput packet hook. Returns true when the Killaura script path
   // owns this packet (so the generic silent-aim path must not touch it).
   bool handleKillauraPacket(void *packet);
-  // Tick input handling; camera rotation remains visible between ticks.
+  // Server-side rotation commit for one LocalPlayer::normalTick. This is the
+  // native equivalent of ProtoHax rotationScheduler: the tick (travel, sprint,
+  // packet) runs on the aim angle, then the real camera angle is restored.
   void prepareKillauraTick(void *player);
   void processKillauraAttack();
+  void finishKillauraTick(void *player);
   void setRotationPatternPath(const std::string &path);
   void setTouchActive(bool active);
   void notifyCameraLook();
@@ -417,6 +420,16 @@ private:
   // distribution does not settle into a reusable pattern.
   Vec3 kaGenerateHitPoint(void *actor, const Aabb &box, bool perHit);
   void kaReset();
+  // Humanized visible (packetless) killaura rotation: steers the real view
+  // toward the humanized aim point with a delayed, acceleration-limited
+  // visuomotor model written straight to the view component. No packet
+  // rotation rewriting, no applyTurnDelta, no silent commit/restore.
+  void kaHumanReset();
+  void kaHumanStep(float dt, const Settings &settings, void *player,
+                   void *target, float targetYaw, float targetPitch);
+  void kaHlStartSaccade(float errYaw, float errPitch, float ampScale,
+                        bool corrective);
+  float kaHlProfile(float u) const;
   void applySmoothRotationInternal(float targetYaw, float targetPitch,
                                    float dt, const Settings &settings);
   void clearTarget();
@@ -582,8 +595,8 @@ private:
   int m_kaSprintResetTicks = 0;
   int64_t m_kaSprintPacketSuppressUntil = 0;
   int64_t m_kaSprintRestoreUntil = 0;
-  float m_kaYawVelocity = 0.0f;
-  float m_kaPitchVelocity = 0.0f;
+  bool m_kaTickRotationSaved = false;
+  ViewAngles m_kaTickSavedRotation{};
   bool m_kaTickSprintCaptured = false;
   bool m_kaTickSprintWas = false;
   bool m_kaTickSprintRestorePending = false;
@@ -596,6 +609,7 @@ private:
     int64_t atMs = 0;
     int delayTicks = 0;
     bool crit = false;
+    bool whiff = false;
   };
   KaAttackRequest m_kaAttackRequest;
   std::mutex m_kaAttackMutex;
@@ -621,6 +635,123 @@ private:
   bool m_kaPoseInit = false;
   bool m_kaHeadInit = false;
   int64_t m_kaPoseAtMs = 0;
+  // ---- Humanized visible killaura rotation (oculomotor model) ----
+  struct KaHlSample {
+    int64_t t = 0;
+    float yaw = 0.0f;
+    float pitch = 0.0f;
+  };
+  std::deque<KaHlSample> m_kaHlTargetHist;
+  bool m_kaHlInit = false;
+  void *m_kaHlActor = nullptr;
+  int m_kaHlState = 0; // 0 react, 1 saccade, 2 settle, 3 pursuit, 4 pause
+  int64_t m_kaHlStateUntil = 0;
+  int64_t m_kaHlReactUntil = 0;
+  int64_t m_kaHlPauseUntil = 0;
+  int64_t m_kaHlNextPauseAt = 0;
+  int64_t m_kaHlLastMs = 0;
+  int64_t m_kaHlEngageStart = 0;
+  float m_kaHlEngageSec = 0.0f;
+  float m_kaHlYaw = 0.0f;
+  float m_kaHlPitch = 0.0f;
+  float m_kaHlYawVel = 0.0f;
+  float m_kaHlPitchVel = 0.0f;
+  float m_kaHlMicroYaw = 0.0f;
+  float m_kaHlMicroPitch = 0.0f;
+  int64_t m_kaHlSacStart = 0;
+  float m_kaHlSacDur = 0.06f;
+  float m_kaHlSacPeak = 400.0f;
+  float m_kaHlSacArea = 0.42f;
+  float m_kaHlSacDirYaw = 1.0f;
+  float m_kaHlSacDirPitch = 0.0f;
+  float m_kaHlSacCurve = 0.0f;
+  float m_kaHlSacAmp = 0.0f;
+  float m_kaHlSacStartErrYaw = 0.0f;
+  float m_kaHlSacStartErrPitch = 0.0f;
+  float m_kaHlD0 = 0.022f;
+  float m_kaHlKD = 0.0023f;
+  float m_kaHlPeakCap = 1100.0f;
+  float m_kaHlPursuitGain = 0.85f;
+  float m_kaHlPredLead = 0.10f;
+  float m_kaHlLatencyS = 0.06f;
+  float m_kaHlCatchThresh = 3.5f;
+  float m_kaHlSettleThresh = 1.2f;
+  float m_kaHlOvershootProb = 0.20f;
+  float m_kaHlOvershootAmp = 0.07f;
+  float m_kaHlArcScale = 0.10f;
+  float m_kaHlTremorScale = 1.0f;
+  float m_kaHlDriftScale = 1.0f;
+  float m_kaHlMicroScale = 1.0f;
+  float m_kaHlAdapt = 1.0f;
+  float m_kaHlTgtVelYaw = 0.0f;
+  float m_kaHlTgtVelPitch = 0.0f;
+  float m_kaHlDriftYaw = 0.0f;
+  float m_kaHlDriftPitch = 0.0f;
+  float m_kaHlTremYaw = 0.0f;
+  float m_kaHlTremPitch = 0.0f;
+  float m_kaHlJitYaw = 0.0f;
+  float m_kaHlJitPitch = 0.0f;
+  int64_t m_kaHlNextMicroAt = 0;
+  int m_kaHlMicroLeft = 0;
+  int64_t m_kaHlNextReinit = 0;
+  // Exact rotation of the most recent outgoing PlayerAuthInput packet. The
+  // attack hit vector is rebuilt on this ray at execution time so the server
+  // never sees a hit that is off the rotation it received.
+  std::atomic<float> m_kaSentYaw{0.0f};
+  std::atomic<float> m_kaSentPitch{0.0f};
+  std::atomic<int64_t> m_kaSentAt{0};
+  // Rotation of the packet before the last one: valid for the whole tick even
+  // if the server processes the attack before the newest auth input.
+  std::atomic<float> m_kaPrevSentYaw{0.0f};
+  std::atomic<float> m_kaPrevSentPitch{0.0f};
+  std::atomic<int64_t> m_kaPrevSentAt{0};
+  // ---- Human PvP behavior layer ----
+  float m_humEnergy = 1.0f;
+  float m_humWarmup = 0.0f;
+  float m_humStress = 0.0f;
+  int64_t m_humLastCombatMs = 0;
+  float m_humClickKickYaw = 0.0f;
+  float m_humClickKickPitch = 0.0f;
+  float m_humSlipYaw = 0.0f;
+  float m_humSlipPitch = 0.0f;
+  float m_humWanderYaw = 0.0f;
+  float m_humWanderPitch = 0.0f;
+  float m_humPostureYaw = 0.0f;
+  float m_humPosturePitch = 0.0f;
+  float m_humPredErrYaw = 0.0f;
+  float m_humPredErrPitch = 0.0f;
+  float m_humAimBiasYaw = 0.0f;
+  float m_humAimBiasPitch = 0.0f;
+  int64_t m_humNextAimBiasAt = 0;
+  float m_humTremHzY = 0.0f;
+  float m_humTremHzP = 0.0f;
+  float m_humTremPhY = 0.0f;
+  float m_humTremPhP = 0.0f;
+  float m_humTremAmpY = 0.0f;
+  float m_humTremAmpP = 0.0f;
+  float m_humMouseStep = 0.0f;
+  float m_humPrevVelYaw = 0.0f;
+  float m_humPrevVelPitch = 0.0f;
+  int64_t m_humRevUntil = 0;
+  int64_t m_humNextFixAt = 0;
+  bool m_humGroundValid = false;
+  bool m_humPrevOnGround = true;
+  float m_humLandKickYaw = 0.0f;
+  float m_humLandKickPitch = 0.0f;
+  int m_humConsecutiveCrits = 0;
+  int64_t m_humNextJumpTryAt = 0;
+  int64_t m_humNextSlipAt = 0;
+  int64_t m_humNextBlinkAt = 0;
+  int64_t m_humBlinkUntil = 0;
+  float m_humOwnSwayYaw = 0.0f;
+  float m_humOwnSwayPitch = 0.0f;
+  float m_humPrevX = 0.0f;
+  float m_humPrevZ = 0.0f;
+  bool m_humPrevValid = false;
+  float m_humSpeed = 0.0f;
+  int m_humBurstLeft = 0;
+  int64_t m_humBurstUntil = 0;
+  float m_humBurstIntervalMs = 0.0f;
   float m_kaTurnDegPerSec = 1500.0f;
   float m_kaWanderAmpYaw = 1.5f;
   float m_kaWanderAmpPitch = 1.0f;
