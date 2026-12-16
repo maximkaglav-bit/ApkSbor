@@ -107,7 +107,7 @@ int64_t steadyMsNow() {
 }
 
 void *playerAuthInputWriteDetour(void *packet, void *a1, void *a2, void *a3) {
-  // Killaura validates vanilla look angles and suppresses generic silent aim.
+  // Killaura owns the whole packet when active: exact script spoof + attack.
   const bool killauraHandled =
       packet && AimAssist::instance().handleKillauraPacket(packet);
   const bool silentRaw = g_silentAimActive.load(std::memory_order_relaxed);
@@ -1445,7 +1445,9 @@ void applySwingStyle(void *actor) {
 void normalTickDetour(void *actor) {
   const bool isLocal =
       actor && actor == g_localPlayer.load(std::memory_order_relaxed);
-  // Apply tick input state; visible camera angles are never restored.
+  // Commit the Killaura aim before travel/collision, like ProtoHax's
+  // rotationScheduler commit at the end of input_tick. The camera angle is
+  // restored right after normalTick, so the player's view does not move.
   if (isLocal) {
     AimAssist::instance().prepareKillauraTick(actor);
   }
@@ -1453,7 +1455,12 @@ void normalTickDetour(void *actor) {
     g_normalTickOriginal(actor);
   }
   if (isLocal) {
+    // Killaura20 calls interactEntity from the player_auth_input handler,
+    // while the scheduler rotation is still committed. Our queued hit must
+    // therefore run before finishKillauraTick restores the camera, otherwise
+    // GameMode::attack serialises the real (looking-away) rotation.
     AimAssist::instance().processKillauraAttack();
+    AimAssist::instance().finishKillauraTick(actor);
   }
   static uint64_t s_tickCalls = 0;
   const uint64_t tickCall = ++s_tickCalls;
@@ -2184,6 +2191,45 @@ bool ClientBridge::attackActor(void *actor, const Vec3 &hitPoint) {
                       static_cast<unsigned>(stateAfter));
     }
   }
+  return true;
+}
+
+bool ClientBridge::swingHand() {
+  void *swingPlayer = g_localPlayer.load(std::memory_order_relaxed);
+  if (!swingPlayer) return false;
+  uintptr_t swingVtable = 0;
+  if (!safeRead(reinterpret_cast<uintptr_t>(swingPlayer), swingVtable) ||
+      !isPlausiblePointer(swingVtable)) {
+    return false;
+  }
+  const uintptr_t gameBase = mem::gameBase(
+      reinterpret_cast<const void *>(swingVtable));
+  if (gameBase == 0) return false;
+  const uintptr_t p = reinterpret_cast<uintptr_t>(swingPlayer);
+  constexpr int kAttackSwingSource = 2;
+  using SwingFn = int (*)(void *, int, int);
+  const uintptr_t swingFn = gameBase + offsets::kPlayerSwingFnFileOffset;
+  int32_t counterAfter = 0;
+  uint16_t stateAfter = 0;
+  int started = reinterpret_cast<SwingFn>(swingFn)(swingPlayer, 0, 0);
+  safeRead(p + offsets::kPlayerSwingTicks, counterAfter);
+  safeRead(p + offsets::kPlayerSwingState, stateAfter);
+  if (started <= 0 || (stateAfter & 0x100u) == 0) {
+    started = reinterpret_cast<SwingFn>(swingFn)(swingPlayer, 0,
+                                                 kAttackSwingSource);
+    safeRead(p + offsets::kPlayerSwingTicks, counterAfter);
+    safeRead(p + offsets::kPlayerSwingState, stateAfter);
+  }
+  if (started <= 0 || (stateAfter & 0x100u) == 0) {
+    safeWrite(p + offsets::kPlayerSwingTicks, static_cast<int32_t>(-1));
+    safeWrite(p + offsets::kPlayerSwingState,
+              static_cast<uint16_t>(0x100u | kAttackSwingSource));
+    safeWrite(p + offsets::kPlayerSwingTime, 0.0f);
+    safeWrite(p + offsets::kPlayerSwingTimePrev, 0.0f);
+  }
+  g_lastSwingTick.store(g_tickCount.load(std::memory_order_relaxed),
+                        std::memory_order_relaxed);
+  g_swingTriggers.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
