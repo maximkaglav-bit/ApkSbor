@@ -11,6 +11,9 @@ public class ModIconHelper {
             case ModIds.TOGGLE_HUD -> R.drawable.ic_toggle_hud_normal;
             case ModIds.AUTO_SPRINT -> R.drawable.ic_sprint_normal;
             case ModIds.SPEED -> R.drawable.ic_speed_normal;
+            case ModIds.FLY -> R.drawable.ic_fly_normal;
+            case ModIds.STEP -> R.drawable.ic_step_normal;
+            case ModIds.BLOCK_FLY -> R.drawable.ic_blockfly_normal;
             case ModIds.AIM_ASSIST -> R.drawable.ic_aimassist_normal;
             case ModIds.ESP -> R.drawable.ic_esp_normal;
             case ModIds.TRIGGER_BOT -> R.drawable.ic_trigger_bot_normal;

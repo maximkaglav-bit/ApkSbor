@@ -14,24 +14,14 @@ public class InbuiltModManager {
     private static final String PREFS_NAME = "inbuilt_mods_prefs";
     private static final String KEY_AUTOSPRINT_KEY = "autosprint_key";
     private static final String KEY_SPEED_MULTIPLIER = "speed_multiplier";
-    private static final String KEY_SPEED_S1_ENABLED = "speed_s1_enabled";
+    private static final String KEY_FLY_MODE = "fly_mode";
+    private static final String KEY_FLY_SPEED = "fly_speed";
+    private static final String KEY_FLY_VERTICAL = "fly_vertical_speed";
+    private static final String KEY_FLY_GLIDE = "fly_glide_speed";
+    private static final String KEY_STEP_HEIGHT = "step_height";
+    private static final String KEY_BLOCK_FLY_DELAY = "blockfly_delay";
+    private static final String KEY_BLOCK_FLY_BEHIND = "blockfly_behind";
     private static final String KEY_SPEED_MODE = "speed_mode";
-    private static final String KEY_SPEED_MOTION_BOOST = "speed_motion_boost";
-    private static final String KEY_SPEED_MAX_SPEED = "speed_max_speed";
-    private static final String KEY_SPEED_GAP_MAX = "speed_gap_max";
-    private static final String KEY_SPEED_RESET_INTERVAL = "speed_reset_interval";
-    private static final String KEY_SPEED_MAX_RESET_TICKS = "speed_max_reset_ticks";
-    private static final String KEY_SPEED_HOP_ENABLED = "speed_hop_enabled";
-    private static final String KEY_SPEED_HOP_HEIGHT = "speed_hop_height";
-    private static final String KEY_SPEED_HOP_HEIGHT_EXACT = "speed_hop_height_exact";
-    private static final String KEY_SPEED_HOP_INTERVAL = "speed_hop_interval";
-    private static final String KEY_SPEED_MASK_Y = "speed_mask_y";
-    private static final String KEY_SPEED_PHANTOM_HOLD = "speed_phantom_hold";
-    private static final String KEY_SPEED_FAKE_JUMP_TICKS = "speed_fake_jump_ticks";
-    private static final String KEY_SPEED_CANCEL_CORRECTIONS = "speed_cancel_corrections";
-    private static final String KEY_SPEED_PAUSE_ON_FALL = "speed_pause_on_fall";
-    private static final String KEY_SPEED_PAUSE_IF_SNEAKING = "speed_pause_if_sneaking";
-    private static final String KEY_SPEED_PAUSE_IF_NOT_MOVING = "speed_pause_if_not_moving";
     private static final String KEY_SPEED_AUTO_SPRINT = "speed_auto_sprint";
     private static final String KEY_SPEED_DEBUG = "speed_debug";
     private static final String KEY_AIM_ASSIST_RANGE = "aim_assist_range";
@@ -163,25 +153,15 @@ public class InbuiltModManager {
     private static final int DEFAULT_ZOOM_LEVEL = 10;
     private static final int DEFAULT_ZOOM_TRANSITION_DURATION = 150;
     private static final int DEFAULT_CURSOR_SENSITIVITY = 120;
-    private static final int DEFAULT_SPEED_MULTIPLIER = 200;
-    private static final boolean DEFAULT_SPEED_S1_ENABLED = true;
+    private static final int DEFAULT_SPEED_MULTIPLIER = 125;
+    private static final int DEFAULT_FLY_MODE = 0;
+    private static final float DEFAULT_FLY_SPEED = 0.35f;
+    private static final float DEFAULT_FLY_VERTICAL = 0.25f;
+    private static final float DEFAULT_FLY_GLIDE = 0.06f;
+    private static final float DEFAULT_STEP_HEIGHT = 1.0f;
+    private static final int DEFAULT_BLOCK_FLY_DELAY = 3;
+    private static final boolean DEFAULT_BLOCK_FLY_BEHIND = true;
     private static final int DEFAULT_SPEED_MODE = 0;
-    private static final int DEFAULT_SPEED_MOTION_BOOST = 4;
-    private static final int DEFAULT_SPEED_MAX_SPEED = 34;
-    private static final int DEFAULT_SPEED_GAP_MAX = 0;
-    private static final int DEFAULT_SPEED_RESET_INTERVAL = 3500;
-    private static final int DEFAULT_SPEED_MAX_RESET_TICKS = 3;
-    private static final boolean DEFAULT_SPEED_HOP_ENABLED = true;
-    private static final int DEFAULT_SPEED_HOP_HEIGHT = 420;
-    private static final float DEFAULT_SPEED_HOP_HEIGHT_EXACT = 0.42f;
-    private static final int DEFAULT_SPEED_HOP_INTERVAL = 1;
-    private static final boolean DEFAULT_SPEED_MASK_Y = false;
-    private static final int DEFAULT_SPEED_PHANTOM_HOLD = 3;
-    private static final int DEFAULT_SPEED_FAKE_JUMP_TICKS = 4;
-    private static final boolean DEFAULT_SPEED_CANCEL_CORRECTIONS = false;
-    private static final boolean DEFAULT_SPEED_PAUSE_ON_FALL = false;
-    private static final boolean DEFAULT_SPEED_PAUSE_IF_SNEAKING = true;
-    private static final boolean DEFAULT_SPEED_PAUSE_IF_NOT_MOVING = true;
     private static final boolean DEFAULT_SPEED_AUTO_SPRINT = true;
     private static final boolean DEFAULT_SPEED_DEBUG = false;
     private static final int DEFAULT_AIM_ASSIST_RANGE = 10;
@@ -249,7 +229,6 @@ public class InbuiltModManager {
     private static final String KEY_FOV_360_REVISION = "fov_360_revision";
     private static final String KEY_SHORTCUT_REVISION = "shortcut_revision";
     private static final String KEY_ONYX_DEFAULTS_REVISION = "onyx_defaults_revision";
-    private static final String KEY_SPEED_HOP_HEIGHT_REVISION = "speed_hop_height_revision";
     private static final String KEY_FRIEND_NAMES = "friend_names";
     private static final String KEY_INVENTORY_SWAP_ITEM_A = "inventory_swap_item_a";
     private static final String KEY_INVENTORY_SWAP_ITEM_B = "inventory_swap_item_b";
@@ -270,7 +249,6 @@ public class InbuiltModManager {
         prefs.registerOnSharedPreferenceChangeListener(preferenceListener);
         migrateTuningDefaults();
         migrateFov360();
-        migrateSpeedHopHeight();
         migrateShortcutVisibility();
         migrateOnyxDefaults();
     }
@@ -279,7 +257,8 @@ public class InbuiltModManager {
         if (prefs.getInt(KEY_ONYX_DEFAULTS_REVISION, 0) >= 1) return;
         SharedPreferences.Editor editor = prefs.edit();
         for (String modId : new String[]{
-                ModIds.AUTO_SPRINT, ModIds.SPEED, ModIds.AIM_ASSIST, ModIds.ESP,
+                ModIds.AUTO_SPRINT, ModIds.SPEED, ModIds.FLY, ModIds.STEP,
+                ModIds.BLOCK_FLY, ModIds.AIM_ASSIST, ModIds.ESP,
                 ModIds.FULLBRIGHT, ModIds.TRIGGER_BOT, ModIds.SWING,
                 ModIds.NAME_TAGS, ModIds.TARGET_ESP, ModIds.FRIEND}) {
             editor.putBoolean(KEY_INBUILT_MOD_ENABLED_PREFIX + modId, false);
@@ -288,21 +267,12 @@ public class InbuiltModManager {
         editor.putInt(KEY_ONYX_DEFAULTS_REVISION, 1).apply();
     }
 
-    private void migrateSpeedHopHeight() {
-        if (prefs.getInt(KEY_SPEED_HOP_HEIGHT_REVISION, 0) >= 3) return;
-        prefs.edit()
-                .putInt(KEY_SPEED_HOP_HEIGHT, DEFAULT_SPEED_HOP_HEIGHT)
-                .putFloat(KEY_SPEED_HOP_HEIGHT_EXACT,
-                        DEFAULT_SPEED_HOP_HEIGHT_EXACT)
-                .putInt(KEY_SPEED_HOP_HEIGHT_REVISION, 3)
-                .apply();
-    }
-
     private void migrateShortcutVisibility() {
         if (prefs.getInt(KEY_SHORTCUT_REVISION, 0) >= 3) return;
         SharedPreferences.Editor editor = prefs.edit();
         for (String modId : new String[]{
-                ModIds.AUTO_SPRINT, ModIds.SPEED, ModIds.AIM_ASSIST, ModIds.ESP,
+                ModIds.AUTO_SPRINT, ModIds.SPEED, ModIds.FLY, ModIds.STEP,
+                ModIds.BLOCK_FLY, ModIds.AIM_ASSIST, ModIds.ESP,
                 ModIds.FULLBRIGHT, ModIds.TRIGGER_BOT, ModIds.SWING,
                 ModIds.NAME_TAGS, ModIds.TARGET_ESP, ModIds.FRIEND}) {
             editor.putBoolean(KEY_OVERLAY_SHORTCUT_PREFIX + modId, false);
@@ -355,22 +325,6 @@ public class InbuiltModManager {
                 .putInt(KEY_TRIGGER_BOT_INTERVAL_JITTER, DEFAULT_TRIGGER_BOT_INTERVAL_JITTER)
                 .putInt(KEY_TRIGGER_BOT_SKIP_CHANCE, DEFAULT_TRIGGER_BOT_SKIP_CHANCE)
                 .putInt(KEY_SPEED_MODE, DEFAULT_SPEED_MODE)
-                .putInt(KEY_SPEED_MOTION_BOOST, DEFAULT_SPEED_MOTION_BOOST)
-                .putInt(KEY_SPEED_MAX_SPEED, DEFAULT_SPEED_MAX_SPEED)
-                .putInt(KEY_SPEED_GAP_MAX, DEFAULT_SPEED_GAP_MAX)
-                .putInt(KEY_SPEED_RESET_INTERVAL, DEFAULT_SPEED_RESET_INTERVAL)
-                .putInt(KEY_SPEED_MAX_RESET_TICKS, DEFAULT_SPEED_MAX_RESET_TICKS)
-                .putBoolean(KEY_SPEED_HOP_ENABLED, DEFAULT_SPEED_HOP_ENABLED)
-                .putInt(KEY_SPEED_HOP_HEIGHT, DEFAULT_SPEED_HOP_HEIGHT)
-                .putFloat(KEY_SPEED_HOP_HEIGHT_EXACT, DEFAULT_SPEED_HOP_HEIGHT_EXACT)
-                .putInt(KEY_SPEED_HOP_INTERVAL, DEFAULT_SPEED_HOP_INTERVAL)
-                .putBoolean(KEY_SPEED_MASK_Y, DEFAULT_SPEED_MASK_Y)
-                .putInt(KEY_SPEED_PHANTOM_HOLD, DEFAULT_SPEED_PHANTOM_HOLD)
-                .putInt(KEY_SPEED_FAKE_JUMP_TICKS, DEFAULT_SPEED_FAKE_JUMP_TICKS)
-                .putBoolean(KEY_SPEED_CANCEL_CORRECTIONS, DEFAULT_SPEED_CANCEL_CORRECTIONS)
-                .putBoolean(KEY_SPEED_PAUSE_ON_FALL, DEFAULT_SPEED_PAUSE_ON_FALL)
-                .putBoolean(KEY_SPEED_PAUSE_IF_SNEAKING, DEFAULT_SPEED_PAUSE_IF_SNEAKING)
-                .putBoolean(KEY_SPEED_PAUSE_IF_NOT_MOVING, DEFAULT_SPEED_PAUSE_IF_NOT_MOVING)
                 .putBoolean(KEY_SPEED_AUTO_SPRINT, DEFAULT_SPEED_AUTO_SPRINT)
                 .putInt(KEY_TUNING_REVISION, TUNING_REVISION)
                 .apply();
@@ -400,21 +354,13 @@ public class InbuiltModManager {
     }
 
     public int getSpeedMultiplier() {
-        return Math.max(100, Math.min(500,
+        return Math.max(100, Math.min(160,
                 prefs.getInt(KEY_SPEED_MULTIPLIER, DEFAULT_SPEED_MULTIPLIER)));
     }
 
     public void setSpeedMultiplier(int multiplier) {
         prefs.edit().putInt(KEY_SPEED_MULTIPLIER,
-                Math.max(100, Math.min(500, multiplier))).apply();
-    }
-
-    public boolean isSpeedS1Enabled() {
-        return prefs.getBoolean(KEY_SPEED_S1_ENABLED, DEFAULT_SPEED_S1_ENABLED);
-    }
-
-    public void setSpeedS1Enabled(boolean enabled) {
-        prefs.edit().putBoolean(KEY_SPEED_S1_ENABLED, enabled).apply();
+                Math.max(100, Math.min(160, multiplier))).apply();
     }
 
     public int getSpeedMode() {
@@ -426,172 +372,66 @@ public class InbuiltModManager {
         prefs.edit().putInt(KEY_SPEED_MODE, Math.max(0, Math.min(2, mode))).apply();
     }
 
-    public int getSpeedMotionBoostRaw() {
-        return Math.max(1, Math.min(200,
-                prefs.getInt(KEY_SPEED_MOTION_BOOST, DEFAULT_SPEED_MOTION_BOOST)));
+    public int getFlyMode() {
+        return Math.max(0, Math.min(1,
+                prefs.getInt(KEY_FLY_MODE, DEFAULT_FLY_MODE)));
     }
 
-    public float getSpeedMotionBoost() {
-        return getSpeedMotionBoostRaw() / 1000f;
+    public void setFlyMode(int mode) {
+        prefs.edit().putInt(KEY_FLY_MODE, Math.max(0, Math.min(1, mode))).apply();
     }
 
-    public void setSpeedMotionBoostRaw(int value) {
-        prefs.edit().putInt(KEY_SPEED_MOTION_BOOST,
-                Math.max(1, Math.min(200, value))).apply();
+    public float getFlySpeed() {
+        return clampF(prefs.getFloat(KEY_FLY_SPEED, DEFAULT_FLY_SPEED),
+                0.08f, 0.65f);
     }
 
-    public int getSpeedMaxSpeedRaw() {
-        return Math.max(28, Math.min(200,
-                prefs.getInt(KEY_SPEED_MAX_SPEED, DEFAULT_SPEED_MAX_SPEED)));
+    public void setFlySpeed(float speed) {
+        prefs.edit().putFloat(KEY_FLY_SPEED, clampF(speed, 0.08f, 0.65f)).apply();
     }
 
-    public float getSpeedMaxSpeed() {
-        return getSpeedMaxSpeedRaw() / 100f;
+    public float getFlyVerticalSpeed() {
+        return clampF(prefs.getFloat(KEY_FLY_VERTICAL, DEFAULT_FLY_VERTICAL),
+                0.08f, 0.5f);
     }
 
-    public void setSpeedMaxSpeedRaw(int value) {
-        prefs.edit().putInt(KEY_SPEED_MAX_SPEED,
-                Math.max(28, Math.min(200, value))).apply();
+    public void setFlyVerticalSpeed(float speed) {
+        prefs.edit().putFloat(KEY_FLY_VERTICAL, clampF(speed, 0.08f, 0.5f)).apply();
     }
 
-    public int getSpeedGapMaxRaw() {
-        return Math.max(0, Math.min(300,
-                prefs.getInt(KEY_SPEED_GAP_MAX, DEFAULT_SPEED_GAP_MAX)));
+    public float getFlyGlideSpeed() {
+        return clampF(prefs.getFloat(KEY_FLY_GLIDE, DEFAULT_FLY_GLIDE),
+                0.01f, 0.2f);
     }
 
-    public float getSpeedGapMax() {
-        return getSpeedGapMaxRaw() / 100f;
+    public void setFlyGlideSpeed(float speed) {
+        prefs.edit().putFloat(KEY_FLY_GLIDE, clampF(speed, 0.01f, 0.2f)).apply();
     }
 
-    public void setSpeedGapMaxRaw(int value) {
-        prefs.edit().putInt(KEY_SPEED_GAP_MAX,
-                Math.max(0, Math.min(300, value))).apply();
+    public float getStepHeight() {
+        return clampF(prefs.getFloat(KEY_STEP_HEIGHT, DEFAULT_STEP_HEIGHT),
+                0.6f, 1.5f);
     }
 
-    public int getSpeedResetInterval() {
-        return Math.max(1000, Math.min(10000,
-                prefs.getInt(KEY_SPEED_RESET_INTERVAL, DEFAULT_SPEED_RESET_INTERVAL)));
+    public void setStepHeight(float height) {
+        prefs.edit().putFloat(KEY_STEP_HEIGHT, clampF(height, 0.6f, 1.5f)).apply();
     }
 
-    public void setSpeedResetInterval(int value) {
-        prefs.edit().putInt(KEY_SPEED_RESET_INTERVAL,
-                Math.max(1000, Math.min(10000, value))).apply();
+    public int getBlockFlyDelay() {
+        return Math.max(1, Math.min(10,
+                prefs.getInt(KEY_BLOCK_FLY_DELAY, DEFAULT_BLOCK_FLY_DELAY)));
     }
 
-    public int getSpeedMaxResetTicks() {
-        return Math.max(2, Math.min(20,
-                prefs.getInt(KEY_SPEED_MAX_RESET_TICKS, DEFAULT_SPEED_MAX_RESET_TICKS)));
+    public void setBlockFlyDelay(int ticks) {
+        prefs.edit().putInt(KEY_BLOCK_FLY_DELAY, Math.max(1, Math.min(10, ticks))).apply();
     }
 
-    public void setSpeedMaxResetTicks(int value) {
-        prefs.edit().putInt(KEY_SPEED_MAX_RESET_TICKS,
-                Math.max(2, Math.min(20, value))).apply();
+    public boolean isBlockFlyBehind() {
+        return prefs.getBoolean(KEY_BLOCK_FLY_BEHIND, DEFAULT_BLOCK_FLY_BEHIND);
     }
 
-    public boolean isSpeedHopEnabled() {
-        return prefs.getBoolean(KEY_SPEED_HOP_ENABLED, DEFAULT_SPEED_HOP_ENABLED);
-    }
-
-    public void setSpeedHopEnabled(boolean enabled) {
-        prefs.edit().putBoolean(KEY_SPEED_HOP_ENABLED, enabled).apply();
-    }
-
-    public int getSpeedHopHeightRaw() {
-        return Math.max(0, Math.min(1500,
-                prefs.getInt(KEY_SPEED_HOP_HEIGHT, DEFAULT_SPEED_HOP_HEIGHT)));
-    }
-
-    public float getSpeedHopHeight() {
-        if (prefs.contains(KEY_SPEED_HOP_HEIGHT_EXACT)) {
-            return Math.max(0.10f, Math.min(1.50f,
-                    prefs.getFloat(KEY_SPEED_HOP_HEIGHT_EXACT,
-                            DEFAULT_SPEED_HOP_HEIGHT_EXACT)));
-        }
-        final int raw = getSpeedHopHeightRaw();
-        if (raw > 0) return raw / 1000f;
-        return DEFAULT_SPEED_HOP_HEIGHT_EXACT;
-    }
-
-    public void setSpeedHopHeight(float height) {
-        prefs.edit().putFloat(KEY_SPEED_HOP_HEIGHT_EXACT,
-                Math.max(0.02f, Math.min(1.50f, height))).apply();
-    }
-
-    public void setSpeedHopHeightRaw(int value) {
-        prefs.edit().putInt(KEY_SPEED_HOP_HEIGHT,
-                Math.max(0, Math.min(1500, value)))
-                .remove(KEY_SPEED_HOP_HEIGHT_EXACT)
-                .apply();
-    }
-
-    public int getSpeedHopInterval() {
-        return Math.max(0, Math.min(20,
-                prefs.getInt(KEY_SPEED_HOP_INTERVAL, DEFAULT_SPEED_HOP_INTERVAL)));
-    }
-
-    public void setSpeedHopInterval(int value) {
-        prefs.edit().putInt(KEY_SPEED_HOP_INTERVAL,
-                Math.max(0, Math.min(20, value))).apply();
-    }
-
-    public boolean isSpeedMaskY() {
-        return prefs.getBoolean(KEY_SPEED_MASK_Y, DEFAULT_SPEED_MASK_Y);
-    }
-
-    public void setSpeedMaskY(boolean enabled) {
-        prefs.edit().putBoolean(KEY_SPEED_MASK_Y, enabled).apply();
-    }
-
-    public int getSpeedPhantomHoldTicks() {
-        return Math.max(1, Math.min(8,
-                prefs.getInt(KEY_SPEED_PHANTOM_HOLD, DEFAULT_SPEED_PHANTOM_HOLD)));
-    }
-
-    public void setSpeedPhantomHoldTicks(int value) {
-        prefs.edit().putInt(KEY_SPEED_PHANTOM_HOLD,
-                Math.max(1, Math.min(8, value))).apply();
-    }
-
-    public int getSpeedFakeJumpTicks() {
-        return Math.max(1, Math.min(12,
-                prefs.getInt(KEY_SPEED_FAKE_JUMP_TICKS, DEFAULT_SPEED_FAKE_JUMP_TICKS)));
-    }
-
-    public void setSpeedFakeJumpTicks(int value) {
-        prefs.edit().putInt(KEY_SPEED_FAKE_JUMP_TICKS,
-                Math.max(1, Math.min(12, value))).apply();
-    }
-
-    public boolean isSpeedCancelCorrections() {
-        return prefs.getBoolean(KEY_SPEED_CANCEL_CORRECTIONS, DEFAULT_SPEED_CANCEL_CORRECTIONS);
-    }
-
-    public void setSpeedCancelCorrections(boolean enabled) {
-        prefs.edit().putBoolean(KEY_SPEED_CANCEL_CORRECTIONS, enabled).apply();
-    }
-
-    public boolean isSpeedPauseOnFall() {
-        return prefs.getBoolean(KEY_SPEED_PAUSE_ON_FALL, DEFAULT_SPEED_PAUSE_ON_FALL);
-    }
-
-    public void setSpeedPauseOnFall(boolean enabled) {
-        prefs.edit().putBoolean(KEY_SPEED_PAUSE_ON_FALL, enabled).apply();
-    }
-
-    public boolean isSpeedPauseIfSneaking() {
-        return prefs.getBoolean(KEY_SPEED_PAUSE_IF_SNEAKING, DEFAULT_SPEED_PAUSE_IF_SNEAKING);
-    }
-
-    public void setSpeedPauseIfSneaking(boolean enabled) {
-        prefs.edit().putBoolean(KEY_SPEED_PAUSE_IF_SNEAKING, enabled).apply();
-    }
-
-    public boolean isSpeedPauseIfNotMoving() {
-        return prefs.getBoolean(KEY_SPEED_PAUSE_IF_NOT_MOVING, DEFAULT_SPEED_PAUSE_IF_NOT_MOVING);
-    }
-
-    public void setSpeedPauseIfNotMoving(boolean enabled) {
-        prefs.edit().putBoolean(KEY_SPEED_PAUSE_IF_NOT_MOVING, enabled).apply();
+    public void setBlockFlyBehind(boolean enabled) {
+        prefs.edit().putBoolean(KEY_BLOCK_FLY_BEHIND, enabled).apply();
     }
 
     public boolean isSpeedAutoSprint() {
@@ -703,11 +543,11 @@ public class InbuiltModManager {
     }
 
     public int getKillauraRotationMode() {
-        return 0;
+        return Math.max(0, Math.min(3, prefs.getInt(KEY_KILLAURA_ROT_MODE, 2)));
     }
 
     public void setKillauraRotationMode(int value) {
-        prefs.edit().putInt(KEY_KILLAURA_ROT_MODE, 0).apply();
+        prefs.edit().putInt(KEY_KILLAURA_ROT_MODE, Math.max(0, Math.min(3, value))).apply();
     }
 
     public int getKillauraRotationSpeed() {
@@ -1485,6 +1325,9 @@ public class InbuiltModManager {
         if (ModIds.ZOOM.equals(modId)) return KeyEvent.KEYCODE_C;
         if (ModIds.AUTO_SPRINT.equals(modId)) return KeyEvent.KEYCODE_CTRL_LEFT;
         if (ModIds.SPEED.equals(modId)) return KeyEvent.KEYCODE_V;
+        if (ModIds.FLY.equals(modId)) return KeyEvent.KEYCODE_H;
+        if (ModIds.STEP.equals(modId)) return KeyEvent.KEYCODE_J;
+        if (ModIds.BLOCK_FLY.equals(modId)) return KeyEvent.KEYCODE_K;
         if (ModIds.AIM_ASSIST.equals(modId)) return KeyEvent.KEYCODE_B;
         if (ModIds.TRIGGER_BOT.equals(modId)) return KeyEvent.KEYCODE_G;
         if (ModIds.ESP.equals(modId)) return KeyEvent.KEYCODE_N;

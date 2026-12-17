@@ -1475,6 +1475,9 @@ public class ModMenuOverlay {
                 return "visuals";
             case "auto_sprint":
             case "speed":
+            case "fly":
+            case "step":
+            case "blockfly":
             case "zoom":
             case "snaplook":
             case "gyro":

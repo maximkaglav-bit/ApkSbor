@@ -519,6 +519,9 @@ public class OnyxMenuOverlay {
             case ModIds.FRIEND:
                 return "combat";
             case ModIds.SPEED:
+            case ModIds.FLY:
+            case ModIds.STEP:
+            case ModIds.BLOCK_FLY:
             case ModIds.AUTO_SPRINT:
             case ModIds.ZOOM:
             case ModIds.SNAPLOOK:

@@ -6,6 +6,9 @@ public final class ModIds {
     public static final String TOGGLE_HUD = "toggle_hud";
     public static final String AUTO_SPRINT = "auto_sprint";
     public static final String SPEED = "speed";
+    public static final String FLY = "fly";
+    public static final String STEP = "step";
+    public static final String BLOCK_FLY = "blockfly";
     public static final String AIM_ASSIST = "aim_assist";
     public static final String KILLAURA = "killaura";
     public static final String ESP = "esp";

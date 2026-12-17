@@ -47,14 +47,16 @@ public class InbuiltOverlayManager {
     private final List<BaseOverlayButton> overlays = new CopyOnWriteArrayList<>();
     private static final String[] KEYBIND_MOD_IDS = {
             ModIds.QUICK_DROP, ModIds.CAMERA_PERSPECTIVE, ModIds.TOGGLE_HUD,
-            ModIds.AUTO_SPRINT, ModIds.SPEED, ModIds.AIM_ASSIST, ModIds.TRIGGER_BOT,
+            ModIds.AUTO_SPRINT, ModIds.SPEED, ModIds.FLY, ModIds.STEP,
+            ModIds.BLOCK_FLY, ModIds.AIM_ASSIST, ModIds.TRIGGER_BOT,
             ModIds.ESP, ModIds.ZOOM, ModIds.FPS_DISPLAY,
             ModIds.CPS_DISPLAY,
             ModIds.SNAPLOOK, ModIds.VIRTUAL_CURSOR, ModIds.GYRO,
             ModIds.POJAV_CONTROLS, ModIds.HOTBAR_SLOT
     };
     private static final String[] STANDARD_SHORTCUT_MOD_IDS = {
-            ModIds.AUTO_SPRINT, ModIds.SPEED, ModIds.AIM_ASSIST, ModIds.TRIGGER_BOT,
+            ModIds.AUTO_SPRINT, ModIds.SPEED, ModIds.FLY, ModIds.STEP,
+            ModIds.BLOCK_FLY, ModIds.AIM_ASSIST, ModIds.TRIGGER_BOT,
             ModIds.SWING, ModIds.ESP, ModIds.FULLBRIGHT, ModIds.INVENTORY_SWAP
     };
     private static final String[] TOGGLE_SHORTCUT_MOD_IDS = {
@@ -448,6 +450,9 @@ public class InbuiltOverlayManager {
             case ModIds.TOGGLE_HUD: controller = new ToggleHudOverlay(activity); break;
             case ModIds.AUTO_SPRINT: controller = new AutoSprintOverlay(activity); break;
             case ModIds.SPEED: controller = new SpeedOverlay(activity); break;
+            case ModIds.FLY: controller = new FlyOverlay(activity); break;
+            case ModIds.STEP: controller = new StepOverlay(activity); break;
+            case ModIds.BLOCK_FLY: controller = new BlockFlyOverlay(activity); break;
             case ModIds.AIM_ASSIST: controller = new AimAssistOverlay(activity); break;
             case ModIds.ESP: controller = new EspOverlay(activity); break;
             case ModIds.FULLBRIGHT: controller = new FullbrightOverlay(activity); break;
@@ -524,6 +529,24 @@ public class InbuiltOverlayManager {
                 speed.show(savedX, savedY);
                 overlays.add(speed);
                 modOverlayMap.put(modId, speed);
+                break;
+            case ModIds.FLY:
+                FlyOverlay fly = (FlyOverlay) getKeybindController(ModIds.FLY);
+                fly.show(savedX, savedY);
+                overlays.add(fly);
+                modOverlayMap.put(modId, fly);
+                break;
+            case ModIds.STEP:
+                StepOverlay step = (StepOverlay) getKeybindController(ModIds.STEP);
+                step.show(savedX, savedY);
+                overlays.add(step);
+                modOverlayMap.put(modId, step);
+                break;
+            case ModIds.BLOCK_FLY:
+                BlockFlyOverlay blockFly = (BlockFlyOverlay) getKeybindController(ModIds.BLOCK_FLY);
+                blockFly.show(savedX, savedY);
+                overlays.add(blockFly);
+                modOverlayMap.put(modId, blockFly);
                 break;
             case ModIds.AIM_ASSIST:
                 AimAssistOverlay aimAssist = (AimAssistOverlay) getKeybindController(ModIds.AIM_ASSIST);
@@ -726,6 +749,21 @@ public class InbuiltOverlayManager {
         
         if (modId.equals(ModIds.SPEED)) {
             BaseOverlayButton controller = keybindControllers.get(ModIds.SPEED);
+            if (controller != null) controller.hide();
+        }
+
+        if (modId.equals(ModIds.FLY)) {
+            BaseOverlayButton controller = keybindControllers.get(ModIds.FLY);
+            if (controller != null) controller.hide();
+        }
+
+        if (modId.equals(ModIds.STEP)) {
+            BaseOverlayButton controller = keybindControllers.get(ModIds.STEP);
+            if (controller != null) controller.hide();
+        }
+
+        if (modId.equals(ModIds.BLOCK_FLY)) {
+            BaseOverlayButton controller = keybindControllers.get(ModIds.BLOCK_FLY);
             if (controller != null) controller.hide();
         }
 

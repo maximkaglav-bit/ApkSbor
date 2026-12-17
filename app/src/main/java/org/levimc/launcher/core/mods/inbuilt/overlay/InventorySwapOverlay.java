@@ -138,7 +138,7 @@ public class InventorySwapOverlay extends BaseOverlayButton {
                 updateButtonState(false);
                 toast(R.string.auto_swap_container_unavailable);
             }
-        }, 16L);
+        }, 8L);
     }
 
     private void updateButtonState(boolean active) {

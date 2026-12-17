@@ -1,5 +1,4 @@
 #include "AimAssist.hpp"
-#include "CameraRotation.hpp"
 
 #include <android/log.h>
 
@@ -523,7 +522,8 @@ void AimAssist::setKillauraProfile(const float *v, int count) {
   m_settings.killauraDistance = clampf(v[0], 2.0f, 4.0f);
   m_settings.killauraTargetRange = clampf(v[1], 2.0f, 6.0f);
   m_settings.killauraConeDeg = clampf(v[2], 30.0f, 360.0f);
-  m_settings.killauraRotationMode = 0;
+  m_settings.killauraRotationMode =
+      static_cast<int>(clampf(v[3], 0.0f, 3.0f));
   m_settings.killauraRotationSpeed = clampf(v[4], 1.0f, 1440.0f);
   m_settings.killauraAttackTargetPurpose = v[5] >= 0.5f;
   m_settings.killauraHitExpand = clampf(v[6], 0.0f, 0.5f);
@@ -766,8 +766,8 @@ void AimAssist::updateVisual(float dt) {
   // модуле Killaura) silent-aura продолжала разворачивать исходящие
   // пакеты — со стороны это выглядело как «аим ассист всё ещё наводится».
   if (settings.killaura && m_enabled.load(std::memory_order_acquire)) {
-    m_bridge.setSilentAim(false, 0.0f, 0.0f);
-    // Persistently rotate the camera; queued attacks run on the game thread.
+    // The queued hit is executed from normalTickDetour while the scheduler
+    // aim is still active; here we only refresh actors/target state.
     updateKillaura(player, settings, dt);
     return;
   }
@@ -1494,6 +1494,8 @@ void AimAssist::kaReset() {
   m_kaSprintResetTicks = 0;
   m_kaSprintPacketSuppressUntil = 0;
   m_kaSprintRestoreUntil = 0;
+  m_kaTickRotationSaved = false;
+  m_kaTickSavedRotation = {};
   m_kaTickSprintCaptured = false;
   m_kaTickSprintWas = false;
   m_kaTickSprintRestorePending = false;
@@ -1513,7 +1515,6 @@ void AimAssist::kaReset() {
   m_kaAimOffsetYaw = 0.0f;
   m_kaAimOffsetPitch = 0.0f;
   m_kaAimOffsetUntil = 0;
-  m_kaYawVelocity = m_kaPitchVelocity = 0.0f;
   m_kaPoseYaw = 0.0f;
   m_kaPosePitch = 0.0f;
   m_kaPoseHeadYaw = 0.0f;
@@ -1577,6 +1578,702 @@ void AimAssist::kaReset() {
   m_kaLastCritSampleMs = 0;
   m_kaLastTickMs = 0;
   m_kaLastPacketMs = 0;
+  kaHumanReset();
+}
+
+
+float AimAssist::kaHlProfile(float u) const {
+  // Asymmetric saccade velocity profile: fast acceleration, slower decay.
+  constexpr float up = 0.32f;
+  if (u <= 0.0f || u >= 1.0f) return 0.0f;
+  if (u < up) return std::pow(u / up, 1.7f);
+  return std::exp(-std::pow((u - up) / 0.24f, 2.0f));
+}
+
+void AimAssist::kaHumanReset() {
+  m_kaHlTargetHist.clear();
+  m_kaHlInit = false;
+  m_kaHlActor = nullptr;
+  m_kaHlState = 0;
+  m_kaHlStateUntil = 0;
+  m_kaHlReactUntil = 0;
+  m_kaHlPauseUntil = 0;
+  m_kaHlNextPauseAt = 0;
+  m_kaHlLastMs = 0;
+  m_kaHlEngageStart = 0;
+  m_kaHlEngageSec = 0.0f;
+  m_kaHlYaw = 0.0f;
+  m_kaHlPitch = 0.0f;
+  m_kaHlYawVel = 0.0f;
+  m_kaHlPitchVel = 0.0f;
+  m_kaHlMicroYaw = 0.0f;
+  m_kaHlMicroPitch = 0.0f;
+  m_kaHlSacStart = 0;
+  m_kaHlSacDur = 0.06f;
+  m_kaHlSacPeak = 400.0f;
+  m_kaHlSacArea = 0.42f;
+  m_kaHlSacDirYaw = 1.0f;
+  m_kaHlSacDirPitch = 0.0f;
+  m_kaHlSacCurve = 0.0f;
+  m_kaHlSacAmp = 0.0f;
+  m_kaHlSacStartErrYaw = 0.0f;
+  m_kaHlSacStartErrPitch = 0.0f;
+  m_kaHlD0 = 0.022f;
+  m_kaHlKD = 0.0023f;
+  m_kaHlPeakCap = 1100.0f;
+  m_kaHlPursuitGain = 0.85f;
+  m_kaHlPredLead = 0.10f;
+  m_kaHlLatencyS = 0.06f;
+  m_kaHlCatchThresh = 3.5f;
+  m_kaHlSettleThresh = 1.2f;
+  m_kaHlOvershootProb = 0.20f;
+  m_kaHlOvershootAmp = 0.07f;
+  m_kaHlArcScale = 0.10f;
+  m_kaHlTremorScale = 1.0f;
+  m_kaHlDriftScale = 1.0f;
+  m_kaHlMicroScale = 1.0f;
+  m_kaHlAdapt = 1.0f;
+  m_kaHlTgtVelYaw = 0.0f;
+  m_kaHlTgtVelPitch = 0.0f;
+  m_kaHlDriftYaw = 0.0f;
+  m_kaHlDriftPitch = 0.0f;
+  m_kaHlTremYaw = 0.0f;
+  m_kaHlTremPitch = 0.0f;
+  m_kaHlJitYaw = 0.0f;
+  m_kaHlJitPitch = 0.0f;
+  m_kaHlNextMicroAt = 0;
+  m_kaHlMicroLeft = 0;
+  m_kaHlNextReinit = 0;
+  m_kaHlAimOffYaw = 0.0f;
+  m_kaHlAimOffPitch = 0.0f;
+  m_kaHlGainMod = 1.0f;
+  m_kaNextGainReinit = 0;
+  m_kaHlTickCapDeg = randomFloat(21.0f, 31.0f);
+  m_kaNextTickCapReinit = 0;
+  m_kaHlLastPktAirMs = 0;
+  m_humEnergy = 1.0f;
+  m_humWarmup = 0.0f;
+  m_humStress = 0.0f;
+  m_humLastCombatMs = 0;
+  m_humClickKickYaw = 0.0f;
+  m_humClickKickPitch = 0.0f;
+  m_humSlipYaw = 0.0f;
+  m_humSlipPitch = 0.0f;
+  m_humWanderYaw = 0.0f;
+  m_humWanderPitch = 0.0f;
+  m_humPostureYaw = 0.0f;
+  m_humPosturePitch = 0.0f;
+  m_humPredErrYaw = 0.0f;
+  m_humPredErrPitch = 0.0f;
+  m_humAimBiasYaw = 0.0f;
+  m_humAimBiasPitch = 0.0f;
+  m_humNextAimBiasAt = 0;
+  m_humPrevVelYaw = 0.0f;
+  m_humPrevVelPitch = 0.0f;
+  m_humRevUntil = 0;
+  m_humNextFixAt = 0;
+  m_humGroundValid = false;
+  m_humPrevOnGround = true;
+  m_humLandKickYaw = 0.0f;
+  m_humLandKickPitch = 0.0f;
+  m_humConsecutiveCrits = 0;
+  m_humNextJumpTryAt = 0;
+  if (m_humMouseStep <= 0.0f) {
+    // Derive the count step from a plausible in-game sensitivity instead of a
+    // free-floating constant: 8 * (0.6*s + 0.2)^3 * 0.15 deg per mouse count.
+    // The resulting GCD between successive rotations is a real sensitivity
+    // value, not an arbitrary grid a turn check can reject.
+    const float sens = randomFloat(0.30f, 0.55f);
+    const float f = 0.6f * sens + 0.2f;
+    m_humMouseStep = std::max(0.04f, 8.0f * f * f * f * 0.15f);
+  }
+  if (m_humTremHzY <= 0.0f) {
+    m_humTremHzY = randomFloat(7.5f, 12.0f);
+    m_humTremHzP = randomFloat(6.5f, 10.5f);
+    m_humTremPhY = randomFloat(0.0f, 6.283f);
+    m_humTremPhP = randomFloat(0.0f, 6.283f);
+    m_humTremAmpY = randomFloat(0.028f, 0.055f);
+    m_humTremAmpP = randomFloat(0.022f, 0.045f);
+  }
+  m_humNextSlipAt = 0;
+  m_humNextBlinkAt = 0;
+  m_humBlinkUntil = 0;
+  m_humOwnSwayYaw = 0.0f;
+  m_humOwnSwayPitch = 0.0f;
+  m_humPrevX = 0.0f;
+  m_humPrevZ = 0.0f;
+  m_humPrevValid = false;
+  m_humSpeed = 0.0f;
+  m_humBurstLeft = 0;
+  m_humBurstUntil = 0;
+  m_humBurstIntervalMs = 0.0f;
+  m_kaSentYaw.store(0.0f, std::memory_order_relaxed);
+  m_kaSentPitch.store(0.0f, std::memory_order_relaxed);
+  m_kaSentAt.store(0, std::memory_order_relaxed);
+  m_kaPrevSentYaw.store(0.0f, std::memory_order_relaxed);
+  m_kaPrevSentPitch.store(0.0f, std::memory_order_relaxed);
+  m_kaPrevSentAt.store(0, std::memory_order_relaxed);
+}
+
+void AimAssist::kaHlStartSaccade(float errYaw, float errPitch,
+                                 float ampScale, bool corrective) {
+  const float mag = std::sqrt(errYaw * errYaw + errPitch * errPitch);
+  if (mag < 0.04f) return;
+  const int64_t now = nowMs();
+
+  float amp = mag * ampScale;
+  // Motor noise: humans are usually slightly hypometric, sometimes overshoot.
+  if (!corrective && randomFloat(0.0f, 1.0f) < 0.35f) {
+    amp *= randomFloat(0.90f, 0.985f);
+  }
+  if (randomFloat(0.0f, 1.0f) < m_kaHlOvershootProb) {
+    amp *= 1.0f + randomFloat(0.30f, 1.0f) * m_kaHlOvershootAmp;
+  }
+  amp *= m_kaHlAdapt;
+
+  const float inv = 1.0f / std::max(mag, 0.001f);
+  m_kaHlSacDirYaw = errYaw * inv;
+  m_kaHlSacDirPitch = errPitch * inv;
+  m_kaHlSacAmp = amp;
+  m_kaHlSacDur = (m_kaHlD0 + m_kaHlKD * amp) * randomFloat(0.88f, 1.15f);
+  if (m_kaHlSacDur < 0.02f) m_kaHlSacDur = 0.02f;
+
+  float area = 0.0f;
+  const int n = 200;
+  for (int i = 0; i < n; ++i) {
+    area += kaHlProfile((static_cast<float>(i) + 0.5f) / n) /
+            static_cast<float>(n);
+  }
+  m_kaHlSacArea = std::max(area, 0.15f);
+
+  const float fatigueSpeed =
+      1.0f - std::min(0.10f, 0.0025f * m_kaHlEngageSec);
+  m_kaHlSacPeak = std::min(
+      m_kaHlPeakCap,
+      amp / (m_kaHlSacDur * m_kaHlSacArea) * fatigueSpeed);
+  m_kaHlSacCurve =
+      m_kaHlArcScale * std::min(amp, 35.0f) * randomFloat(-1.0f, 1.0f) * 0.06f;
+  m_kaHlSacStartErrYaw = errYaw;
+  m_kaHlSacStartErrPitch = errPitch;
+  m_kaHlSacStart = now;
+  m_kaHlState = 1;
+}
+
+// Visible, packetless killaura rotation driven by an oculomotor model:
+// reaction time, delayed target perception, predictive smooth pursuit,
+// main-sequence saccades with asymmetric velocity, post-saccadic glissade,
+// corrective micro-saccades, motor learning, fatigue and correlated hand
+// noise. The result is written straight to the real view, so every outgoing
+// PlayerAuthInput carries exactly what the player sees.
+void AimAssist::kaHumanStep(float dt, const Settings &settings, void *player,
+                            void *target, float targetYaw, float targetPitch) {
+  if (!player) return;
+  const int64_t now = nowMs();
+  dt = clampf(dt, 0.0005f, 0.05f);
+
+  ViewAngles cur{};
+  if (!m_bridge.getViewAngles(player, cur)) return;
+  if (!std::isfinite(cur.yaw) || !std::isfinite(cur.pitch)) return;
+
+  if (!m_kaHlInit) {
+    m_kaHlInit = true;
+    m_kaHlYaw = cur.yaw;
+    m_kaHlPitch = cur.pitch;
+    m_kaHlLastMs = now;
+  }
+
+  constexpr float kTau = 6.2831853f;
+  const float ts = static_cast<float>(now) * 0.001f;
+
+  if (target != m_kaHlActor) {
+    m_kaHlActor = target;
+    m_kaHlEngageStart = now;
+    m_kaHlEngageSec = 0.0f;
+    m_kaHlTargetHist.clear();
+    // Hand keeps a bit of momentum from the previous target instead of
+    // stopping dead on a switch.
+    m_kaHlYawVel *= 0.75f;
+    m_kaHlPitchVel *= 0.75f;
+    m_kaHlMicroYaw = 0.0f;
+    m_kaHlMicroPitch = 0.0f;
+    m_kaHlTgtVelYaw = 0.0f;
+    m_kaHlTgtVelPitch = 0.0f;
+    m_kaHlAdapt = 1.0f;
+    m_kaHlDriftYaw = 0.0f;
+    m_kaHlDriftPitch = 0.0f;
+    m_kaHlTremYaw = 0.0f;
+    m_kaHlTremPitch = 0.0f;
+    m_kaHlJitYaw = 0.0f;
+    m_kaHlJitPitch = 0.0f;
+    m_kaHlState = 0;
+    m_kaHlPauseUntil = 0;
+    m_kaHlNextPauseAt = now + randomInt(1500, 4800);
+    m_kaHlNextMicroAt = now + randomInt(200, 900);
+    m_kaHlMicroLeft = 0;
+    m_kaHlAimOffYaw = randomFloat(-0.45f, 0.45f);
+    m_kaHlAimOffPitch = randomFloat(-0.35f, 0.35f);
+    m_kaHlGainMod = randomFloat(0.80f, 1.16f);
+    m_kaNextGainReinit = now + randomInt(700, 2200);
+    m_kaHlTickCapDeg = randomFloat(21.0f, 31.0f);
+    m_kaNextTickCapReinit = now + randomInt(900, 2600);
+    m_humNextSlipAt = now + randomInt(1800, 5400);
+    m_humWanderYaw = 0.0f;
+    m_humWanderPitch = 0.0f;
+    m_humPredErrYaw = 0.0f;
+    m_humPredErrPitch = 0.0f;
+    m_humAimBiasYaw = 0.0f;
+    m_humAimBiasPitch = 0.0f;
+    m_humNextAimBiasAt = now + randomInt(900, 2800);
+    m_humPrevVelYaw = 0.0f;
+    m_humPrevVelPitch = 0.0f;
+    m_humRevUntil = 0;
+    m_humNextFixAt = now + randomInt(240, 900);
+    m_humNextBlinkAt = now + randomInt(1800, 5200);
+    m_humBlinkUntil = 0;
+
+    // Fresh motor profile for every engagement; a fixed profile for a whole
+    // session is a fingerprint.
+    m_kaHlD0 = randomFloat(0.019f, 0.026f);
+    m_kaHlKD = randomFloat(0.0020f, 0.0027f);
+    m_kaHlPeakCap = randomFloat(500.0f, 760.0f);
+    m_kaHlPursuitGain = randomFloat(0.68f, 0.93f);
+    m_kaHlPredLead = randomFloat(0.04f, 0.14f);
+    m_kaHlLatencyS = randomFloat(0.045f, 0.090f);
+    m_kaHlCatchThresh = randomFloat(2.4f, 4.6f);
+    m_kaHlSettleThresh = randomFloat(0.9f, 1.8f);
+    m_kaHlOvershootProb = randomFloat(0.10f, 0.30f);
+    m_kaHlOvershootAmp = randomFloat(0.04f, 0.11f);
+    m_kaHlArcScale = randomFloat(-1.0f, 1.2f);
+    m_kaHlTremorScale = randomFloat(0.7f, 1.5f);
+    m_kaHlDriftScale = randomFloat(0.6f, 1.4f);
+    m_kaHlMicroScale = randomFloat(0.7f, 1.5f);
+
+    // Reaction time scales with eccentricity (Hick/Fitts) plus jitter. The
+    // floor is intentionally above human-reflex territory: FunTime plants
+    // captcha/fake-bot targets and reacts to an instant first lock-on.
+    const float dy = shortestDelta(cur.yaw, targetYaw);
+    const float dp = targetPitch - cur.pitch;
+    const float ecc = std::sqrt(dy * dy + dp * dp);
+    float rt = 255.0f + 88.0f * std::log2(1.0f + ecc / 6.0f) +
+               randomFloat(-35.0f, 110.0f);
+    rt = clampf(rt, 255.0f, 690.0f);
+    const float warm = clampf(m_humWarmup, 0.0f, 1.0f);
+    const float eng = clampf(m_humEnergy, 0.6f, 1.0f);
+    const float strs = clampf(m_humStress, 0.0f, 1.0f);
+    const float rtMod =
+        clampf(1.22f - 0.38f * warm + 0.25f * (1.0f - eng) -
+                   0.20f * strs + randomFloat(-0.08f, 0.10f),
+               0.62f, 1.62f);
+    rt *= rtMod;
+    m_kaHlReactUntil = now + static_cast<int64_t>(rt);
+    return;
+  }
+
+  m_kaHlEngageSec = static_cast<float>(now - m_kaHlEngageStart) * 0.001f;
+  const float fatigue = 1.0f + std::min(0.12f, m_kaHlEngageSec * 0.004f);
+
+  // Correlated (OU) drift, tremor and micro-jitter. Unlike white noise these
+  // produce smooth hand motion and a non-constant velocity spectrum.
+  auto ou = [&](float &v, float tau, float sigma) {
+    const float a = std::exp(-dt / tau);
+    const float n =
+        (randomFloat(-1.0f, 1.0f) + randomFloat(-1.0f, 1.0f)) * 0.7071f;
+    v = a * v + std::sqrt(std::max(0.0f, 1.0f - a * a)) * sigma * n;
+  };
+  const float stressNow = clampf(m_humStress, 0.0f, 1.0f);
+  const float energyNow = clampf(m_humEnergy, 0.6f, 1.0f);
+  const float tremorFactor =
+      m_kaHlTremorScale *
+      (1.0f + 0.55f * stressNow + 0.60f * (1.0f - energyNow));
+  ou(m_kaHlDriftYaw, 1.9f, 0.42f * m_kaHlDriftScale);
+  ou(m_kaHlDriftPitch, 1.5f, 0.30f * m_kaHlDriftScale);
+  // Slower, larger aim wander: real players never hold the exact centre.
+  ou(m_humWanderYaw, 0.85f, 0.75f * (0.8f + 0.5f * stressNow));
+  ou(m_humWanderPitch, 0.70f, 0.55f * (0.8f + 0.5f * stressNow));
+  // Slow postural drift and imperfect prediction error (two more time scales
+  // of hand motion so the spectrum is not a single OU process).
+  ou(m_humPostureYaw, 4.5f, 1.05f);
+  ou(m_humPosturePitch, 3.8f, 0.75f);
+  ou(m_humPredErrYaw, 0.9f, 0.9f * (0.8f + 0.4f * stressNow));
+  ou(m_humPredErrPitch, 0.8f, 0.65f * (0.8f + 0.4f * stressNow));
+  ou(m_kaHlTremYaw, 0.055f, 0.055f * tremorFactor);
+  ou(m_kaHlTremPitch, 0.050f, 0.045f * tremorFactor);
+  ou(m_kaHlJitYaw, 0.022f, 0.035f * (0.8f + 0.5f * stressNow));
+  ou(m_kaHlJitPitch, 0.022f, 0.030f * (0.8f + 0.5f * stressNow));
+  // Personal aim error: a stable-yet-wandering few tenths of a degree that
+  // keeps the resting crosshair off dead centre. It is deliberately included
+  // in the tracking target (not in the view output only), so the player
+  // genuinely looks at a slightly imperfect point on the body.
+  ou(m_kaHlAimOffYaw, 1.35f, 0.34f * (0.8f + 0.5f * stressNow));
+  ou(m_kaHlAimOffPitch, 1.15f, 0.24f * (0.8f + 0.5f * stressNow));
+  if (now >= m_kaNextGainReinit) {
+    m_kaNextGainReinit = now + randomInt(700, 2200);
+    m_kaHlGainMod = randomFloat(0.78f, 1.18f);
+  }
+  if (now >= m_kaNextTickCapReinit) {
+    m_kaNextTickCapReinit = now + randomInt(900, 2600);
+    m_kaHlTickCapDeg = randomFloat(21.0f, 31.0f);
+  }
+
+  // Hand slips (mistakes while tracking), click kick and movement sway.
+  if (now >= m_humNextSlipAt) {
+    m_humNextSlipAt = now + randomInt(2400, 7200);
+    const float slipMag = randomFloat(0.35f, 2.1f) *
+                          (0.75f + 0.75f * stressNow) / energyNow;
+    const float slipAng = randomFloat(0.0f, kTau);
+    m_humSlipYaw = std::cos(slipAng) * slipMag;
+    m_humSlipPitch = std::sin(slipAng) * slipMag * 0.75f;
+  }
+  m_humSlipYaw *= std::exp(-dt / 0.22f);
+  m_humSlipPitch *= std::exp(-dt / 0.22f);
+  m_humClickKickYaw *= std::exp(-dt / 0.06f);
+  m_humClickKickPitch *= std::exp(-dt / 0.06f);
+
+  // Slowly changing aim point: players drift between head, upper chest and
+  // sometimes aim a little low instead of locking the exact centre.
+  if (now >= m_humNextAimBiasAt) {
+    m_humNextAimBiasAt = now + randomInt(1400, 4800);
+    m_humAimBiasYaw = randomFloat(-2.2f, 2.2f);
+    if (randomFloat(0.0f, 1.0f) < 0.22f) {
+      m_humAimBiasPitch = randomFloat(1.4f, 4.2f);
+    } else {
+      m_humAimBiasPitch = randomFloat(-1.6f, 1.1f);
+    }
+  }
+
+  // Camera bumps from jumping and landing.
+  {
+    const bool onGroundNow = gameecs::hasOnGround(player);
+    if (m_humGroundValid) {
+      if (onGroundNow && !m_humPrevOnGround) {
+        m_humLandKickPitch += randomFloat(-2.4f, -0.6f);
+        m_humLandKickYaw += randomFloat(-0.7f, 0.7f);
+      } else if (!onGroundNow && m_humPrevOnGround) {
+        m_humLandKickPitch += randomFloat(0.25f, 0.95f);
+        m_humLandKickYaw += randomFloat(-0.35f, 0.35f);
+      }
+    }
+    m_humGroundValid = true;
+    m_humPrevOnGround = onGroundNow;
+    m_humLandKickPitch *= std::exp(-dt / 0.13f);
+    m_humLandKickYaw *= std::exp(-dt / 0.13f);
+  }
+
+  float desiredYawVel = 0.0f;
+  float desiredPitchVel = 0.0f;
+  float errYaw = 0.0f;
+  float errPitch = 0.0f;
+  float errMag = 0.0f;
+  float revScale = 1.0f;
+
+  if (target) {
+    m_kaHlTargetHist.push_back({now, targetYaw, targetPitch});
+    while (m_kaHlTargetHist.size() > 96 &&
+           now - m_kaHlTargetHist.front().t > 450) {
+      m_kaHlTargetHist.pop_front();
+    }
+
+    // Perceived target position: what the eyes actually saw ~latency ago.
+    const int64_t wantT =
+        now - static_cast<int64_t>(m_kaHlLatencyS * 1000.0f);
+    float dYaw = targetYaw;
+    float dPitch = targetPitch;
+    for (auto it = m_kaHlTargetHist.rbegin();
+         it != m_kaHlTargetHist.rend(); ++it) {
+      if (it->t <= wantT) {
+        dYaw = it->yaw;
+        dPitch = it->pitch;
+        break;
+      }
+    }
+
+    // Angular velocity estimate via least squares over the buffer.
+    float rawVy = 0.0f;
+    float rawVp = 0.0f;
+    const size_t n = m_kaHlTargetHist.size();
+    if (n >= 4) {
+      const int64_t t0 = m_kaHlTargetHist.front().t;
+      const float baseYaw = m_kaHlTargetHist.front().yaw;
+      const float basePitch = m_kaHlTargetHist.front().pitch;
+      double st = 0.0, sy = 0.0, sp = 0.0, stt = 0.0, sty = 0.0, stp = 0.0;
+      for (const auto &smp : m_kaHlTargetHist) {
+        const double t = static_cast<double>(smp.t - t0) * 0.001;
+        const double y = shortestDelta(baseYaw, smp.yaw);
+        const double p = smp.pitch - basePitch;
+        st += t;
+        sy += y;
+        sp += p;
+        stt += t * t;
+        sty += t * y;
+        stp += t * p;
+      }
+      const double den = static_cast<double>(n) * stt - st * st;
+      if (den > 1.0e-6) {
+        rawVy = static_cast<float>((static_cast<double>(n) * sty - st * sy) /
+                                   den);
+        rawVp = static_cast<float>((static_cast<double>(n) * stp - st * sp) /
+                                   den);
+      }
+    }
+    rawVy = clampf(rawVy, -900.0f, 900.0f);
+    rawVp = clampf(rawVp, -600.0f, 600.0f);
+    const float vk = 1.0f - std::exp(-dt / 0.09f);
+    m_kaHlTgtVelYaw += (rawVy - m_kaHlTgtVelYaw) * vk;
+    m_kaHlTgtVelPitch += (rawVp - m_kaHlTgtVelPitch) * vk;
+
+    // Direction reversal in a strafe makes a human hesitate for a moment and
+    // under-estimate the new velocity before catching up.
+    const bool revYaw = (m_kaHlTgtVelYaw * m_humPrevVelYaw < 0.0f) &&
+                        (std::fabs(m_kaHlTgtVelYaw) > 35.0f ||
+                         std::fabs(m_humPrevVelYaw) > 35.0f);
+    const bool revPitch = (m_kaHlTgtVelPitch * m_humPrevVelPitch < 0.0f) &&
+                          (std::fabs(m_kaHlTgtVelPitch) > 35.0f ||
+                           std::fabs(m_humPrevVelPitch) > 35.0f);
+    if (revYaw || revPitch) {
+      m_humRevUntil = now + randomInt(55, 145);
+      m_kaHlTgtVelYaw *= 0.45f;
+      m_kaHlTgtVelPitch *= 0.45f;
+    }
+    m_humPrevVelYaw = m_kaHlTgtVelYaw;
+    m_humPrevVelPitch = m_kaHlTgtVelPitch;
+    revScale = (now < m_humRevUntil) ? 0.15f : 1.0f;
+
+    // Predictive pursuit with imperfect, delayed velocity prediction.
+    const float lead = m_kaHlPredLead * 0.55f * revScale;
+    float chaseYaw = normalizeYaw(
+        dYaw + m_kaHlTgtVelYaw * lead + m_kaHlDriftYaw + m_humWanderYaw +
+        m_humPostureYaw + m_humPredErrYaw + m_humAimBiasYaw + m_humSlipYaw +
+        m_humClickKickYaw + m_humOwnSwayYaw + m_humLandKickYaw +
+        m_kaHlAimOffYaw);
+    float chasePitch = clampf(
+        dPitch + m_kaHlTgtVelPitch * lead + m_kaHlDriftPitch +
+            m_humWanderPitch + m_humPosturePitch + m_humPredErrPitch +
+            m_humAimBiasPitch + m_humSlipPitch + m_humClickKickPitch +
+            m_humOwnSwayPitch + m_humLandKickPitch + m_kaHlAimOffPitch,
+        -89.9f, 89.9f);
+
+    errYaw = shortestDelta(cur.yaw, chaseYaw);
+    errPitch = chasePitch - cur.pitch;
+    errMag = std::sqrt(errYaw * errYaw + errPitch * errPitch);
+
+    if (m_kaHlState == 0) {
+      if (now < m_kaHlReactUntil) {
+        m_kaHlYawVel *= std::exp(-dt * 4.5f);
+        m_kaHlPitchVel *= std::exp(-dt * 4.5f);
+      } else if (errMag > m_kaHlSettleThresh) {
+        kaHlStartSaccade(errYaw, errPitch, 1.0f, false);
+      } else {
+        m_kaHlState = 3;
+      }
+    }
+    if (m_kaHlState == 1) {
+      const float u = clampf(
+          static_cast<float>(now - m_kaHlSacStart) * 0.001f / m_kaHlSacDur,
+          0.0f, 1.0f);
+      const float v = m_kaHlSacPeak * kaHlProfile(u);
+      const float rot =
+          m_kaHlSacCurve * std::sin(3.14159265f * u) * kDegToRad;
+      const float ca = std::cos(rot);
+      const float sa = std::sin(rot);
+      const float dx = m_kaHlSacDirYaw * ca - m_kaHlSacDirPitch * sa;
+      const float dy = m_kaHlSacDirYaw * sa + m_kaHlSacDirPitch * ca;
+      desiredYawVel = dx * v;
+      desiredPitchVel = dy * v;
+      if (u >= 1.0f) {
+        // Slow motor learning from the post-saccadic residual error.
+        const float proj =
+            errYaw * m_kaHlSacDirYaw + errPitch * m_kaHlSacDirPitch;
+        if (m_kaHlSacAmp > 2.0f) {
+          if (proj < -0.45f) {
+            m_kaHlAdapt = std::max(0.82f, m_kaHlAdapt * 0.97f);
+          } else if (proj > 0.9f) {
+            m_kaHlAdapt = std::min(1.18f, m_kaHlAdapt * 1.015f);
+          }
+        }
+        m_kaHlState = 2;
+        m_kaHlStateUntil = now + randomInt(60, 210);
+        m_kaHlMicroLeft = randomInt(0, 3);
+      }
+    } else if (m_kaHlState == 2) {
+      // Post-saccadic glissade plus corrective micro-saccades.
+      m_kaHlYawVel *= std::exp(-dt / 0.05f);
+      m_kaHlPitchVel *= std::exp(-dt / 0.05f);
+      desiredYawVel = m_kaHlYawVel + errYaw * 2.0f;
+      desiredPitchVel = m_kaHlPitchVel + errPitch * 2.0f;
+      const bool timeUp = now >= m_kaHlStateUntil;
+      if (timeUp && errMag > m_kaHlSettleThresh) {
+        kaHlStartSaccade(errYaw, errPitch, 1.0f, true);
+      } else if (timeUp && m_kaHlMicroLeft > 0 && errMag > 0.18f) {
+        --m_kaHlMicroLeft;
+        kaHlStartSaccade(errYaw, errPitch, randomFloat(0.55f, 0.95f), true);
+      } else if (timeUp) {
+        m_kaHlState = 3;
+        m_kaHlNextPauseAt = now + randomInt(1600, 5000);
+      }
+    } else if (m_kaHlState == 3) {
+      const float fatigueGain =
+          1.0f - std::min(0.10f, m_kaHlEngageSec * 0.003f);
+      const float tSpeed = std::sqrt(m_kaHlTgtVelYaw * m_kaHlTgtVelYaw +
+                                     m_kaHlTgtVelPitch * m_kaHlTgtVelPitch);
+      const float gainNow = m_kaHlPursuitGain * m_kaHlGainMod * fatigueGain *
+                            (0.90f + 0.15f * energyNow) *
+                            (1.0f - 0.12f * stressNow);
+      // Intermittent control: slow continuous tracking plus discrete
+      // corrective saccades (humans do not servo continuously).
+      desiredYawVel = gainNow * revScale * m_kaHlTgtVelYaw + errYaw * 1.0f;
+      desiredPitchVel =
+          gainNow * revScale * m_kaHlTgtVelPitch + errPitch * 1.0f;
+      const float vmag = std::sqrt(desiredYawVel * desiredYawVel +
+                                   desiredPitchVel * desiredPitchVel);
+      const float pmax = 135.0f * fatigueGain;
+      if (vmag > pmax) {
+        desiredYawVel *= pmax / vmag;
+        desiredPitchVel *= pmax / vmag;
+      }
+      if (now >= m_humNextBlinkAt) {
+        m_humNextBlinkAt = now + randomInt(2600, 6800);
+        m_humBlinkUntil = now + randomInt(55, 135);
+      }
+      if (now < m_humBlinkUntil) {
+        // Eye blink: tracking briefly coasts without correction.
+        m_kaHlYawVel *= std::exp(-dt * 8.0f);
+        m_kaHlPitchVel *= std::exp(-dt * 8.0f);
+        desiredYawVel = m_kaHlYawVel;
+        desiredPitchVel = m_kaHlPitchVel;
+      } else {
+        const float speedFactor = clampf(tSpeed / 230.0f, 0.0f, 1.3f);
+        const float dynThresh =
+            m_kaHlCatchThresh * (0.80f + 0.70f * speedFactor) *
+            (1.0f + 0.22f * stressNow) * (1.18f - 0.18f * energyNow);
+        if (now >= m_humNextFixAt) {
+          m_humNextFixAt = now + randomInt(240, 900);
+          if (tSpeed < 70.0f && errMag > 0.30f) {
+            // Fixation drift correction: small frequent micro-saccades while
+            // the target stands still.
+            kaHlStartSaccade(errYaw, errPitch, randomFloat(0.5f, 0.95f), true);
+          } else if (errMag > dynThresh) {
+            kaHlStartSaccade(errYaw, errPitch, randomFloat(0.85f, 1.0f), true);
+          } else if (now >= m_kaHlNextPauseAt &&
+                     randomFloat(0.0f, 1.0f) < 0.55f) {
+            m_kaHlState = 4;
+            m_kaHlPauseUntil = now + randomInt(45, 120);
+            m_kaHlNextPauseAt = now + randomInt(1600, 5200);
+          }
+        } else if (errMag > dynThresh) {
+          kaHlStartSaccade(errYaw, errPitch, randomFloat(0.85f, 1.0f), true);
+        } else if (now >= m_kaHlNextPauseAt &&
+                   randomFloat(0.0f, 1.0f) < 0.55f) {
+          m_kaHlState = 4;
+          m_kaHlPauseUntil = now + randomInt(45, 120);
+          m_kaHlNextPauseAt = now + randomInt(1600, 5200);
+        }
+      }
+    } else if (m_kaHlState == 4) {
+      // Brief hesitation: hand keeps a residual drift, no correction.
+      m_kaHlYawVel *= std::exp(-dt * 11.0f);
+      m_kaHlPitchVel *= std::exp(-dt * 11.0f);
+      desiredYawVel = m_kaHlYawVel;
+      desiredPitchVel = m_kaHlPitchVel;
+      if (now >= m_kaHlPauseUntil) m_kaHlState = 3;
+    }
+  } else {
+    m_kaHlState = 0;
+    m_kaHlYawVel *= std::exp(-dt * 6.0f);
+    m_kaHlPitchVel *= std::exp(-dt * 6.0f);
+    desiredYawVel = 0.0f;
+    desiredPitchVel = 0.0f;
+  }
+
+  const float accelCap = (m_kaHlState == 1) ? 9500.0f : 3200.0f;
+  const float dvYaw =
+      clampf(desiredYawVel - m_kaHlYawVel, -accelCap * dt, accelCap * dt);
+  const float dvPitch =
+      clampf(desiredPitchVel - m_kaHlPitchVel, -accelCap * dt, accelCap * dt);
+  m_kaHlYawVel =
+      clampf(m_kaHlYawVel + dvYaw, -m_kaHlPeakCap, m_kaHlPeakCap);
+  m_kaHlPitchVel = clampf(m_kaHlPitchVel + dvPitch, -m_kaHlPeakCap * 0.65f,
+                          m_kaHlPeakCap * 0.65f);
+
+  float stepYaw = m_kaHlYawVel * dt;
+  float stepPitch = m_kaHlPitchVel * dt;
+  // Hard per-frame cap: even on a slow render frame the view never jumps more
+  // than ~11 deg in one tick-quantum, so there is no snap signature.
+  const float capYaw = std::min(9.5f, std::max(0.5f, m_kaHlPeakCap * dt));
+  const float capPitch = std::min(7.0f, std::max(0.4f, m_kaHlPeakCap * 0.8f * dt));
+  stepYaw = clampf(stepYaw, -capYaw, capYaw);
+  stepPitch = clampf(stepPitch, -capPitch, capPitch);
+
+  m_humTremPhY += dt * m_humTremHzY * kTau;
+  m_humTremPhP += dt * m_humTremHzP * kTau;
+  const float tremAmpY = m_humTremAmpY *
+                         (0.75f + 0.45f * stressNow +
+                          0.50f * (1.0f - energyNow));
+  const float tremAmpP = m_humTremAmpP *
+                         (0.75f + 0.45f * stressNow +
+                          0.50f * (1.0f - energyNow));
+  const float tremorYaw =
+      m_kaHlTremYaw + tremAmpY * std::sin(m_humTremPhY) *
+                          (0.8f + 0.2f * std::sin(ts * 0.43f * kTau + 0.7f));
+  const float tremorPitch =
+      m_kaHlTremPitch + tremAmpP * std::sin(m_humTremPhP) *
+                            (0.8f + 0.2f * std::sin(ts * 0.31f * kTau + 2.3f));
+
+  const float frameNoiseYaw = randomFloat(-0.04f, 0.04f);
+  const float frameNoisePitch = randomFloat(-0.035f, 0.035f);
+  // Mouse counts: real camera deltas are integer multiples of the player's
+  // sensitivity step, not arbitrary floats. Emit the same way.
+  const float mouseStep = m_humMouseStep > 0.0f ? m_humMouseStep : 0.075f;
+  const float rawStepYaw =
+      stepYaw + tremorYaw + m_kaHlJitYaw + frameNoiseYaw;
+  const float rawStepPitch =
+      stepPitch + tremorPitch + m_kaHlJitPitch + frameNoisePitch;
+  const float qStepYaw = std::round(rawStepYaw / mouseStep) * mouseStep;
+  const float qStepPitch = std::round(rawStepPitch / mouseStep) * mouseStep;
+  float newYaw = normalizeYaw(cur.yaw + qStepYaw);
+  float newPitch = clampf(cur.pitch + qStepPitch, -89.9f, 89.9f);
+
+  // Per-packet rotation budget: the server never sees a single PlayerAuthInput
+  // rotate more than a jittered human flick allows. Clamp in whole mouse-step
+  // units so the sensitivity GCD between packets stays intact; the anchor is
+  // the last packet's rotation, which is itself on the grid.
+  {
+    const float lastPktYaw = m_kaSentYaw.load(std::memory_order_relaxed);
+    const float lastPktPitch = m_kaSentPitch.load(std::memory_order_relaxed);
+    const int64_t lastPktAt = m_kaSentAt.load(std::memory_order_relaxed);
+    if (lastPktAt != 0 && now - lastPktAt <= 180 &&
+        std::isfinite(lastPktYaw) && std::isfinite(lastPktPitch)) {
+      const float allowYaw =
+          std::max(mouseStep,
+                   std::floor(m_kaHlTickCapDeg / mouseStep) * mouseStep);
+      const float allowPitch =
+          std::max(mouseStep,
+                   std::floor(m_kaHlTickCapDeg * 0.62f / mouseStep) * mouseStep);
+      const float dY = shortestDelta(lastPktYaw, newYaw);
+      if (std::fabs(dY) > allowYaw) {
+        newYaw = normalizeYaw(lastPktYaw +
+                              (dY > 0.0f ? allowYaw : -allowYaw));
+      }
+      const float dP = newPitch - lastPktPitch;
+      if (std::fabs(dP) > allowPitch) {
+        newPitch = clampf(lastPktPitch +
+                              (dP > 0.0f ? allowPitch : -allowPitch),
+                          -89.9f, 89.9f);
+      }
+    }
+  }
+
+  if (std::isfinite(newYaw) && std::isfinite(newPitch)) {
+    if (m_bridge.setViewAngles(player, newPitch, newYaw)) {
+      m_kaHlYaw = newYaw;
+      m_kaHlPitch = newPitch;
+      m_kaLastSentYaw = newYaw;
+      m_kaLastSentPitch = newPitch;
+      m_kaLastSentYawInit = true;
+      m_localYaw.store(newYaw, std::memory_order_relaxed);
+      m_localPitch.store(newPitch, std::memory_order_relaxed);
+    }
+  }
+  m_kaHlLastMs = now;
 }
 
 float AimAssist::kaReach(const Vec3 &eye, const Aabb &box) const {
@@ -1907,6 +2604,7 @@ Vec3 AimAssist::kaPatternPoint(void *actor, const Settings &settings,
 }
 
 void AimAssist::prepareKillauraTick(void *player) {
+  m_kaTickRotationSaved = false;
 
   if (!player) return;
 
@@ -1968,13 +2666,69 @@ void AimAssist::prepareKillauraTick(void *player) {
     m_kaJumpReleasePending = false;
   }
 
-  // Camera rotation is persistent and updated at render cadence.
+  // Visible rotation is driven per frame by kaHumanStep(); there is no
+  // silent rotation to commit before the tick or restore afterwards.
+}
+
+void AimAssist::finishKillauraTick(void *player) {
+  (void)player;
+  m_kaTickRotationSaved = false;
+
+  // No camera restore: the killaura rotation is the real visible view and is
+  // never committed/rolled back. Sprint restore stays delayed to the next
+  // prepareTick so the current tick's packet still reports sprint off (crit).
 }
 
 void AimAssist::updateKillaura(void *player, const Settings &settings,
                                float dt) {
   if (!player) return;
   const int64_t now = nowMs();
+
+  // ---- Human session state: low-HP stress, energy/fatigue, warmup ----
+  {
+    const float dtS = clampf(dt, 0.001f, 0.05f);
+    const float hpNow = gameecs::readHealth(player);
+    if (hpNow > 0.5f && hpNow <= 20.5f) {
+      const float targetStress =
+          clampf((9.0f - hpNow) / 8.0f, 0.0f, 1.0f) * 0.85f;
+      m_humStress += (targetStress - m_humStress) *
+                     clampf(dtS * 2.5f, 0.0f, 1.0f);
+    } else {
+      m_humStress *= std::exp(-dtS * 0.8f);
+    }
+    if (m_kaPending.valid && m_kaPending.actor) {
+      m_humLastCombatMs = now;
+      m_humEnergy = std::max(0.62f, m_humEnergy - dtS * 0.0045f);
+    } else if (now - m_humLastCombatMs > 2200) {
+      m_humEnergy = std::min(1.0f, m_humEnergy + dtS * 0.025f);
+    }
+    if (now - m_humLastCombatMs > 7000) {
+      m_humWarmup = std::max(0.0f, m_humWarmup - dtS * 0.08f);
+    }
+    Vec3 ownPos{};
+    if (m_bridge.getPosition(player, ownPos)) {
+      if (m_humPrevValid) {
+        const float dx = ownPos.x - m_humPrevX;
+        const float dz = ownPos.z - m_humPrevZ;
+        const float sp = std::sqrt(dx * dx + dz * dz) / dtS;
+        m_humSpeed += (clampf(sp, 0.0f, 8.0f) - m_humSpeed) *
+                      clampf(dtS * 10.0f, 0.0f, 1.0f);
+      }
+      m_humPrevX = ownPos.x;
+      m_humPrevZ = ownPos.z;
+      m_humPrevValid = true;
+      const float mv = clampf(m_humSpeed / 4.3f, 0.0f, 1.25f);
+      const float tf = static_cast<float>(now) * 0.001f;
+      m_humOwnSwayYaw =
+          mv * 0.16f * std::sin(tf * 6.2831853f * 1.1f + 0.7f);
+      m_humOwnSwayPitch =
+          mv * 0.11f * std::sin(tf * 6.2831853f * 2.3f + 1.9f);
+    } else {
+      m_humPrevValid = false;
+      m_humOwnSwayYaw *= 0.9f;
+      m_humOwnSwayPitch *= 0.9f;
+    }
+  }
 
   // Keep target selection and pose updates at render cadence. Only the crit
   // state sampling is tied to the game's 20 Hz movement cadence; the old
@@ -2069,6 +2823,7 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
     if (m_bridge.getActorBounds(m_kaLockedTarget, box) &&
         gameecs::readHealth(m_kaLockedTarget) > 0.05f &&
         !Esp::instance().isFriend(m_kaLockedTarget) &&
+        !(settings.antiBot && AntiBot::instance().isBot(m_kaLockedTarget)) &&
         kaReach(eye, box) <= settings.killauraLockBreakDistance) {
       lockedValid = true;
       lockedBox = box;
@@ -2110,6 +2865,7 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
       if (!actor || actor == player) continue;
       if (!m_bridge.isPlayer(actor)) continue;
       if (Esp::instance().isFriend(actor)) continue;
+      if (settings.antiBot && AntiBot::instance().isBot(actor)) continue;
       if (gameecs::readHealth(actor) <= 0.05f) continue;
       Aabb box{};
       if (!m_bridge.getActorBounds(actor, box)) continue;
@@ -2135,71 +2891,92 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
   if (best) m_kaLockedTarget = best;
 
   if (!best) {
-    m_kaPending.valid = false;
-    m_kaYawVelocity = m_kaPitchVelocity = 0.0f;
+    if (m_kaPending.valid && m_kaPending.actor) {
+      Aabb box{};
+      const bool ok = m_bridge.getActorBounds(m_kaPending.actor, box) &&
+                      gameecs::readHealth(m_kaPending.actor) > 0.05f &&
+                      kaReach(eye, box) <= settings.killauraLockBreakDistance;
+      if (!ok) m_kaPending.valid = false;
+    }
+    kaHumanStep(dt, settings, player, nullptr, 0.0f, 0.0f);
     return;
   }
 
-  // Keep the aim anchored to the moving box, away from its edges.
+  // Re-seed the slow wander/orbit every few seconds. A fixed phase for a
+  // whole session is a stable rotation fingerprint even if the instantaneous
+  // numbers look random.
+  if (m_kaNextWanderReinit == 0 || now >= m_kaNextWanderReinit) {
+    m_kaWanderAmpYaw = randomFloat(0.45f, 3.20f);
+    m_kaWanderAmpPitch = randomFloat(0.30f, 2.20f);
+    m_kaWanderFreqYaw = randomFloat(0.22f, 1.25f);
+    m_kaWanderFreqPitch = randomFloat(0.18f, 1.05f);
+    m_kaWanderPhaseYaw = randomFloat(0.0f, 6.2831853f);
+    m_kaWanderPhaseYaw2 = randomFloat(0.0f, 6.2831853f);
+    m_kaWanderPhasePitch = randomFloat(0.0f, 6.2831853f);
+    m_kaOrbitPhaseX = randomFloat(0.0f, 6.2831853f);
+    m_kaOrbitPhaseY = randomFloat(0.0f, 6.2831853f);
+    m_kaOrbitPhaseZ = randomFloat(0.0f, 6.2831853f);
+    m_kaOrbitFreqX = randomFloat(0.20f, 1.05f);
+    m_kaOrbitFreqY = randomFloat(0.15f, 0.85f);
+    m_kaOrbitFreqZ = randomFloat(0.18f, 0.95f);
+    m_kaOrbitRadius = randomFloat(0.012f, 0.070f);
+    m_kaTurnDegPerSec = randomFloat(1050.0f, 2400.0f);
+    m_kaFieldJitterScale = randomFloat(0.50f, 2.00f);
+    m_kaNextWanderReinit = now + randomInt(4200, 11000);
+  }
+
   const Vec3 centerPoint{(bestBox.min.x + bestBox.max.x) * 0.5f,
                          (bestBox.min.y + bestBox.max.y) * 0.5f,
                          (bestBox.min.z + bestBox.max.z) * 0.5f};
-  ViewAngles current{};
-  if (!m_bridge.getViewAngles(player, current) ||
-      !std::isfinite(current.yaw) || !std::isfinite(current.pitch)) {
-    m_kaPending.valid = false;
-    m_kaYawVelocity = m_kaPitchVelocity = 0.0f;
-    return;
+  // Visible mode: the tracked point wanders slowly over the body (head /
+  // upper chest, a little left/right of centre) instead of pinning the exact
+  // geometric centre. This keeps the crosshair alive on a still target and
+  // distributes hit vectors across the real hitbox instead of a single spot.
+  Vec3 aimPoint = centerPoint;
+  if (settings.killauraAttackHumanize) {
+    const float bx = bestBox.max.x - bestBox.min.x;
+    const float by = bestBox.max.y - bestBox.min.y;
+    const float bz = bestBox.max.z - bestBox.min.z;
+    const float tsec = static_cast<float>(now) * 0.001f;
+    const float ox = std::sin(tsec * 0.62f + m_kaWanderPhaseYaw) * 0.10f +
+                     std::sin(tsec * 0.23f + m_kaOrbitPhaseX) * 0.05f;
+    const float oz = std::sin(tsec * 0.55f + m_kaWanderPhasePitch) * 0.10f +
+                     std::sin(tsec * 0.29f + m_kaOrbitPhaseZ) * 0.05f;
+    const float hf = 0.46f + 0.10f * std::sin(tsec * 0.41f + m_kaOrbitPhaseY);
+    aimPoint.x = centerPoint.x + clampf(ox, -0.14f, 0.14f) * bx;
+    aimPoint.z = centerPoint.z + clampf(oz, -0.14f, 0.14f) * bz;
+    aimPoint.y = clampf(bestBox.min.y + by * hf,
+                        bestBox.min.y + 0.08f, bestBox.max.y - 0.06f);
   }
-  Vec3 aimPoint{};
-  float bestPointScore = 1.0e9f;
-  bool havePoint = false;
-  for (float height : {0.65f, 0.50f, 0.82f, 0.35f}) {
-    const Vec3 candidate{centerPoint.x,
-        bestBox.min.y + (bestBox.max.y - bestBox.min.y) * height,
-        centerPoint.z};
-    if (!m_bridge.hasLineOfSight(player, eye, candidate)) continue;
-    const Angles angles = calculateAnglesToPoint(candidate);
-    if (!std::isfinite(angles.yaw) || !std::isfinite(angles.pitch)) continue;
-    const float yawError = shortestDelta(current.yaw, angles.yaw);
-    const float pitchError = angles.pitch - current.pitch;
-    const float score = yawError * yawError + pitchError * pitchError;
-    if (score < bestPointScore) {
-      bestPointScore = score;
-      aimPoint = candidate;
-      havePoint = true;
-    }
-  }
-  if (!havePoint) {
-    m_kaPending.valid = false;
-    m_kaYawVelocity = m_kaPitchVelocity = 0.0f;
-    return;
-  }
-  if (m_kaPending.actor != best) {
-    m_kaYawVelocity = m_kaPitchVelocity = 0.0f;
-  }
+  m_eye = eye;
   const Angles aim = calculateAnglesToPoint(aimPoint);
-  const float targetYaw = camera::advance(current.yaw, aim.yaw,
-      m_kaYawVelocity, settings.killauraRotationSpeed, dt, true);
-  const float targetPitch = camera::advance(current.pitch, aim.pitch,
-      m_kaPitchVelocity, settings.killauraRotationSpeed * 0.7f, dt, false);
-  if (!m_bridge.setViewAngles(player, targetPitch, targetYaw)) {
-    m_kaPending.valid = false;
-    m_kaYawVelocity = m_kaPitchVelocity = 0.0f;
-    return;
-  }
+  const float targetYaw =
+      normalizeYaw(m_kaLastSentYaw + shortestDelta(m_kaLastSentYaw, aim.yaw));
+  const float targetPitch = aim.pitch;
 
   // Killaura20 forceJump: only Smart/OnlyCrit needs it, full killaura reach,
   // and never while in water/ladder.
-  if (settings.killauraAutoJump && settings.onlyCrit && m_kaCritOnGround &&
-      !m_kaCritInWater && !m_kaCritOnLadder &&
-      bestDist <= settings.killauraDistance &&
-      now >= m_kaJumpCooldownUntil && m_kaJumpPulseTicks == 0) {
-    m_kaJumpPulseTicks = 1;
-    m_kaJumpCooldownUntil =
-        now + m_kaJumpCooldownBaseMs +
-        static_cast<int64_t>(randomFloat(
-            0.0f, static_cast<float>(m_kaJumpCooldownJitterMs)));
+  {
+    const bool wantJump =
+        settings.killauraAutoJump && settings.onlyCrit && m_kaCritOnGround &&
+        !m_kaCritInWater && !m_kaCritOnLadder && m_humConsecutiveCrits < 2 &&
+        bestDist <= settings.killauraDistance &&
+        now >= m_kaJumpCooldownUntil && m_kaJumpPulseTicks == 0;
+    if (wantJump) {
+      if (m_humNextJumpTryAt == 0) {
+        m_humNextJumpTryAt = now + randomInt(60, 210);
+      } else if (now >= m_humNextJumpTryAt &&
+                 randomFloat(0.0f, 1.0f) < 0.72f) {
+        m_kaJumpPulseTicks = 1;
+        m_humNextJumpTryAt = 0;
+        m_kaJumpCooldownUntil =
+            now + m_kaJumpCooldownBaseMs +
+            static_cast<int64_t>(randomFloat(
+                0.0f, static_cast<float>(m_kaJumpCooldownJitterMs)));
+      }
+    } else if (!wantJump) {
+      m_humNextJumpTryAt = 0;
+    }
   }
 
   if (m_kaPending.actor != best) {
@@ -2216,7 +2993,10 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
   m_kaPending.pitch = targetPitch;
   m_kaPending.valid = true;
 
-  // Vanilla input serializes the same angles the player sees.
+  // Steer the real visible view toward the humanized aim point. The outgoing
+  // packets carry this rotation as-is: no packet rewriting, no silent aim,
+  // no applyTurnDelta.
+  kaHumanStep(dt, settings, player, best, targetYaw, targetPitch);
 }
 
 bool AimAssist::handleKillauraPacket(void *packet) {
@@ -2230,9 +3010,88 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   auto *rot = reinterpret_cast<float *>(
       static_cast<char *>(packet) + offsets::kPlayerAuthInputRot);
 
+  // Rotation the game itself had built into this packet (and therefore the
+  // basis its movement vectors were computed with). Kept so the substituted
+  // visible rotation can be carried consistently into every other rotation
+  // field of the same packet.
+  const float pktYawBefore = rot[1];
+
+  // Substitute the outgoing rotation with the exact visible human rotation.
+  // Even if the game's camera/input code wrote a different value into the
+  // packet, the server now receives the rotation that is rendered and that
+  // all movement input was computed with (no silent desync).
+  if (m_kaLastSentYawInit && std::isfinite(m_kaLastSentYaw) &&
+      std::isfinite(m_kaLastSentPitch)) {
+    rot[0] = m_kaLastSentPitch;
+    rot[1] = m_kaLastSentYaw;
+  }
+  // Keep every rotation field in the auth input coherent with the visible
+  // view: head yaw, interaction rotation and the camera orientation vector.
+  // Leaving them on the old angle while rot says the new one is an
+  // instant, trivially detectable internal inconsistency (and makes the
+  // server validate the attack against a stale interaction direction).
+  {
+    const float viewPitch = rot[0];
+    const float viewYaw = rot[1];
+    constexpr float kDegToRadPkt = 3.14159265358979323846f / 180.0f;
+    *reinterpret_cast<float *>(static_cast<char *>(packet) +
+                               offsets::kPlayerAuthInputYHeadRot) = viewYaw;
+    auto *interact = reinterpret_cast<float *>(
+        static_cast<char *>(packet) +
+        offsets::kPlayerAuthInputInteractRotation);
+    interact[0] = viewPitch;
+    interact[1] = viewYaw;
+    const float yawRad = viewYaw * kDegToRadPkt;
+    const float pitchRad = viewPitch * kDegToRadPkt;
+    const float cosPitch = std::cos(pitchRad);
+    auto *camera = reinterpret_cast<float *>(
+        static_cast<char *>(packet) +
+        offsets::kPlayerAuthInputCameraOrientation);
+    camera[0] = -std::sin(yawRad) * cosPitch;
+    camera[1] = -std::sin(pitchRad);
+    camera[2] = std::cos(yawRad) * cosPitch;
+    // If the packet originally carried a different yaw (the game computed
+    // movement/world intent before the latest visible frame), rotate the
+    // horizontal move vectors by the same delta. World-space intent is
+    // preserved, so server movement matches the client simulation even
+    // though the reported look direction now points at the humanized aim.
+    if (std::isfinite(pktYawBefore)) {
+      float yawDelta = std::fmod(pktYawBefore - viewYaw + 180.0f, 360.0f);
+      if (yawDelta < 0.0f) yawDelta += 360.0f;
+      yawDelta -= 180.0f;
+      if (std::fabs(yawDelta) > 0.35f) {
+        const float d = yawDelta * kDegToRadPkt;
+        const float c = std::cos(d);
+        const float sn = std::sin(d);
+        const uintptr_t moveOffsets[] = {
+            offsets::kPlayerAuthInputMove,
+            offsets::kPlayerAuthInputRawMoveVector,
+            offsets::kPlayerAuthInputAnalogMoveVector};
+        for (uintptr_t off : moveOffsets) {
+          auto *v =
+              reinterpret_cast<float *>(static_cast<char *>(packet) + off);
+          const float x = v[0];
+          const float z = v[1];
+          v[0] = x * c - z * sn;
+          v[1] = x * sn + z * c;
+        }
+      }
+    }
+  }
+  // Remember the exact rotation that leaves the client in this packet, plus
+  // the previous packet's rotation (the server may still be on it when the
+  // attack transaction is processed).
+  const float prevYaw = m_kaSentYaw.load(std::memory_order_relaxed);
+  const float prevPitch = m_kaSentPitch.load(std::memory_order_relaxed);
+  const int64_t prevAt = m_kaSentAt.load(std::memory_order_relaxed);
+  m_kaPrevSentYaw.store(prevYaw, std::memory_order_relaxed);
+  m_kaPrevSentPitch.store(prevPitch, std::memory_order_relaxed);
+  m_kaPrevSentAt.store(prevAt, std::memory_order_relaxed);
+  m_kaSentYaw.store(rot[1], std::memory_order_relaxed);
+  m_kaSentPitch.store(rot[0], std::memory_order_relaxed);
+  m_kaSentAt.store(nowMs(), std::memory_order_relaxed);
+
   // Keep sprint off for a short server-visible window around the crit hit.
-  // This avoids the one-packet on/off/on pulse while the local sprint state
-  // is restored immediately after the attack call.
   if (settings.onlyCrit && nowMs() < m_kaSprintPacketSuppressUntil) {
     auto *bits = reinterpret_cast<uint64_t *>(
         static_cast<char *>(packet) + offsets::kPlayerAuthInputInputData);
@@ -2242,15 +3101,20 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     bits[26 >> 6] |= 1ULL << (26 & 63);    // STOP_SPRINTING
   }
 
+  // Rotation/input fields are now kept coherent with the visible view; this
+  // hook validates the hit against that exact rotation and queues the attack.
   if (!m_kaPending.valid || !m_kaPending.actor) return true;
 
   void *player = m_bridge.getLocalPlayer();
   if (!player) return true;
+  const int64_t now = nowMs();
   void *target = m_kaPending.actor;
+
   Aabb box{};
   if (!m_bridge.getActorBounds(target, box) ||
       gameecs::readHealth(target) <= 0.05f ||
-      Esp::instance().isFriend(target)) {
+      Esp::instance().isFriend(target) ||
+      (settings.antiBot && AntiBot::instance().isBot(target))) {
     m_kaPending.valid = false;
     return true;
   }
@@ -2262,26 +3126,17 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     eye = {pos.x, pos.y + 1.62f, pos.z};
   }
   m_eye = eye;
-
-  const int64_t now = nowMs();
   m_kaLastPacketMs = now;
 
-  // Read vanilla packet angles for attack validation; never rewrite them.
-  const float targetPitch = rot[0];
-  const float targetYaw = rot[1];
-  if (!std::isfinite(targetYaw) || !std::isfinite(targetPitch) ||
-      std::fabs(targetPitch) > 90.0f) return true;
-  const float wallExpand = 0.0f;
-  const float t = kaRayAabb(eye, targetYaw, targetPitch, box, 0.0f);
-  if (!std::isfinite(t) || t >= 1.0e8f ||
-      t > settings.killauraDistance) return true;
-  const Vec3 direction = directionFromAngles({targetPitch, targetYaw});
-  const Vec3 attackHitPoint{eye.x + direction.x * t,
-                            eye.y + direction.y * t,
-                            eye.z + direction.z * t};
+  const float viewPitch = rot[0];
+  const float viewYaw = rot[1];
+  if (!std::isfinite(viewPitch) || !std::isfinite(viewYaw)) return true;
 
+  const float maxReach =
+      settings.antiCheatMode ? std::min(settings.killauraDistance, 3.0f)
+                             : settings.killauraDistance;
   const float distNow = kaReach(eye, box);
-  if (distNow > settings.killauraDistance) return true;
+  if (distNow > maxReach + 0.3f) return true;
 
   const bool landed = gameecs::hasOnGround(player);
   if (landed) {
@@ -2297,15 +3152,11 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     }
   }
 
-  // Attack timing remains independent of the visible camera controller.
+  bool tryCrit = settings.onlyCrit;
   if (settings.onlyCrit) {
-    // One crit per airtime, and hit early in the fall instead of waiting
-    // until the randomised interval expires near the ground.
+    // One crit per airtime, hit early in the fall.
     if (!kaCritReady(settings) || landed || m_kaCritDoneInAir) return true;
     const float room = m_kaGroundValid ? kaFallRoom(player) : 99.0f;
-    // Vary where in the fall the hit lands. A fixed "attack on the first
-    // falling tick" is a strong jump/crit correlation; when there is enough
-    // room, wait 0-55 ms and still land well before the ground.
     if (m_kaCritFireAt == 0) {
       m_kaCritFireAt = now + randomInt(0, 55);
     }
@@ -2315,38 +3166,28 @@ bool AimAssist::handleKillauraPacket(void *packet) {
       if (now < m_kaNextCritAt) return true;
       if (m_kaGroundValid && room < 0.30f) return true;
     }
+    // Real players do not land every single jump-crit. After two crits in a
+    // row, and on ~28% of the other swings, mistime the sprint reset and
+    // deliver a normal hit instead.
+    if (m_humConsecutiveCrits >= 2 || randomFloat(0.0f, 1.0f) < 0.28f) {
+      tryCrit = false;
+      if (now < m_kaNextAtkAt) return true;
+    }
   } else {
     if (now < m_kaNextAtkAt) return true;
   }
 
-  // Never hit through blocks, regardless of the UI toggle.
-  if (kaWallBeforeHit(player, eye, targetYaw, targetPitch, box,
-                      wallExpand)) {
-    static std::atomic<int> s_wallRejects{0};
-    if (s_wallRejects.fetch_add(1, std::memory_order_relaxed) < 12) {
-      aimbot::diagLog(kTag, "ka wall reject dist=%.2f",
-                      static_cast<double>(distNow));
-    }
-    return true;
-  }
-
-  const float expand = settings.killauraHitExpand +
-                       (settings.killauraAttackTargetPurpose ? 0.2f : 0.0f);
-  if (kaRayAabb(eye, targetYaw, targetPitch, box, expand) >= 1.0e8f) {
-    return true;
-  }
-
-  // Never call GameMode::attack from the packet/network thread: the target
-  // can die and be freed while that thread is still using it. Queue the hit
-  // and execute it from the game thread in processKillauraAttack().
+  // Click model: queue a swing whenever the human click timer fires and the
+  // target is in reach. Whether it lands is decided at execution time on the
+  // exact rotation the server received; otherwise it becomes a real empty
+  // swing (whiff), which produces a natural swing/hit ratio instead of
+  // attacking only on perfectly aligned ticks.
   {
     std::lock_guard<std::mutex> lock(m_kaAttackMutex);
-    if (m_kaAttackRequest.actor &&
-        now - m_kaAttackRequest.atMs < 80) {
+    if (m_kaAttackRequest.actor && now - m_kaAttackRequest.atMs < 60) {
       return true;
     }
-    // Script stripSprint(): the crit packet must not carry any sprint flag.
-    if (settings.onlyCrit) {
+    if (tryCrit) {
       auto *bits = reinterpret_cast<uint64_t *>(
           static_cast<char *>(packet) + offsets::kPlayerAuthInputInputData);
       auto clearBit = [bits](int bit) {
@@ -2356,19 +3197,19 @@ bool AimAssist::handleKillauraPacket(void *packet) {
       clearBit(20);  // SPRINTING
       clearBit(25);  // START_SPRINTING
       bits[26 >> 6] |= 1ULL << (26 & 63); // STOP_SPRINTING
+    } else {
+      m_kaNextAtkAt = now + randomInt(25, 50);
     }
     m_kaAttackRequest.actor = target;
     m_kaAttackRequest.player = player;
-    m_kaAttackRequest.hit = attackHitPoint;
-    m_kaAttackRequest.yaw = targetYaw;
-    m_kaAttackRequest.pitch = targetPitch;
+    m_kaAttackRequest.hit = m_kaPending.centerPoint;
+    m_kaAttackRequest.yaw = viewYaw;
+    m_kaAttackRequest.pitch = viewPitch;
     m_kaAttackRequest.atMs = now;
-    m_kaAttackRequest.crit = settings.onlyCrit;
-    // No post-queue tick delay for crits: the attack must use the same tick
-    // whose auth-input packet had its sprint bits stripped. Timing jitter is
-    // provided by the 20-120 ms pre-queue hold instead.
+    m_kaAttackRequest.crit = tryCrit;
     m_kaAttackRequest.delayTicks = 0;
-    if (settings.onlyCrit) {
+    m_kaAttackRequest.whiff = false;
+    if (tryCrit) {
       m_kaSprintPacketSuppressUntil =
           now + static_cast<int64_t>(randomFloat(65.0f, 110.0f));
     }
@@ -2377,7 +3218,10 @@ bool AimAssist::handleKillauraPacket(void *packet) {
     m_kaAimOffsetUntil = 0;
     m_kaFreshHitValid = false;
     m_kaFreshHitActor = nullptr;
-
+    m_kaMissRolled = false;
+    m_kaMissThisAttempt = false;
+    m_kaDecoyPending = 0;
+    m_kaNextDecoyAt = 0;
   }
   return true;
 }
@@ -2392,6 +3236,9 @@ void AimAssist::processKillauraAttack() {
   if (!request.actor) return;
 
   const int64_t now = nowMs();
+  const Settings settings = getSettings();
+  if (!settings.killaura) return;
+
   if (now - request.atMs > 150) {
     m_kaNextAtkAt = 0;
     return;
@@ -2399,45 +3246,31 @@ void AimAssist::processKillauraAttack() {
 
   void *player = m_bridge.getLocalPlayer();
   if (!player) return;
-  // A hit queued before a world/player change must never reach the new session.
   if (request.player != player || request.actor == player) {
     m_kaNextAtkAt = 0;
     return;
   }
 
-  const Settings settings = getSettings();
-  if (!settings.killaura) return;
-
-  if (settings.killauraAttackHumanize && request.delayTicks > 0) {
-    --request.delayTicks;
-    request.atMs = now;
-    std::lock_guard<std::mutex> lock(m_kaAttackMutex);
-    if (!m_kaAttackRequest.actor) m_kaAttackRequest = request;
-    return;
-  }
+  auto deferSwing = [&](int loMs, int hiMs) {
+    m_kaNextAtkAt = now + randomInt(loMs, hiMs);
+  };
 
   const bool isPlayer = m_bridge.isPlayer(request.actor);
   const bool live = m_bridge.isActorLive(request.actor);
   const float health = gameecs::readHealth(request.actor);
   if (!isPlayer || !live || health <= 0.05f ||
-      Esp::instance().isFriend(request.actor)) {
-    static std::atomic<int> s_rejectLog{0};
-    if (s_rejectLog.fetch_add(1, std::memory_order_relaxed) < 8) {
-      aimbot::diagLog(kTag,
-                      "ka reject actor=%p player=%d live=%d hp=%.2f",
-                      request.actor, isPlayer ? 1 : 0, live ? 1 : 0,
-                      static_cast<double>(health));
-    }
+      Esp::instance().isFriend(request.actor) ||
+      (settings.antiBot && AntiBot::instance().isBot(request.actor))) {
     if (m_kaPending.actor == request.actor) m_kaPending.valid = false;
     if (m_kaLockedTarget == request.actor) m_kaLockedTarget = nullptr;
-    m_kaNextAtkAt = 0;
+    deferSwing(120, 340);
     return;
   }
 
   Aabb box{};
   if (!m_bridge.getActorBounds(request.actor, box)) {
     if (m_kaPending.actor == request.actor) m_kaPending.valid = false;
-    m_kaNextAtkAt = 0;
+    deferSwing(120, 320);
     return;
   }
 
@@ -2447,45 +3280,181 @@ void AimAssist::processKillauraAttack() {
     if (!m_bridge.getPosition(player, pos)) return;
     eye = {pos.x, pos.y + 1.62f, pos.z};
   }
+  const float maxReach =
+      settings.antiCheatMode ? std::min(settings.killauraDistance, 3.0f)
+                             : settings.killauraDistance;
   const float hitDistance = kaReach(eye, box);
-  if (hitDistance > settings.killauraDistance) {
-    m_kaNextAtkAt = 0;
+  if (hitDistance > maxReach) {
+    deferSwing(90, 260);
     return;
   }
 
-  ViewAngles current{};
-  if (!m_bridge.getViewAngles(player, current) ||
-      !std::isfinite(current.yaw) || !std::isfinite(current.pitch)) return;
-  const float hitT = kaRayAabb(eye, current.yaw, current.pitch, box, 0.0f);
-  if (!std::isfinite(hitT) || hitT >= 1.0e8f ||
-      hitT > settings.killauraDistance ||
-      kaWallBeforeHit(player, eye, current.yaw, current.pitch, box, 0.0f)) {
-    m_kaNextAtkAt = 0;
-    return;
+  // Roll the next human click interval before the swing so a whiff still
+  // consumes the interval exactly like a real click does.
+  {
+    if (settings.onlyCrit) {
+      m_kaNextAtkAt =
+          now + static_cast<int64_t>(randomFloat(340.0f, 680.0f));
+    } else {
+      const float cpsLo = clampf(settings.killauraCpsMin, 1.0f, 15.0f);
+      const float cpsHi = clampf(settings.killauraCpsMax, cpsLo, 20.0f);
+      const float stress = clampf(m_humStress, 0.0f, 1.0f);
+      const float energy = clampf(m_humEnergy, 0.6f, 1.0f);
+      float cps = randomFloat(cpsLo, cpsHi);
+      cps *= (1.0f + 0.16f * stress) * (0.86f + 0.14f * energy);
+      cps = clampf(cps, 1.0f, 20.0f);
+      float interval = 1000.0f / cps;
+      if (m_humBurstLeft > 0 && now < m_humBurstUntil) {
+        --m_humBurstLeft;
+        interval = m_humBurstIntervalMs * randomFloat(0.88f, 1.10f);
+      } else if (randomFloat(0.0f, 1.0f) < 0.28f) {
+        m_humBurstLeft = randomInt(1, 4);
+        m_humBurstIntervalMs =
+            1000.0f / clampf(cpsHi * randomFloat(1.0f, 1.12f), 1.0f, 20.0f);
+        m_humBurstUntil =
+            now + static_cast<int64_t>(m_humBurstIntervalMs *
+                                       static_cast<float>(m_humBurstLeft + 1) *
+                                       1.35f);
+        interval *= randomFloat(0.90f, 1.05f);
+      } else {
+        interval *= randomFloat(0.90f, 1.16f);
+        if (randomFloat(0.0f, 1.0f) < 0.09f) {
+          interval += randomFloat(120.0f, 420.0f);
+        }
+        if (randomFloat(0.0f, 1.0f) < 0.06f) interval *= 0.55f;
+      }
+      m_kaNextAtkAt =
+          now + static_cast<int64_t>(std::max(interval, 55.0f));
+    }
   }
-  const Vec3 direction = directionFromAngles(current);
-  request.hit = {eye.x + direction.x * hitT, eye.y + direction.y * hitT,
-                 eye.z + direction.z * hitT};
 
-  // Killaura20 javaAttackDelay: 575 ms with +/-30 ms. Take it before the
-  // game call so the packet thread cannot queue a second hit.
-  constexpr float kScriptAttackDelayMs = 575.0f;
-  constexpr float kScriptDelayRndMs = 30.0f;
-  m_kaNextAtkAt = now + kScriptAttackDelayMs +
-                  randomFloat(-kScriptDelayRndMs, kScriptDelayRndMs);
+  // The hit must lie on the exact rotation the server last received.
+  const float sentYaw = m_kaSentYaw.load(std::memory_order_relaxed);
+  const float sentPitch = m_kaSentPitch.load(std::memory_order_relaxed);
+  const int64_t sentAt = m_kaSentAt.load(std::memory_order_relaxed);
+  bool canHit = std::isfinite(sentYaw) && std::isfinite(sentPitch) &&
+                sentAt != 0 && now - sentAt <= 250;
 
-  // A queued crit must still be falling at execution time. This removes the
-  // occasional hit that fired right after landing / while ascending, which
-  // looked like a delayed non-crit and felt "stuck".
+  // Strict: the ray must intersect the REAL hitbox (no expand). An expanded
+  // hitbox produces a hit vector that is not on the sent rotation ray, which
+  // is exactly what hit-validation anticheats flag.
+  const float hitExpand = 0.0f;
+  const float execWallExpand = 0.02f;
+
+  if (canHit &&
+      kaRayAabb(eye, sentYaw, sentPitch, box, hitExpand) >= 1.0e8f) {
+    canHit = false;
+  }
+  // If the rotation moved fast between the last two packets, the server may
+  // still hold the previous rotation when the attack arrives; require that
+  // rotation to hit as well so the hit is valid regardless of packet order.
+  if (canHit) {
+    const float prevYaw = m_kaPrevSentYaw.load(std::memory_order_relaxed);
+    const float prevPitch = m_kaPrevSentPitch.load(std::memory_order_relaxed);
+    const int64_t prevAt = m_kaPrevSentAt.load(std::memory_order_relaxed);
+    if (prevAt != 0 && now - prevAt <= 450 && std::isfinite(prevYaw) &&
+        std::isfinite(prevPitch)) {
+      const float dyaw = std::fabs(shortestDelta(prevYaw, sentYaw));
+      const float dpitch = std::fabs(sentPitch - prevPitch);
+      // A hit on a big-turn tick is both where turn checks fire and where
+      // packet-order ambiguity makes the server validate against the old
+      // angle. Never click while the crosshair is still sweeping.
+      if (dyaw + dpitch > 14.0f) canHit = false;
+      if (canHit && dyaw + dpitch > 0.35f &&
+          kaRayAabb(eye, prevYaw, prevPitch, box, 0.0f) >= 1.0e8f) {
+        canHit = false;
+      }
+    }
+  }
+  // Do not click mid-flick: a human clicks on a steady crosshair, and a
+  // stationary rotation also removes any packet-order ambiguity.
+  {
+    const float angSpeed =
+        std::sqrt(m_kaHlYawVel * m_kaHlYawVel +
+                  m_kaHlPitchVel * m_kaHlPitchVel);
+    if (angSpeed > 200.0f) canHit = false;
+  }
+  if (canHit &&
+      kaWallBeforeHit(player, eye, sentYaw, sentPitch, box, execWallExpand)) {
+    canHit = false;
+  }
   if (request.crit &&
       (gameecs::hasOnGround(player) || m_kaCritMotionY >= 0.0f)) {
-    m_kaNextAtkAt = 0;
+    canHit = false;
+  }
+
+  // Ordinary human misclicks: a small share of swings land on empty air even
+  // when the ray is on the box, plus a forced one after a long clean streak
+  // so accuracy never looks like a perfect 100% pattern.
+  bool humanMiss = false;
+  if (canHit) {
+    const float missChance =
+        0.035f + 0.025f * clampf(m_humStress, 0.0f, 1.0f);
+    if (m_kaHitsSinceMiss >= m_kaMissForceAfter ||
+        randomFloat(0.0f, 1.0f) < missChance) {
+      canHit = false;
+      humanMiss = true;
+    }
+  }
+
+  if (!canHit) {
+    // Real empty swing: animation only, no attack transaction, no damage.
+    // This is what a human looks like clicking during a flick, a target
+    // switch, or when the enemy slips out of the crosshair.
+    if (humanMiss) {
+      m_kaHitsSinceMiss = 0;
+      m_kaMissForceAfter = 22 + randomInt(0, 38);
+    }
+    if (request.crit) {
+      m_kaCritFireAt = now + randomInt(70, 160);
+      m_kaNextCritAt = now + randomInt(80, 190);
+    }
+    const bool swung = m_bridge.swingHand();
+    m_humClickKickYaw += randomFloat(-0.32f, 0.32f);
+    m_humClickKickPitch += randomFloat(-0.24f, 0.24f);
+    static std::atomic<int> s_whiffLog{0};
+    if (swung && s_whiffLog.fetch_add(1, std::memory_order_relaxed) < 8) {
+      aimbot::diagLog(kTag, "ka whiff dist=%.2f",
+                      static_cast<double>(hitDistance));
+    }
     return;
   }
 
-  // Crit sprint reset: only for the attack call itself, then restore in the
-  // same tick. The auth-input packet for this tick already has every sprint
-  // bit cleared, so the server sees a clean crit without losing sprint.
+  Vec3 hitPoint = request.hit;
+  {
+    const float tIn = kaRayAabb(eye, sentYaw, sentPitch, box, 0.0f);
+    if (tIn < 1.0e8f) {
+      const float yr = sentYaw * kDegToRad;
+      const float pr = sentPitch * kDegToRad;
+      const float cp = std::cos(pr);
+      const float dir[3] = {-std::sin(yr) * cp, -std::sin(pr),
+                            std::cos(yr) * cp};
+      const float o[3] = {eye.x, eye.y, eye.z};
+      const float mn[3] = {box.min.x, box.min.y, box.min.z};
+      const float mx[3] = {box.max.x, box.max.y, box.max.z};
+      float tOut = 1.0e9f;
+      for (int i = 0; i < 3; ++i) {
+        if (std::fabs(dir[i]) > 1.0e-6f) {
+          const float t1 = (mn[i] - o[i]) / dir[i];
+          const float t2 = (mx[i] - o[i]) / dir[i];
+          const float hi = std::max(t1, t2);
+          if (hi < tOut) tOut = hi;
+        }
+      }
+      float tMid = tIn + 0.05f;
+      if (tOut > tIn && tOut < 1.0e8f) {
+        const float depth = std::min(tOut - tIn, 1.2f);
+        // Vary the hit point along the ray chord instead of always taking the
+        // midpoint, so the client-side hit vector is not a constant geometric
+        // signature while still lying exactly on the sent rotation ray.
+        tMid = tIn + depth * randomFloat(0.25f, 0.75f);
+      }
+      hitPoint.x = clampf(eye.x + dir[0] * tMid, box.min.x, box.max.x);
+      hitPoint.y = clampf(eye.y + dir[1] * tMid, box.min.y, box.max.y);
+      hitPoint.z = clampf(eye.z + dir[2] * tMid, box.min.z, box.max.z);
+    }
+  }
+
   bool sprintWasOn = false;
   if (request.crit) {
     gameecs::MoveInputState input{};
@@ -2496,7 +3465,7 @@ void AimAssist::processKillauraAttack() {
     gameecs::setSprintingFlag(player, false);
   }
 
-  const bool attacked = m_bridge.attackActor(request.actor, request.hit);
+  const bool attacked = m_bridge.attackActor(request.actor, hitPoint);
 
   if (request.crit && sprintWasOn) {
     gameecs::setMoveSprinting(player, true);
@@ -2506,9 +3475,13 @@ void AimAssist::processKillauraAttack() {
   }
 
   if (!attacked) {
-    m_kaNextAtkAt = 0;
+    deferSwing(80, 200);
     return;
   }
+
+  m_humWarmup = std::min(1.0f, m_humWarmup + 0.12f);
+  m_humClickKickYaw += randomFloat(-0.42f, 0.42f);
+  m_humClickKickPitch += randomFloat(-0.32f, 0.32f);
 
   aimbot::diagLog(
       kTag, "ka hit vy=%.3f fall=%.3f room=%.2f dist=%.2f crit=%d sprint=%d",
@@ -2518,14 +3491,12 @@ void AimAssist::processKillauraAttack() {
       static_cast<double>(hitDistance), request.crit ? 1 : 0,
       sprintWasOn ? 1 : 0);
 
+  ++m_kaHitsSinceMiss;
   if (request.crit) {
+    ++m_humConsecutiveCrits;
     m_kaLastCritAt = now;
     m_kaMissRolled = false;
     m_kaMissThisAttempt = false;
-    ++m_kaHitsSinceMiss;
-    // Re-roll the long-term timing windows after every hit. Keeping one
-    // base/jitter pair for a whole session is itself a distribution
-    // fingerprint (same mean CPS and same jump period for hours).
     m_kaCritWindowBaseMs =
         440 + static_cast<int64_t>(randomFloat(0.0f, 130.0f));
     m_kaCritWindowJitterMs =
@@ -2543,11 +3514,9 @@ void AimAssist::processKillauraAttack() {
     m_kaArmed = false;
     m_kaOffLead = -1;
     m_kaCritDoneInAir = true;
+  } else {
+    m_humConsecutiveCrits = 0;
   }
-
-  // Keep the current target locked between hits. Dropping it here forced a
-  // fresh FOV-based acquisition after every attack, which made targets walk
-  // out of the cone and turned fast combos into one hit per reacquire.
 }
 
 void AimAssist::updateTrigger(void *player, const Settings &settings,

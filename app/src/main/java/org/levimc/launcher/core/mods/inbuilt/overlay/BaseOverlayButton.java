@@ -81,6 +81,9 @@ public abstract class BaseOverlayButton {
         if (ModIds.TOGGLE_HUD.equals(id)) return activity.getString(R.string.inbuilt_mod_hud);
         if (ModIds.AUTO_SPRINT.equals(id)) return activity.getString(R.string.inbuilt_mod_autosprint);
         if (ModIds.SPEED.equals(id)) return activity.getString(R.string.inbuilt_mod_speed);
+        if (ModIds.FLY.equals(id)) return activity.getString(R.string.inbuilt_mod_fly);
+        if (ModIds.STEP.equals(id)) return activity.getString(R.string.inbuilt_mod_step);
+        if (ModIds.BLOCK_FLY.equals(id)) return activity.getString(R.string.inbuilt_mod_blockfly);
         if (ModIds.AIM_ASSIST.equals(id)) return activity.getString(R.string.inbuilt_mod_aim_assist);
         if (ModIds.ESP.equals(id)) return activity.getString(R.string.inbuilt_mod_esp);
         if (ModIds.FULLBRIGHT.equals(id)) return activity.getString(R.string.inbuilt_mod_fullbright);
