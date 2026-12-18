@@ -404,6 +404,8 @@ private:
   void updateTrigger(void *player, const Settings &settings,
                      const ViewAngles &view, const Vec3 &eye, float dt);
   void updateKillaura(void *player, const Settings &settings, float dt);
+  bool kaV2TargetValid(void *actor, const Vec3 &eye,
+                       const Settings &settings, Aabb *outBox) const;
   void kaUpdateCritState(void *player, const Settings &settings, int64_t now);
   bool kaCritReady(const Settings &settings) const;
   int kaCritLead(const Settings &settings) const;
@@ -877,6 +879,64 @@ private:
   int64_t m_nextFastPauseMs = 0;
   int64_t m_fastPauseUntilMs = 0;
   bool m_fastPauseIsDrop = false;
+
+  // ---- Killaura v2: natural visible aim, click and crit model ----
+  struct KaV2State {
+    bool init = false;
+    void *target = nullptr;
+    int64_t reactUntil = 0;
+    int64_t nextAttackAt = 0;
+    int64_t dwellSince = 0;
+    int64_t nextAimOffAt = 0;
+    int64_t pauseUntil = 0;
+    int64_t nextPauseAt = 0;
+    int64_t lastFrameMs = 0;
+    int64_t lastAttackAt = 0;
+    int64_t nextMotorTuneAt = 0;
+    float yawVel = 0.0f;
+    float pitchVel = 0.0f;
+    float driftYaw = 0.0f;
+    float driftPitch = 0.0f;
+    float aimOffX = 0.0f;
+    float aimOffZ = 0.0f;
+    float aimFracY = 0.72f;
+    float wantOffX = 0.0f;
+    float wantOffZ = 0.0f;
+    float wantFracY = 0.72f;
+    float tremorPhase = 0.0f;
+    float tremorHz = 7.5f;
+    float tremorAmpYaw = 0.10f;
+    float tremorAmpPitch = 0.08f;
+    bool aimPointValid = false;
+    Vec3 aimPoint{};
+    Vec3 prevAimPoint{};
+    int64_t prevAimAt = 0;
+    float tgtYawVel = 0.0f;
+    float tgtPitchVel = 0.0f;
+    float errYaw = 180.0f;
+    float errPitch = 0.0f;
+    float errMag = 180.0f;
+    float speedDeg = 0.0f;
+    int hitsSinceMiss = 0;
+    int missForceAfter = 30;
+    float motorKp = 90.0f;
+    float motorKd = 19.0f;
+    float motorMaxSpeed = 320.0f;
+    float motorZeta = 0.95f;
+    bool hasPrevView = false;
+    float prevViewYaw = 0.0f;
+    float prevViewPitch = 0.0f;
+    // onlyCrit / auto-jump: real local sprint and jump state, never packets.
+    int critPhase = 0; // 0 idle, 1 sprint released, 2 airborne, 3 restore
+    int critTicks = 0;
+    int64_t critPhaseAt = 0;
+    bool critSprintWas = false;
+    bool critDoneInAir = false;
+    bool critJumpRelease = false;
+    bool critJumpedThisAir = false;
+    int64_t critNextJumpAt = 0;
+    float critStartY = 0.0f;
+  } m_kv;
 
   void *m_aimPointActor = nullptr;
   Vec3 m_aimPointOffset{};

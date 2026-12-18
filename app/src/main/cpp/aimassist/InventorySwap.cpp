@@ -193,6 +193,7 @@ struct InventorySession {
   bool open = false;
   bool acknowledged = false;
   bool closeAckPending = false;
+  bool userOpenPending = false;
   uint8_t openContainer = 0;
   bool hasOpenContainer = false;
   int64_t touched = 0;
@@ -203,6 +204,11 @@ struct InventorySession {
 struct RetiredRequest {
   int32_t id = 0;
   int64_t expires = 0;
+};
+
+struct CloseReply {
+  int64_t expires = 0;
+  uint8_t container = 0;
 };
 
 // Server-authoritative inventory snapshot, filled from InventoryContent /
@@ -243,7 +249,7 @@ std::recursive_mutex g_mutex;
 PendingSwap g_pending;
 InventorySession g_session;
 std::deque<RetiredRequest> g_retired;
-std::deque<int64_t> g_closeReplies;
+std::deque<CloseReply> g_closeReplies;
 int32_t g_nextRequest = -1500000001;
 bool g_hooksInstalled = false;
 bool g_hooksReady = false;
@@ -1477,20 +1483,26 @@ bool spanValid(uintptr_t begin, uintptr_t end, size_t stride, size_t limit) {
   return (bytes % stride) == 0 && (bytes / stride) <= limit;
 }
 
+void noteCloseReplyLocked(uint8_t container) {
+  const int64_t now = nowMs();
+  g_closeReplies.push_back({now + kCloseReplyWindowMs, container});
+  while (g_closeReplies.size() > 64) g_closeReplies.pop_front();
+}
+
 void releaseSessionLocked() {
   if (!g_session.open) return;
   const bool acknowledged = g_session.acknowledged;
   void *sender = g_session.sender;
   const uintptr_t base = g_session.base;
+  const uint8_t container =
+      g_session.hasOpenContainer ? g_session.openContainer : 0;
   g_session.open = false;
   g_session.acknowledged = false;
   g_session.closeAckPending = false;
   g_session.lateUntil = acknowledged ? 0 : nowMs() + kLateWindowMs;
   if (sender && base) {
-    const int64_t now = nowMs();
-    g_closeReplies.push_back(now + kCloseReplyWindowMs);
-    while (g_closeReplies.size() > 64) g_closeReplies.pop_front();
-    closeHiddenInventory(base, sender, g_session.openContainer);
+    noteCloseReplyLocked(container);
+    closeHiddenInventory(base, sender, container);
   } else {
     g_session = InventorySession{};
   }
@@ -1502,13 +1514,17 @@ void cancelPendingLocked() {
   if (!g_pending.submitted) g_pending.response = 255;
 }
 
-bool consumeCloseReply(int64_t now, bool serverInitiated) {
-  while (!g_closeReplies.empty() && g_closeReplies.front() <= now) {
+bool consumeCloseReply(int64_t now, uint8_t container, bool serverInitiated) {
+  while (!g_closeReplies.empty() && g_closeReplies.front().expires <= now) {
     g_closeReplies.pop_front();
   }
-  if (serverInitiated || g_closeReplies.empty()) return false;
-  g_closeReplies.pop_front();
-  return true;
+  if (serverInitiated) return false;
+  for (auto it = g_closeReplies.begin(); it != g_closeReplies.end(); ++it) {
+    if (it->container != container) continue;
+    g_closeReplies.erase(it);
+    return true;
+  }
+  return false;
 }
 
 bool suppressIncomingOpen(void *packet) {
@@ -1519,6 +1535,16 @@ bool suppressIncomingOpen(void *packet) {
   aimbot::mem::read(reinterpret_cast<uintptr_t>(bytes) + 0x30, container);
   aimbot::mem::read(reinterpret_cast<uintptr_t>(bytes) + 0x31, type);
   const int64_t now = nowMs();
+  if (g_session.userOpenPending) {
+    // The player opened their own inventory. Always deliver the server's open
+    // to the native UI and leave no hidden-session state behind to swallow
+    // their later close/transactions.
+    diagLog(kTag, "player open passed through container=%u type=%u",
+            static_cast<unsigned>(container), static_cast<unsigned>(type));
+    g_session = InventorySession{};
+    g_closeReplies.clear();
+    return false;
+  }
   const bool owned =
       g_session.open || g_session.closeAckPending || now < g_session.lateUntil;
   if (owned || g_pending.active) {
@@ -1533,6 +1559,7 @@ bool suppressIncomingOpen(void *packet) {
     diagLog(kTag, "idle hidden session released for real open container=%u",
             static_cast<unsigned>(container));
     g_session = InventorySession{};
+    g_closeReplies.clear();
     return false;
   }
   // Sourceblix checks container==0 && type==0xff. Some servers reply with
@@ -1568,6 +1595,7 @@ bool suppressIncomingOpen(void *packet) {
     // never let a pending unsent swap fight the user's screen.
     cancelPendingLocked();
     g_session = InventorySession{};
+    g_closeReplies.clear();
     return false;
   }
   return false;
@@ -1583,9 +1611,10 @@ bool suppressIncomingClose(void *packet) {
   const int64_t now = nowMs();
   const uint8_t wantContainer =
       g_session.hasOpenContainer ? g_session.openContainer : 0;
-  if (container == wantContainer && serverInitiated == 0 &&
-      consumeCloseReply(now, serverInitiated != 0)) {
-    diagLog(kTag, "private close reply swallowed");
+  if (serverInitiated == 0 &&
+      consumeCloseReply(now, container, serverInitiated != 0)) {
+    diagLog(kTag, "private close reply swallowed container=%u",
+            static_cast<unsigned>(container));
     return true;
   }
   const bool owned =
@@ -1746,24 +1775,19 @@ bool suppressIncomingResponse(void *packet) {
     return false;
   }
   const int64_t now = nowMs();
-  bool allOwned = true;
-  bool foundOwned = false;
   for (uintptr_t entry = begin; entry < end; entry += 0x30) {
     unsigned char data[0x30]{};
     if (!aimbot::mem::read(entry, data, sizeof(data))) return false;
     const int32_t request = *reinterpret_cast<const int32_t *>(data + 0x10);
     const bool current = g_pending.active && g_pending.submitted &&
                          request == g_pending.request;
-    const bool retired = isRetired(request, now);
-    if (!current && !retired) {
-      allOwned = false;
-      continue;
-    }
-    foundOwned = true;
-    if (!current) continue;
-    applyResponseEntry(data, now);
+    if (current) applyResponseEntry(data, now);
   }
-  return foundOwned && allOwned;
+  // The request was built and sent through the game's own request builder, so
+  // the native ItemStackNetManager must receive its ItemStackResponse to clear
+  // the pending request and unlock the swapped slots for player interaction.
+  // Dropping this packet left the offhand slot locked until death/reset.
+  return false;
 }
 
 bool submitPendingRequestLocked() {
@@ -2331,9 +2355,10 @@ void advanceHiddenSession() {
     g_session.closeAckPending = false;
     g_session.lateUntil = now + kLateWindowMs;
     if (g_session.sender && g_session.base) {
-      g_closeReplies.push_back(now + kCloseReplyWindowMs);
-      while (g_closeReplies.size() > 64) g_closeReplies.pop_front();
-      closeHiddenInventory(g_session.base, g_session.sender, g_session.openContainer);
+      const uint8_t container =
+          g_session.hasOpenContainer ? g_session.openContainer : 0;
+      noteCloseReplyLocked(container);
+      closeHiddenInventory(g_session.base, g_session.sender, container);
     }
   }
   if (!g_pending.active) {
@@ -2826,13 +2851,6 @@ void noteNativeOutgoing(void *packet) {
   if (id == 0x21) {
     aimbot::mem::read(reinterpret_cast<uintptr_t>(packet) + 0x30, action);
     if (action != kPlayerActionOpenInventory) return;
-    {
-      std::lock_guard<std::recursive_mutex> lock(g_mutex);
-      if (g_pending.active && g_session.open) {
-        diagLog(kTag, "ignoring open during owned swap");
-        return;
-      }
-    }
     int64_t target = 0;
     aimbot::mem::read(reinterpret_cast<uintptr_t>(packet) + 0x38, target);
     unsigned char raw[0x48]{};
@@ -2844,15 +2862,33 @@ void noteNativeOutgoing(void *packet) {
             raw[0x30], raw[0x31], raw[0x32], raw[0x33], raw[0x34], raw[0x35],
             raw[0x36], raw[0x37], raw[0x38], raw[0x39], raw[0x3a], raw[0x3b],
             raw[0x3c], raw[0x3d], raw[0x3e], raw[0x3f]);
-  } else if (id != 0x2f) {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    // This open did not come from sendToServer() (g_ownPacket), so it is the
+    // player opening their own inventory. Close any reused hidden container
+    // first and mark the pending user open so its ContainerOpen is never
+    // mistaken for our hidden-session acknowledgement.
+    g_session.userOpenPending = true;
+    if (g_session.open) {
+      diagLog(kTag, "player open closed reused hidden session");
+      releaseSessionLocked();
+    } else if (g_session.closeAckPending) {
+      g_session.closeAckPending = false;
+    }
+    if (g_pending.active) {
+      diagLog(kTag, "player open cancelled active swap");
+      cancelPendingLocked();
+      if (!g_pending.submitted) g_pending.response = 255;
+      g_pending.ownsScreen = false;
+    }
     return;
   }
+  if (id != 0x2f) return;
   std::lock_guard<std::recursive_mutex> lock(g_mutex);
   const bool owned = g_session.open || g_session.closeAckPending ||
                      nowMs() < g_session.lateUntil;
   if (!owned) return;
   diagLog(kTag, "native screen packet id=0x%x released hidden session", id);
-  if (id == 0x21 && g_session.open) releaseSessionLocked();
+  if (g_session.open) releaseSessionLocked();
   if (g_pending.active && !g_pending.submitted) g_pending.response = 255;
   if (g_pending.active) {
     g_pending.cancelled = true;

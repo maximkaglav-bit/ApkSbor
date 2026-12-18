@@ -96,7 +96,7 @@ android {
             buildConfigField "boolean", "IS_BETA", "false"
         }
         debug {
-            signingConfig project.hasProperty('unsignedDebug') ? null : signingConfigs.debug
+            signingConfig signingConfigs.debug
             debuggable false
             minifyEnabled true
             shrinkResources false
