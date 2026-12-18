@@ -665,7 +665,7 @@
     <string name="inbuilt_mod_step_desc">Подъём на блоки и уступы без прыжка</string>
     <string name="inbuilt_mod_blockfly">BlockFly</string>
     <string name="inbuilt_mod_blockfly_desc">Ставит блоки под собой и позади при движении</string>
-    <string name="mod_config_speed_multiplier">Множитель скорости (%)</string>
+    <string name="mod_config_speed_multiplier">Прибавка скорости (% к базовой)</string>
     <string name="mod_config_speed_mode">Где ускорять</string>
     <string name="mod_config_speed_mode_air">В воздухе</string>
     <string name="mod_config_speed_mode_ground">На земле</string>

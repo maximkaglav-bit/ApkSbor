@@ -2799,8 +2799,8 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
     kv.motorKp = omega * omega;
     kv.motorKd = 2.0f * kv.motorZeta * omega;
     kv.motorMaxSpeed = clampf(
-        settings.killauraRotationSpeed * randomFloat(0.50f, 0.58f), 220.0f,
-        400.0f);
+        settings.killauraRotationSpeed * randomFloat(0.62f, 0.84f), 300.0f,
+        700.0f);
   }
   if (now - kv.lastFrameMs > 250) {
     kv.yawVel = 0.0f;
@@ -2851,10 +2851,10 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
     return std::sqrt(dy * dy + dp * dp);
   };
 
-  // ---- target selection with hysteresis ----
-  const float halfFov =
-      clampf(settings.killauraConeDeg * 0.5f, 5.0f, 180.0f);
-  const float lockMaxAngle = std::max(halfFov, 68.0f);
+  // ---- target selection: full 360 degrees, hysteresis on the current lock ----
+  // The old FOV cone made the module ignore anyone outside the crosshair and
+  // looked like a triggerbot. Any player inside the configured range is now a
+  // valid target; the crosshair turns to them visibly through shortest arc.
   void *best = nullptr;
   Aabb bestBox{};
   float bestScore = 1.0e9f;
@@ -2871,11 +2871,11 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
                                        : settings.killauraTargetRange;
     if (dist > rangeLimit) continue;
     const float ang = boxAnglesErr(box);
-    if (ang > (wasLocked ? lockMaxAngle : halfFov)) continue;
     // Closest in angle, mildly weighted by distance; the locked target gets
     // a hysteresis bonus so the crosshair does not flip between two fights.
-    float score = ang + dist * 5.0f;
-    if (wasLocked) score -= 9.0f;
+    // Angular error is not gated: targets at any bearing 0..360 are eligible.
+    float score = ang * 0.85f + dist * 4.0f;
+    if (wasLocked) score -= 13.0f;
     if (score < bestScore) {
       bestScore = score;
       best = actor;
@@ -2922,13 +2922,13 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
     kv.nextAimOffAt = now + randomInt(900, 2600);
     kv.missForceAfter = 26 + randomInt(0, 20);
     // Visuomotor reaction time before the hand starts moving.
-    int reaction = randomInt(170, 350);
+    int reaction = randomInt(110, 240);
     if (settings.killauraReactionMs > 0.0f) {
       reaction =
-          static_cast<int>(settings.killauraReactionMs) + randomInt(-30, 70);
+          static_cast<int>(settings.killauraReactionMs) + randomInt(-25, 55);
     }
-    if (randomFloat(0.0f, 1.0f) < 0.08f) reaction += randomInt(90, 200);
-    kv.reactUntil = now + std::max(120, reaction);
+    if (randomFloat(0.0f, 1.0f) < 0.10f) reaction += randomInt(70, 160);
+    kv.reactUntil = now + std::max(90, reaction);
   }
 
   // Slow motor profile variation: never a fixed loop gain for a session.
@@ -2939,8 +2939,8 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
     kv.motorKp = omega * omega;
     kv.motorKd = 2.0f * kv.motorZeta * omega;
     kv.motorMaxSpeed = clampf(
-        settings.killauraRotationSpeed * randomFloat(0.48f, 0.58f), 220.0f,
-        400.0f);
+        settings.killauraRotationSpeed * randomFloat(0.60f, 0.82f), 300.0f,
+        700.0f);
     kv.tremorHz = randomFloat(6.2f, 9.2f);
     kv.tremorAmpYaw = randomFloat(0.06f, 0.13f);
     kv.tremorAmpPitch = randomFloat(0.045f, 0.095f);
@@ -3065,8 +3065,8 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
 
   float stepYaw = kv.yawVel * frameDt + tremVelYaw * frameDt;
   float stepPitch = kv.pitchVel * frameDt + tremVelPitch * frameDt;
-  stepYaw = clampf(stepYaw, -8.0f, 8.0f);
-  stepPitch = clampf(stepPitch, -6.0f, 6.0f);
+  stepYaw = clampf(stepYaw, -10.0f, 10.0f);
+  stepPitch = clampf(stepPitch, -7.5f, 7.5f);
 
   const float newYaw = normalizeYaw(cur.yaw + stepYaw);
   const float newPitch = clampf(cur.pitch + stepPitch, -89.0f, 89.0f);
@@ -3082,10 +3082,10 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
 
   // Dwell on target at low angular speed: a human clicks after the crosshair
   // settles, not on the first frame it touches the hitbox.
-  const bool onTargetNow = !reacting &&
+  const bool onTargetNow = !reacting && kv.errMag < 8.0f &&
                            kaRayAabb(eye, cur.yaw, cur.pitch, bestBox,
                                      0.0f) < 1.0e8f &&
-                           kv.speedDeg < 170.0f;
+                           kv.speedDeg < 150.0f;
   if (onTargetNow) {
     if (kv.dwellSince == 0) kv.dwellSince = now;
   } else {
@@ -3102,27 +3102,77 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   if (!settings.killaura || !m_enabled.load(std::memory_order_acquire)) {
     return false;
   }
+
+  // The killaura rotates the REAL camera (ActorRotationComponent), so this is
+  // not silent aim: we only make the outgoing packet carry exactly the view
+  // the player currently sees. If the packet builder ran before the latest
+  // visible rotation write, synchronising it here prevents FunAC from seeing
+  // a head/rotation mismatch between attacks and PlayerAuthInput.
+  void *player = m_bridge.getLocalPlayer();
+  if (!player) return true;
+  ViewAngles view{};
+  if (!m_bridge.getViewAngles(player, view)) return true;
+  if (!std::isfinite(view.yaw) || !std::isfinite(view.pitch)) return true;
+  const float yaw = normalizeYaw(view.yaw);
+  const float pitch = clampf(view.pitch, -89.9f, 89.9f);
+
   auto *rot = reinterpret_cast<float *>(
       static_cast<char *>(packet) + offsets::kPlayerAuthInputRot);
-  const float yaw = rot[1];
-  const float pitch = rot[0];
-  if (std::isfinite(yaw) && std::isfinite(pitch)) {
-    // Record the rotation the game itself is about to send for the visible
-    // camera. Nothing in the packet is rewritten: rotation, head/interact
-    // fields, camera vector, move vectors and input bits stay vanilla, so
-    // movement prediction and look direction cannot desync.
-    m_kaPrevSentYaw.store(m_kaSentYaw.load(std::memory_order_relaxed),
-                          std::memory_order_relaxed);
-    m_kaPrevSentPitch.store(m_kaSentPitch.load(std::memory_order_relaxed),
-                            std::memory_order_relaxed);
-    m_kaPrevSentAt.store(m_kaSentAt.load(std::memory_order_relaxed),
-                         std::memory_order_relaxed);
-    m_kaSentYaw.store(yaw, std::memory_order_relaxed);
-    m_kaSentPitch.store(pitch, std::memory_order_relaxed);
-    m_kaSentAt.store(nowMs(), std::memory_order_relaxed);
-    m_kaLastPacketMs = nowMs();
+  const float packetYaw = rot[1];
+
+  // Rotate the vanilla horizontal move vectors if the sent yaw changes so
+  // strafing/forward stays aligned with the reported look direction.
+  float yawDelta = std::fmod(packetYaw - yaw + 180.0f, 360.0f);
+  if (yawDelta < 0.0f) yawDelta += 360.0f;
+  yawDelta -= 180.0f;
+  if (std::fabs(yawDelta) > 1.0f) {
+    constexpr float kDegToRad2 = 3.14159265358979323846f / 180.0f;
+    const float d = yawDelta * kDegToRad2;
+    const float c = std::cos(d);
+    const float s = std::sin(d);
+    const uintptr_t moveOffsets[] = {
+        offsets::kPlayerAuthInputMove,
+        offsets::kPlayerAuthInputRawMoveVector,
+        offsets::kPlayerAuthInputAnalogMoveVector};
+    for (uintptr_t off : moveOffsets) {
+      auto *v = reinterpret_cast<float *>(static_cast<char *>(packet) + off);
+      const float x = v[0];
+      const float z = v[1];
+      v[0] = x * c - z * s;
+      v[1] = x * s + z * c;
+    }
   }
-  // Own the packet only to keep the generic silent-aim path away from it.
+
+  rot[0] = pitch;
+  rot[1] = yaw;
+  *reinterpret_cast<float *>(static_cast<char *>(packet) +
+                             offsets::kPlayerAuthInputYHeadRot) = yaw;
+  auto *interact = reinterpret_cast<float *>(
+      static_cast<char *>(packet) +
+      offsets::kPlayerAuthInputInteractRotation);
+  interact[0] = pitch;
+  interact[1] = yaw;
+  constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+  const float yawRad = yaw * kDegToRad;
+  const float pitchRad = pitch * kDegToRad;
+  const float cosPitch = std::cos(pitchRad);
+  auto *camera = reinterpret_cast<float *>(
+      static_cast<char *>(packet) +
+      offsets::kPlayerAuthInputCameraOrientation);
+  camera[0] = -std::sin(yawRad) * cosPitch;
+  camera[1] = -std::sin(pitchRad);
+  camera[2] = std::cos(yawRad) * cosPitch;
+
+  m_kaPrevSentYaw.store(m_kaSentYaw.load(std::memory_order_relaxed),
+                        std::memory_order_relaxed);
+  m_kaPrevSentPitch.store(m_kaSentPitch.load(std::memory_order_relaxed),
+                          std::memory_order_relaxed);
+  m_kaPrevSentAt.store(m_kaSentAt.load(std::memory_order_relaxed),
+                       std::memory_order_relaxed);
+  m_kaSentYaw.store(yaw, std::memory_order_relaxed);
+  m_kaSentPitch.store(pitch, std::memory_order_relaxed);
+  m_kaSentAt.store(nowMs(), std::memory_order_relaxed);
+  m_kaLastPacketMs = nowMs();
   return true;
 }
 
@@ -3174,6 +3224,7 @@ void AimAssist::processKillauraAttack() {
       !std::isfinite(cur.pitch)) {
     return;
   }
+  if (kv.errMag > 8.5f || kv.speedDeg > 170.0f) return;
 
   // The visible ray and the last server-sent ray must both hit the real
   // hitbox. Whether the attack arrives before or after the next auth input,

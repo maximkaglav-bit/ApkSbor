@@ -130,9 +130,8 @@ constexpr uintptr_t kItemStackItem = 0x08;
 constexpr uintptr_t kItemStackAux = 0x20;
 constexpr uintptr_t kItemStackCount = 0x22;
 // After the server mirrors the hidden open it resends the container snapshot
-// with fresh net ids. Submit as soon as both relevant snapshot entries carry a
-// post-open revision; this timer is only a short fallback for servers that do
-// not resend one of the containers.
+// with fresh net ids. Give the descriptor packet a few milliseconds to land so
+// the request does not go out with the previous swap's ids.
 constexpr int64_t kOpenSettleMs = 15;
 constexpr int64_t kOpenAckTimeoutMs = 3000;
 constexpr int64_t kScanWaitMs = 1500;
@@ -140,9 +139,7 @@ constexpr int64_t kServerIdTimeoutMs = 2000;
 constexpr int64_t kResponseTimeoutMs = 2500;
 constexpr int64_t kLateWindowMs = 800;
 constexpr int64_t kCloseReplyWindowMs = 3000;
-// Keep the hidden container mirrored for rapid consecutive swaps so the next
-// request goes straight to the server without another open/ack round trip.
-constexpr int64_t kReuseIdleMs = 1200;
+constexpr int64_t kIdleCloseMs = 50;
 
 struct SlotResult {
   bool present = false;
@@ -177,9 +174,6 @@ struct PendingSwap {
   bool packetOnly = false;
   bool scanOnly = false;
   bool rescanAfterAck = false;
-  bool reusedScreen = false;
-  bool settleSatisfied = false;
-  uint64_t openSentSeq = 0;
   int retries = 0;
   int response = -1;
   SlotResult firstResult{};
@@ -193,22 +187,15 @@ struct InventorySession {
   bool open = false;
   bool acknowledged = false;
   bool closeAckPending = false;
-  bool userOpenPending = false;
   uint8_t openContainer = 0;
   bool hasOpenContainer = false;
   int64_t touched = 0;
   int64_t lateUntil = 0;
-  int64_t reuseUntil = 0;
 };
 
 struct RetiredRequest {
   int32_t id = 0;
   int64_t expires = 0;
-};
-
-struct CloseReply {
-  int64_t expires = 0;
-  uint8_t container = 0;
 };
 
 // Server-authoritative inventory snapshot, filled from InventoryContent /
@@ -224,12 +211,10 @@ struct ServerStack {
   std::string name;
   std::string userData;
   std::string displayName;
-  uint64_t revision = 0;
 };
 
 std::array<ServerStack, 36> g_serverInv{};
 ServerStack g_serverOffhand{};
-uint64_t g_snapshotSeq = 0;
 
 struct RegistryDef {
   std::string name;
@@ -244,12 +229,11 @@ std::string g_itemB;
 
 thread_local bool g_ownPacket = false;
 std::atomic<uintptr_t> g_lastSender{0};
-std::atomic<uintptr_t> g_cachedBuilder{0};
 std::recursive_mutex g_mutex;
 PendingSwap g_pending;
 InventorySession g_session;
 std::deque<RetiredRequest> g_retired;
-std::deque<CloseReply> g_closeReplies;
+std::deque<int64_t> g_closeReplies;
 int32_t g_nextRequest = -1500000001;
 bool g_hooksInstalled = false;
 bool g_hooksReady = false;
@@ -1483,26 +1467,20 @@ bool spanValid(uintptr_t begin, uintptr_t end, size_t stride, size_t limit) {
   return (bytes % stride) == 0 && (bytes / stride) <= limit;
 }
 
-void noteCloseReplyLocked(uint8_t container) {
-  const int64_t now = nowMs();
-  g_closeReplies.push_back({now + kCloseReplyWindowMs, container});
-  while (g_closeReplies.size() > 64) g_closeReplies.pop_front();
-}
-
 void releaseSessionLocked() {
   if (!g_session.open) return;
   const bool acknowledged = g_session.acknowledged;
   void *sender = g_session.sender;
   const uintptr_t base = g_session.base;
-  const uint8_t container =
-      g_session.hasOpenContainer ? g_session.openContainer : 0;
   g_session.open = false;
   g_session.acknowledged = false;
   g_session.closeAckPending = false;
   g_session.lateUntil = acknowledged ? 0 : nowMs() + kLateWindowMs;
   if (sender && base) {
-    noteCloseReplyLocked(container);
-    closeHiddenInventory(base, sender, container);
+    const int64_t now = nowMs();
+    g_closeReplies.push_back(now + kCloseReplyWindowMs);
+    while (g_closeReplies.size() > 64) g_closeReplies.pop_front();
+    closeHiddenInventory(base, sender, g_session.openContainer);
   } else {
     g_session = InventorySession{};
   }
@@ -1514,17 +1492,13 @@ void cancelPendingLocked() {
   if (!g_pending.submitted) g_pending.response = 255;
 }
 
-bool consumeCloseReply(int64_t now, uint8_t container, bool serverInitiated) {
-  while (!g_closeReplies.empty() && g_closeReplies.front().expires <= now) {
+bool consumeCloseReply(int64_t now, bool serverInitiated) {
+  while (!g_closeReplies.empty() && g_closeReplies.front() <= now) {
     g_closeReplies.pop_front();
   }
-  if (serverInitiated) return false;
-  for (auto it = g_closeReplies.begin(); it != g_closeReplies.end(); ++it) {
-    if (it->container != container) continue;
-    g_closeReplies.erase(it);
-    return true;
-  }
-  return false;
+  if (serverInitiated || g_closeReplies.empty()) return false;
+  g_closeReplies.pop_front();
+  return true;
 }
 
 bool suppressIncomingOpen(void *packet) {
@@ -1535,32 +1509,12 @@ bool suppressIncomingOpen(void *packet) {
   aimbot::mem::read(reinterpret_cast<uintptr_t>(bytes) + 0x30, container);
   aimbot::mem::read(reinterpret_cast<uintptr_t>(bytes) + 0x31, type);
   const int64_t now = nowMs();
-  if (g_session.userOpenPending) {
-    // The player opened their own inventory. Always deliver the server's open
-    // to the native UI and leave no hidden-session state behind to swallow
-    // their later close/transactions.
-    diagLog(kTag, "player open passed through container=%u type=%u",
-            static_cast<unsigned>(container), static_cast<unsigned>(type));
-    g_session = InventorySession{};
-    g_closeReplies.clear();
-    return false;
-  }
   const bool owned =
       g_session.open || g_session.closeAckPending || now < g_session.lateUntil;
   if (owned || g_pending.active) {
     diagLog(kTag, "incoming open container=%u type=%u owned=%d pending=%d",
             static_cast<unsigned>(container), static_cast<unsigned>(type),
             owned ? 1 : 0, g_pending.active ? 1 : 0);
-  }
-  if (g_session.open && g_session.acknowledged && !g_session.closeAckPending &&
-      !g_pending.active) {
-    // The reused hidden screen is idle; a real player UI open must pass
-    // through instead of being swallowed as our own acknowledgement.
-    diagLog(kTag, "idle hidden session released for real open container=%u",
-            static_cast<unsigned>(container));
-    g_session = InventorySession{};
-    g_closeReplies.clear();
-    return false;
   }
   // Sourceblix checks container==0 && type==0xff. Some servers reply with
   // another type for the player inventory window, so a container-0 open
@@ -1595,7 +1549,6 @@ bool suppressIncomingOpen(void *packet) {
     // never let a pending unsent swap fight the user's screen.
     cancelPendingLocked();
     g_session = InventorySession{};
-    g_closeReplies.clear();
     return false;
   }
   return false;
@@ -1611,10 +1564,9 @@ bool suppressIncomingClose(void *packet) {
   const int64_t now = nowMs();
   const uint8_t wantContainer =
       g_session.hasOpenContainer ? g_session.openContainer : 0;
-  if (serverInitiated == 0 &&
-      consumeCloseReply(now, container, serverInitiated != 0)) {
-    diagLog(kTag, "private close reply swallowed container=%u",
-            static_cast<unsigned>(container));
+  if (container == wantContainer && serverInitiated == 0 &&
+      consumeCloseReply(now, serverInitiated != 0)) {
+    diagLog(kTag, "private close reply swallowed");
     return true;
   }
   const bool owned =
@@ -1775,18 +1727,28 @@ bool suppressIncomingResponse(void *packet) {
     return false;
   }
   const int64_t now = nowMs();
+  bool allOwned = true;
+  bool foundOwned = false;
   for (uintptr_t entry = begin; entry < end; entry += 0x30) {
     unsigned char data[0x30]{};
     if (!aimbot::mem::read(entry, data, sizeof(data))) return false;
     const int32_t request = *reinterpret_cast<const int32_t *>(data + 0x10);
     const bool current = g_pending.active && g_pending.submitted &&
                          request == g_pending.request;
-    if (current) applyResponseEntry(data, now);
+    const bool retired = isRetired(request, now);
+    if (!current && !retired) {
+      allOwned = false;
+      continue;
+    }
+    foundOwned = true;
+    if (!current) continue;
+    applyResponseEntry(data, now);
   }
-  // The request was built and sent through the game's own request builder, so
-  // the native ItemStackNetManager must receive its ItemStackResponse to clear
-  // the pending request and unlock the swapped slots for player interaction.
-  // Dropping this packet left the offhand slot locked until death/reset.
+  // Always deliver the response to the game's ItemStackNetManager: the request
+  // was submitted through its native builder, and dropping the matching reply
+  // leaves the pending request (and the swapped/offhand slot) locked.
+  (void)allOwned;
+  (void)foundOwned;
   return false;
 }
 
@@ -1918,22 +1880,20 @@ bool submitPendingRequestLocked() {
     std::memcpy(dst.netId.bytes, &secondId, sizeof(secondId));
   }
 
-  // Native builder path (no hand-built buffers). Cache the live builder so
-  // repeated swaps skip the multi-thousand pointer scan.
+  // Native builder path (no hand-built buffers). Hex dumps of the native
+  // action/data are logged to compare against the manual PacketSwap layout.
   void *client = ClientBridge::instance().getClientInstance();
   const uintptr_t builderVtable = g_session.base + kRequestBuilderVtable;
   void *builder = nullptr;
-  const uintptr_t cachedBuilder = g_cachedBuilder.load(std::memory_order_relaxed);
-  if (cachedBuilder && objectHasVtable(cachedBuilder, builderVtable)) {
-    builder = reinterpret_cast<void *>(cachedBuilder);
-  }
-  if (!builder) {
+  {
     uintptr_t manager = 0;
     if (readPointer(reinterpret_cast<uintptr_t>(task.player) + 0xAB8,
                     manager) &&
         manager) {
       builder = findRequestBuilder(reinterpret_cast<void *>(manager),
                                    builderVtable);
+      diagLog(kTag, "submit: builder via player+0xAB8 manager=%p builder=%p",
+              reinterpret_cast<void *>(manager), builder);
     }
   }
   if (!builder) builder = findRequestBuilder(client, builderVtable);
@@ -1943,8 +1903,6 @@ bool submitPendingRequestLocked() {
             task.player, client);
     return false;
   }
-  g_cachedBuilder.store(reinterpret_cast<uintptr_t>(builder),
-                        std::memory_order_relaxed);
   void *action = nullptr;
   // The userscript always sends a SwapAction, including when the offhand is
   // empty (destination stack id 0). Match that wire format exactly.
@@ -1953,6 +1911,25 @@ bool submitPendingRequestLocked() {
   if (!action) {
     diagLog(kTag, "submit: action allocation failed");
     return false;
+  }
+  {
+    unsigned char dump[0x60]{};
+    aimbot::mem::read(reinterpret_cast<uintptr_t>(action), dump, sizeof(dump));
+    diagLog(kTag,
+            "dump action=%p v=%llx f8=%08x src=%02x%02x%02x%02x%02x%02x%02x%02x "
+            "srcnet=%d dst=%02x%02x%02x%02x%02x%02x%02x%02x dstnet=%d",
+            action,
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump)),
+            *reinterpret_cast<uint32_t *>(dump + 8), dump[0x10], dump[0x11],
+            dump[0x12], dump[0x13], dump[0x14], dump[0x15], dump[0x16],
+            dump[0x17],
+            *reinterpret_cast<int32_t *>(dump + 0x20), dump[0x38], dump[0x39],
+            dump[0x3a], dump[0x3b], dump[0x3c], dump[0x3d], dump[0x3e],
+            dump[0x3f],
+            *reinterpret_cast<int32_t *>(dump + 0x48));
+    diagLog(kTag, "dump slots srcslot=%u dstslot=%u srcc=%u dstc=%u",
+            dump[0x1c], dump[0x44], dump[0x10], dump[0x38]);
   }
   auto *initRequest =
       reinterpret_cast<InitRequestFn>(g_session.base + kInitRequest);
@@ -1967,6 +1944,23 @@ bool submitPendingRequestLocked() {
     return false;
   }
   task.request = requestId;
+  {
+    unsigned char dump[0x48]{};
+    aimbot::mem::read(data, dump, sizeof(dump));
+    diagLog(kTag,
+            "dump data=%p v=%llx id=%d m28=%d vec30=%llx vec38=%llx vec40=%llx",
+            reinterpret_cast<void *>(data),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump)),
+            *reinterpret_cast<int32_t *>(dump + 8),
+            *reinterpret_cast<int32_t *>(dump + 0x28),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x30)),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x38)),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x40)));
+  }
   reinterpret_cast<AddRequestActionFn>(g_session.base + kAddRequestAction)(
       builder, &action);
   if (action) {
@@ -1974,11 +1968,69 @@ bool submitPendingRequestLocked() {
             static_cast<unsigned>(static_cast<unsigned char *>(action)[0x58]));
     return false;
   }
+  {
+    unsigned char dump[0x48]{};
+    aimbot::mem::read(data, dump, sizeof(dump));
+    uintptr_t vec30Begin = *reinterpret_cast<uintptr_t *>(dump + 0x30);
+    uintptr_t firstPtr = 0;
+    if (vec30Begin) {
+      aimbot::mem::read(vec30Begin, firstPtr);
+    }
+    diagLog(kTag,
+            "dump afterAdd data=%p v10=%llx v18=%llx v20=%llx v30=%llx v38=%llx "
+            "v40=%llx firstPtr=%llx",
+            reinterpret_cast<void *>(data),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x10)),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x18)),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x20)),
+            static_cast<unsigned long long>(vec30Begin),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x38)),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x40)),
+            static_cast<unsigned long long>(firstPtr));
+  }
+  uint8_t gate = 0;
+  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x08, gate);
+  diagLog(kTag, "submit: builder gate byte=%u (no longer forced)", gate);
   reinterpret_cast<RequestLifecycleFn>(g_session.base + kTakeRequest)(builder);
+  {
+    unsigned char dump[0x48]{};
+    aimbot::mem::read(data, dump, sizeof(dump));
+    diagLog(kTag,
+            "dump afterTake v10=%llx v18=%llx v20=%llx v30=%llx v38=%llx "
+            "v40=%llx builder60=%llx",
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x10)),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x18)),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x20)),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x30)),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x38)),
+            static_cast<unsigned long long>(
+                *reinterpret_cast<uint64_t *>(dump + 0x40)),
+            static_cast<unsigned long long>([&] {
+              uintptr_t v = 0;
+              aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x60, v);
+              return v;
+            }()));
+  }
   reinterpret_cast<RequestLifecycleFn>(g_session.base + kFlushRequests)(
       builder);
   task.submitted = true;
   task.submittedAt = nowMs();
+  diagLog(kTag,
+          "submit: req=%d builder=%p data=%p first=%u/%u id=%d second=%u/%u "
+          "id=%d",
+          task.request, builder, reinterpret_cast<void *>(data),
+          firstContainer, task.firstRequestSlot, firstId, secondContainer,
+          task.secondRequestSlot, secondId);
   return true;
 }
 
@@ -2173,7 +2225,6 @@ void finishPendingLocked(const char *reason) {
     // moved the stack, or the server had already rotated the item ids).
     // Rebuild the request from the snapshot instead of resending old ids.
     task.scanOnly = true;
-    task.settleSatisfied = false;
     return;
   }
   void *first = nullptr;
@@ -2318,34 +2369,9 @@ void finishPendingLocked(const char *reason) {
   diagLog(kTag, "finish kind=%d accepted=%d response=%d timeout=%d reason=%s",
           static_cast<int>(task.kind), accepted ? 1 : 0, task.response,
           timedOut ? 1 : 0, reason);
-  if (accepted && task.packetOnly && g_session.open &&
-      g_session.acknowledged && !g_session.closeAckPending) {
-    // Keep the mirrored hidden window open for the next press so rapid swaps
-    // skip the open/ack round trip and submit straight from the current
-    // server snapshot. Idle cleanup closes it after kReuseIdleMs.
-    const int64_t now = nowMs();
-    g_session.touched = now;
-    g_session.reuseUntil = now + kReuseIdleMs;
-    if (task.submitted) retireRequest(task.request, now);
-    g_pending = PendingSwap{};
-    return;
-  }
   if (task.ownsScreen || g_session.open) releaseSessionLocked();
   if (task.submitted) retireRequest(task.request, nowMs());
   g_pending = PendingSwap{};
-}
-
-// True once the server has resent the container snapshot after our hidden
-// open and both stacks used by the request have fresh ids.
-bool snapshotFreshAfterOpenLocked(const PendingSwap &task) {
-  if (!task.ownsScreen || task.reusedScreen) return true;
-  if (g_snapshotSeq <= task.openSentSeq) return false;
-  if (task.sourceSlot < 0 ||
-      task.sourceSlot >= static_cast<int>(g_serverInv.size())) {
-    return g_serverOffhand.revision > task.openSentSeq;
-  }
-  return g_serverOffhand.revision > task.openSentSeq &&
-         g_serverInv[task.sourceSlot].revision > task.openSentSeq;
 }
 
 void advanceHiddenSession() {
@@ -2355,15 +2381,14 @@ void advanceHiddenSession() {
     g_session.closeAckPending = false;
     g_session.lateUntil = now + kLateWindowMs;
     if (g_session.sender && g_session.base) {
-      const uint8_t container =
-          g_session.hasOpenContainer ? g_session.openContainer : 0;
-      noteCloseReplyLocked(container);
-      closeHiddenInventory(g_session.base, g_session.sender, container);
+      g_closeReplies.push_back(now + kCloseReplyWindowMs);
+      while (g_closeReplies.size() > 64) g_closeReplies.pop_front();
+      closeHiddenInventory(g_session.base, g_session.sender, g_session.openContainer);
     }
   }
   if (!g_pending.active) {
     if (g_session.open &&
-        (now >= g_session.reuseUntil ||
+        (now - g_session.touched >= kIdleCloseMs ||
          g_session.player != ClientBridge::instance().getLocalPlayer())) {
       releaseSessionLocked();
       g_session = InventorySession{};
@@ -2379,16 +2404,13 @@ void advanceHiddenSession() {
   }
   if (!task.submitted && task.response < 0) {
     if (task.packetOnly) {
+      if (task.ownsScreen && task.openAcknowledged &&
+          now - task.started < kOpenSettleMs) {
+        return;
+      }
       if (task.ownsScreen && !task.openAcknowledged) {
         if (now - task.started < kOpenAckTimeoutMs) return;
         diagLog(kTag, "direct open ack timeout, submitting without ack");
-      }
-      if (!task.settleSatisfied) {
-        if (!snapshotFreshAfterOpenLocked(task) &&
-            now - task.started < kOpenSettleMs) {
-          return;
-        }
-        task.settleSatisfied = true;
       }
       if (!resolveScanLocked(task)) {
         // response 254 means the refreshed snapshot still has no configured
@@ -2476,18 +2498,15 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
       inventorySlot >= static_cast<int>(kMaxSlots)) {
     return false;
   }
-  const int64_t now = nowMs();
-  const bool reuse =
-      g_session.open && g_session.acknowledged && !g_session.closeAckPending &&
-      g_session.player == player && now < g_session.reuseUntil;
-  if (g_pending.active || g_session.closeAckPending || now < g_session.lateUntil ||
-      (g_session.open && !reuse)) {
+  if (g_pending.active || g_session.open || g_session.closeAckPending ||
+      nowMs() < g_session.lateUntil) {
     return false;
   }
   // Direct ItemStackRequest swap, exactly like the userscript. Do not open a
   // hidden container window: it left the client's offhand/inventory screen
   // stuck and made the server reject the request.
   const bool packetOnly = true;
+  diagLog(kTag, "begin: direct wire path");
   void *first = nullptr;
   void *second = nullptr;
   if (inventory) {
@@ -2498,9 +2517,15 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
                                   : const_cast<void *>(offhandItem(player)))
                  : itemAt(inventory, inventorySlot);
   }
+  uint8_t firstTag = 0xFF;
+  uint8_t secondTag = 0xFF;
   int32_t firstNet = 0;
   int32_t secondNet = 0;
   if (first && second) {
+    aimbot::mem::read(reinterpret_cast<uintptr_t>(first) + kItemStackNetIdTag,
+                      firstTag);
+    aimbot::mem::read(reinterpret_cast<uintptr_t>(second) + kItemStackNetIdTag,
+                      secondTag);
     aimbot::mem::read(reinterpret_cast<uintptr_t>(first) + kItemStackNetId,
                       firstNet);
     aimbot::mem::read(reinterpret_cast<uintptr_t>(second) + kItemStackNetId,
@@ -2538,10 +2563,25 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
   } else if (localSecondHasNet) {
     secondNet = localSecondNet;
   }
+  diagLog(kTag,
+          "begin net: first local=%d snapshot=%d chosen=%d second local=%d "
+          "snapshot=%d chosen=%d",
+          localFirstHasNet ? localFirstNet : 0,
+          sourceSnap && sourceSnap->present ? sourceSnap->netId : 0, firstNet,
+          localSecondHasNet ? localSecondNet : 0,
+          destSnap && destSnap->present ? destSnap->netId : 0, secondNet);
   if (packetOnly && firstNet <= 0) {
     diagLog(kTag, "begin: direct source has no server stack id");
     return false;
   }
+  diagLog(kTag,
+          "begin: kind=%d slot=%d first=%p c=%d tag=%u net=%d second=%p c=%d "
+          "tag=%u net=%d snapshot=%d/%d",
+          static_cast<int>(kind), inventorySlot, first, stackCount(first),
+          static_cast<unsigned>(firstTag), firstNet, second, stackCount(second),
+          static_cast<unsigned>(secondTag), secondNet,
+          sourceSnap && sourceSnap->present ? 1 : 0,
+          destSnap && destSnap->present ? 1 : 0);
   const bool firstUsable = (sourceSnap && sourceSnap->present) ||
                            stackCount(first) > 0 || hasServerStack(first) ||
                            firstNet > 0;
@@ -2555,33 +2595,26 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
     diagLog(kTag, "begin: source has no server stack id");
     return false;
   }
-  uintptr_t base = 0;
-  void *sender = nullptr;
-  if (reuse) {
-    base = g_session.base;
-    sender = g_session.sender;
-  } else {
-    void *client = ClientBridge::instance().getClientInstance();
-    uintptr_t playerVtable = 0;
-    if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(player), playerVtable)) {
-      diagLog(kTag, "begin: player vtable unreadable");
-      return false;
-    }
-    base = aimbot::mem::gameBase(
-        reinterpret_cast<const void *>(playerVtable));
-    if (!base) {
-      diagLog(kTag, "begin: base unavailable vt=%p",
-              reinterpret_cast<void *>(playerVtable));
-      return false;
-    }
-    sender = findPacketSender(client, base);
-    if (!sender) {
-      // The sender is captured from live traffic by the Loopback hooks. If it
-      // has not been seen yet, defer the open and try the request later
-      // instead of surfacing "container unavailable".
-      diagLog(kTag, "begin: packet sender not cached yet client=%p base=%p",
-              client, reinterpret_cast<void *>(base));
-    }
+  void *client = ClientBridge::instance().getClientInstance();
+  uintptr_t playerVtable = 0;
+  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(player), playerVtable)) {
+    diagLog(kTag, "begin: player vtable unreadable");
+    return false;
+  }
+  const uintptr_t base = aimbot::mem::gameBase(
+      reinterpret_cast<const void *>(playerVtable));
+  if (!base) {
+    diagLog(kTag, "begin: base unavailable vt=%p",
+            reinterpret_cast<void *>(playerVtable));
+    return false;
+  }
+  void *sender = findPacketSender(client, base);
+  if (!sender) {
+    // The sender is captured from live traffic by the Loopback hooks. If it
+    // has not been seen yet, defer the open and try the request later instead
+    // of surfacing "container unavailable".
+    diagLog(kTag, "begin: packet sender not cached yet client=%p base=%p",
+            client, reinterpret_cast<void *>(base));
   }
 
   PendingSwap task{};
@@ -2594,11 +2627,7 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
   task.rescanAfterAck = kind == Pending::On;
   // The userscript silently opens the player inventory before sending the
   // direct swap; servers ignore ItemStackRequest with no inventory window.
-  task.ownsScreen = reuse || sender != nullptr;
-  task.openAcknowledged = reuse;
-  task.reusedScreen = reuse;
-  task.settleSatisfied = reuse;
-  task.openSentSeq = reuse ? 0 : g_snapshotSeq;
+  task.ownsScreen = sender != nullptr;
   task.packetOnly = packetOnly;
   task.request = g_nextRequest;
   g_nextRequest -= 2;
@@ -2642,36 +2671,30 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
   if (destSnap && destSnap->present && destSnap->count > 0) {
     task.secondCount = destSnap->count;
   }
-  task.started = now;
+  task.started = nowMs();
 
   g_pending = task;
-  if (reuse) {
-    g_session.touched = task.started;
-    g_session.reuseUntil = task.started + kReuseIdleMs;
-  } else {
-    g_session.player = player;
-    g_session.sender = sender;
-    g_session.base = base;
-    g_session.open = task.ownsScreen;
-    g_session.acknowledged = false;
-    g_session.closeAckPending = false;
-    g_session.lateUntil = 0;
-    g_session.touched = task.started;
-    g_session.reuseUntil = task.started + kReuseIdleMs;
-    if (task.ownsScreen) {
-      if (!openHiddenInventory(player, base, sender)) {
-        diagLog(kTag, "begin: hidden open send failed");
-        g_session = InventorySession{};
-        g_pending = PendingSwap{};
-        return false;
-      }
-    } else {
-      g_session.open = false;
-      diagLog(kTag, "begin: no packet sender, direct request without open");
+  g_session.player = player;
+  g_session.sender = sender;
+  g_session.base = base;
+  g_session.open = task.ownsScreen;
+  g_session.acknowledged = false;
+  g_session.closeAckPending = false;
+  g_session.lateUntil = 0;
+  g_session.touched = task.started;
+  if (task.ownsScreen) {
+    if (!openHiddenInventory(player, base, sender)) {
+      diagLog(kTag, "begin: hidden open send failed");
+      g_session = InventorySession{};
+      g_pending = PendingSwap{};
+      return false;
     }
+  } else {
+    g_session.open = false;
+    diagLog(kTag, "begin: no packet sender, direct request without open");
   }
-  diagLog(kTag, "pending swap kind=%d slot=%d req=%d reuse=%d",
-          static_cast<int>(kind), inventorySlot, task.request, reuse ? 1 : 0);
+  diagLog(kTag, "pending swap kind=%d slot=%d req=%d", static_cast<int>(kind),
+          inventorySlot, task.request);
   return true;
 }
 
@@ -2681,33 +2704,22 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
 // first scan misses (fresh relog) so the feature repairs itself.
 bool beginScanRefresh(void *player, void *inventory) {
   if (!player) return false;
-  const int64_t now = nowMs();
-  const bool reuse =
-      g_session.open && g_session.acknowledged && !g_session.closeAckPending &&
-      g_session.player == player && now < g_session.reuseUntil;
-  if (g_pending.active || g_session.closeAckPending || now < g_session.lateUntil ||
-      (g_session.open && !reuse)) {
+  if (g_pending.active || g_session.open || g_session.closeAckPending ||
+      nowMs() < g_session.lateUntil) {
     return false;
   }
-  uintptr_t base = 0;
-  void *sender = nullptr;
-  if (reuse) {
-    base = g_session.base;
-    sender = g_session.sender;
-  } else {
-    void *client = ClientBridge::instance().getClientInstance();
-    uintptr_t playerVtable = 0;
-    if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(player), playerVtable)) {
-      return false;
-    }
-    base = aimbot::mem::gameBase(
-        reinterpret_cast<const void *>(playerVtable));
-    if (!base) return false;
-    sender = findPacketSender(client, base);
-    if (!sender) {
-      diagLog(kTag, "scan refresh: packet sender not cached yet");
-      return false;
-    }
+  void *client = ClientBridge::instance().getClientInstance();
+  uintptr_t playerVtable = 0;
+  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(player), playerVtable)) {
+    return false;
+  }
+  const uintptr_t base = aimbot::mem::gameBase(
+      reinterpret_cast<const void *>(playerVtable));
+  if (!base) return false;
+  void *sender = findPacketSender(client, base);
+  if (!sender) {
+    diagLog(kTag, "scan refresh: packet sender not cached yet");
+    return false;
   }
 
   PendingSwap task{};
@@ -2720,38 +2732,27 @@ bool beginScanRefresh(void *player, void *inventory) {
   task.packetOnly = true;
   task.scanOnly = true;
   task.ownsScreen = true;
-  task.openAcknowledged = reuse;
-  task.reusedScreen = reuse;
-  task.settleSatisfied = reuse;
-  task.openSentSeq = reuse ? 0 : g_snapshotSeq;
   task.request = g_nextRequest;
   g_nextRequest -= 2;
   if (g_nextRequest < -2000000000) g_nextRequest = -1500000001;
-  task.started = now;
+  task.started = nowMs();
 
   g_pending = task;
-  if (reuse) {
-    g_session.touched = task.started;
-    g_session.reuseUntil = task.started + kReuseIdleMs;
-  } else {
-    g_session.player = player;
-    g_session.sender = sender;
-    g_session.base = base;
-    g_session.open = true;
-    g_session.acknowledged = false;
-    g_session.closeAckPending = false;
-    g_session.lateUntil = 0;
-    g_session.touched = task.started;
-    g_session.reuseUntil = task.started + kReuseIdleMs;
-    if (!openHiddenInventory(player, base, sender)) {
-      diagLog(kTag, "scan refresh: hidden open send failed");
-      g_session = InventorySession{};
-      g_pending = PendingSwap{};
-      return false;
-    }
+  g_session.player = player;
+  g_session.sender = sender;
+  g_session.base = base;
+  g_session.open = true;
+  g_session.acknowledged = false;
+  g_session.closeAckPending = false;
+  g_session.lateUntil = 0;
+  g_session.touched = task.started;
+  if (!openHiddenInventory(player, base, sender)) {
+    diagLog(kTag, "scan refresh: hidden open send failed");
+    g_session = InventorySession{};
+    g_pending = PendingSwap{};
+    return false;
   }
-  diagLog(kTag, "pending scan refresh req=%d reuse=%d", task.request,
-          reuse ? 1 : 0);
+  diagLog(kTag, "pending scan refresh req=%d", task.request);
   return true;
 }
 
@@ -2851,6 +2852,13 @@ void noteNativeOutgoing(void *packet) {
   if (id == 0x21) {
     aimbot::mem::read(reinterpret_cast<uintptr_t>(packet) + 0x30, action);
     if (action != kPlayerActionOpenInventory) return;
+    {
+      std::lock_guard<std::recursive_mutex> lock(g_mutex);
+      if (g_pending.active && g_session.open) {
+        diagLog(kTag, "ignoring open during owned swap");
+        return;
+      }
+    }
     int64_t target = 0;
     aimbot::mem::read(reinterpret_cast<uintptr_t>(packet) + 0x38, target);
     unsigned char raw[0x48]{};
@@ -2862,33 +2870,15 @@ void noteNativeOutgoing(void *packet) {
             raw[0x30], raw[0x31], raw[0x32], raw[0x33], raw[0x34], raw[0x35],
             raw[0x36], raw[0x37], raw[0x38], raw[0x39], raw[0x3a], raw[0x3b],
             raw[0x3c], raw[0x3d], raw[0x3e], raw[0x3f]);
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    // This open did not come from sendToServer() (g_ownPacket), so it is the
-    // player opening their own inventory. Close any reused hidden container
-    // first and mark the pending user open so its ContainerOpen is never
-    // mistaken for our hidden-session acknowledgement.
-    g_session.userOpenPending = true;
-    if (g_session.open) {
-      diagLog(kTag, "player open closed reused hidden session");
-      releaseSessionLocked();
-    } else if (g_session.closeAckPending) {
-      g_session.closeAckPending = false;
-    }
-    if (g_pending.active) {
-      diagLog(kTag, "player open cancelled active swap");
-      cancelPendingLocked();
-      if (!g_pending.submitted) g_pending.response = 255;
-      g_pending.ownsScreen = false;
-    }
+  } else if (id != 0x2f) {
     return;
   }
-  if (id != 0x2f) return;
   std::lock_guard<std::recursive_mutex> lock(g_mutex);
   const bool owned = g_session.open || g_session.closeAckPending ||
                      nowMs() < g_session.lateUntil;
   if (!owned) return;
   diagLog(kTag, "native screen packet id=0x%x released hidden session", id);
-  if (g_session.open) releaseSessionLocked();
+  if (id == 0x21 && g_session.open) releaseSessionLocked();
   if (g_pending.active && !g_pending.submitted) g_pending.response = 255;
   if (g_pending.active) {
     g_pending.cancelled = true;
@@ -2955,7 +2945,6 @@ void probeHandle(int idx, void *self, void *networkIdentifier,
         if (begin && end > begin && (end - begin) % 0x50 == 0) {
           const size_t count = (end - begin) / 0x50;
           std::lock_guard<std::recursive_mutex> lock(g_mutex);
-          const uint64_t seq = ++g_snapshotSeq;
           const auto copyDesc = [&](ServerStack &entry, uintptr_t descPtr,
                                     int localIndex, bool offhandSlot) {
             entry = ServerStack{};
@@ -2981,7 +2970,6 @@ void probeHandle(int idx, void *self, void *networkIdentifier,
               if (local) entry.name = itemIdentifier(local);
             }
             entry.present = entry.count > 0 || entry.netId > 0;
-            entry.revision = seq;
           };
           const auto fillRange = [&](int baseSlot, size_t n) {
             for (size_t i = 0; i < n; ++i) {
@@ -2989,7 +2977,16 @@ void probeHandle(int idx, void *self, void *networkIdentifier,
               if (slot < 0 || slot >= static_cast<int>(g_serverInv.size())) {
                 break;
               }
-              copyDesc(g_serverInv[slot], begin + i * 0x50, slot, false);
+              ServerStack &entry = g_serverInv[slot];
+              copyDesc(entry, begin + i * 0x50, slot, false);
+              if (entry.present) {
+                diagLog(kTag,
+                        "desc inv slot=%d count=%d net=%d name=%s custom=%s "
+                        "holder=%llx",
+                        slot, entry.count, entry.netId, entry.name.c_str(),
+                        entry.displayName.c_str(),
+                        static_cast<unsigned long long>(entry.holder));
+              }
             }
           };
           if (container == 0 && count == 36) {
@@ -3009,8 +3006,49 @@ void probeHandle(int idx, void *self, void *networkIdentifier,
             fillRange(9, count);
           } else if (container == 34 || container == 119) {
             copyDesc(g_serverOffhand, begin, -1, true);
+            if (g_serverOffhand.present) {
+              diagLog(kTag,
+                      "desc offhand count=%d net=%d name=%s custom=%s "
+                      "holder=%llx",
+                      g_serverOffhand.count, g_serverOffhand.netId,
+                      g_serverOffhand.name.c_str(),
+                      g_serverOffhand.displayName.c_str(),
+                      static_cast<unsigned long long>(g_serverOffhand.holder));
+            }
+          } else {
+            diagLog(kTag, "desc cont=%u count=%zu unhandled", container,
+                    count);
           }
         }
+      } else if (id == 0x32) {
+        unsigned char buf[0xC0]{};
+        aimbot::mem::read(reinterpret_cast<uintptr_t>(pkt), buf, sizeof(buf));
+        const uint32_t slotContainer =
+            *reinterpret_cast<uint32_t *>(buf + 0x30);
+        const uint32_t slotIndex =
+            *reinterpret_cast<uint32_t *>(buf + 0x34);
+        diagLog(kTag,
+                "probe idx=%d id=0x32 cont=%u slot=%u q38=%llx q40=%llx "
+                "q48=%llx q50=%llx q58=%llx q60=%llx q68=%llx",
+                idx, slotContainer, slotIndex,
+                static_cast<unsigned long long>(
+                    *reinterpret_cast<uint64_t *>(buf + 0x38)),
+                static_cast<unsigned long long>(
+                    *reinterpret_cast<uint64_t *>(buf + 0x40)),
+                static_cast<unsigned long long>(
+                    *reinterpret_cast<uint64_t *>(buf + 0x48)),
+                static_cast<unsigned long long>(
+                    *reinterpret_cast<uint64_t *>(buf + 0x50)),
+                static_cast<unsigned long long>(
+                    *reinterpret_cast<uint64_t *>(buf + 0x58)),
+                static_cast<unsigned long long>(
+                    *reinterpret_cast<uint64_t *>(buf + 0x60)),
+                static_cast<unsigned long long>(
+                    *reinterpret_cast<uint64_t *>(buf + 0x68)));
+        // The 0x32 payload layout is not verified yet: parsing it as a
+        // descriptor wrote garbage counts into g_serverInv and broke slot
+        // restore. Keep the probe above and do not mutate the snapshot until
+        // the real ItemStack offset is known.
       }
     }
   }
@@ -3125,7 +3163,6 @@ void InventorySwap::reset() {
   g_session = InventorySession{};
   g_pending = PendingSwap{};
   g_closeReplies.clear();
-  g_cachedBuilder.store(0, std::memory_order_relaxed);
   g_lastResult.store(0, std::memory_order_relaxed);
   g_status.store(0, std::memory_order_relaxed);
   g_originalSlot.store(-1, std::memory_order_relaxed);
@@ -3153,19 +3190,15 @@ void InventorySwap::request(bool enabled) {
 void InventorySwap::update() {
   advanceHiddenSession();
   std::lock_guard<std::recursive_mutex> lock(g_mutex);
-  void *player = ClientBridge::instance().getLocalPlayer();
-  const int64_t now = nowMs();
-  const bool reuse =
-      g_session.open && g_session.acknowledged && !g_session.closeAckPending &&
-      g_session.player == player && now < g_session.reuseUntil;
-  if (g_pending.active || g_session.closeAckPending || now < g_session.lateUntil ||
-      (g_session.open && !reuse)) {
+  if (g_pending.active || g_session.open || g_session.closeAckPending ||
+      nowMs() < g_session.lateUntil) {
     return;
   }
   const Pending pending = static_cast<Pending>(g_action.exchange(
       static_cast<int>(Pending::None), std::memory_order_acq_rel));
   if (pending == Pending::None) return;
 
+  void *player = ClientBridge::instance().getLocalPlayer();
   if (!player) {
     setError(-3);
     g_originalSlot.store(-1, std::memory_order_relaxed);
@@ -3196,8 +3229,6 @@ void InventorySwap::update() {
       if (!beginScanRefresh(player, inventory)) {
         diagLog(kTag, "scan refresh: could not start session");
         setError(-2);
-      } else {
-        advanceHiddenSession();
       }
       return;
     }
@@ -3212,8 +3243,6 @@ void InventorySwap::update() {
     if (!beginPendingSwap(player, inventory, source, Pending::On, -2)) {
       diagLog(kTag, "begin swap on failed slot=%d dest=offhand", source);
       setError(-2);
-    } else {
-      advanceHiddenSession();
     }
     return;
   }
@@ -3242,8 +3271,6 @@ void InventorySwap::update() {
   if (!beginPendingSwap(player, inventory, original, Pending::Off, -2)) {
     diagLog(kTag, "begin swap off failed slot=%d", original);
     setError(-2);
-  } else {
-    advanceHiddenSession();
   }
 }
 

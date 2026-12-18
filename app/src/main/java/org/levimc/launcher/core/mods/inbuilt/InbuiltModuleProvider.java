@@ -611,7 +611,7 @@ public final class InbuiltModuleProvider {
             configs.add(config(CFG_SPEED_MULTIPLIER,
                     context.getString(R.string.mod_config_speed_multiplier),
                     UnifiedMod.ConfigType.SLIDER_INT,
-                    "125", "100", "160",
+                    "125", "100", "300",
                     String.valueOf(manager.getSpeedMultiplier())));
             configs.add(config(CFG_SPEED_MODE,
                     context.getString(R.string.mod_config_speed_mode),
@@ -662,7 +662,7 @@ public final class InbuiltModuleProvider {
             configs.add(config(CFG_STEP_HEIGHT,
                     context.getString(R.string.mod_config_step_height),
                     UnifiedMod.ConfigType.SLIDER_FLOAT,
-                    "1.00", "0.60", "1.50",
+                    "1.00", "0.60", "10.00",
                     String.format(java.util.Locale.US, "%.2f",
                             manager.getStepHeight())));
         } else if (ModIds.BLOCK_FLY.equals(modId)) {

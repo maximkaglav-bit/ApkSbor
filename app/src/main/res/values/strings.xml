@@ -658,7 +658,7 @@
     <string name="inbuilt_mod_step_desc">Climb blocks and ledges without jumping</string>
     <string name="inbuilt_mod_blockfly">BlockFly</string>
     <string name="inbuilt_mod_blockfly_desc">Places blocks under and behind you while moving</string>
-    <string name="mod_config_speed_multiplier">Speed multiplier (%)</string>
+    <string name="mod_config_speed_multiplier">Speed increase (% of base)</string>
     <string name="mod_config_speed_mode">Where to accelerate</string>
     <string name="mod_config_speed_mode_air">Air</string>
     <string name="mod_config_speed_mode_ground">Ground</string>

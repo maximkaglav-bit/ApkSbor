@@ -316,381 +316,366 @@ bool resolveMoveDir(void *actor, const float *velocity, float &dirX,
   return true;
 }
 
-void applySpeed(void *actor) {
-  if (!g_speedEnabled.load(std::memory_order_relaxed)) return;
-  float position[3]{};
-  float previous[3]{};
-  float velocity[3]{};
-  if (!getState(actor, position, previous, velocity)) return;
-
-  gameecs::MoveInputState inputState{};
-  const bool haveInput = gameecs::readMoveInput(actor, inputState);
-  if (haveInput && inputState.sneaking) return;
-
-  const float hSpeed = horizontalLength(velocity[0], velocity[2]);
-  const bool moving = packetInputActive() || hSpeed > 0.02f;
-  if (!moving) return;
-
-  const bool onGround = gameecs::hasOnGround(actor);
-  if (haveInput && g_speedAutoSprint.load(std::memory_order_relaxed) &&
-      onGround && !inputState.sprinting) {
-    gameecs::setMoveSprinting(actor, true);
+bool writePosition(void *actor, const float position[3]) {
+  uintptr_t state = 0;
+  if (!stateVectorFor(actor, state)) return false;
+  if (!isFiniteVec3(position)) return false;
+  if (std::fabs(position[0]) > 3.0e7f || std::fabs(position[1]) > 3.0e7f ||
+      std::fabs(position[2]) > 3.0e7f) {
+    return false;
   }
-
-  const int mode = g_speedMode.load(std::memory_order_relaxed);
-  const bool allowed = (mode == 0 && onGround) || (mode == 1) ||
-                       (mode == 2 && !onGround);
-  if (!allowed) return;
-
-  const float multiplier = std::clamp(
-      g_speedMultiplier.load(std::memory_order_relaxed), 1.0f, 1.6f);
-  const float cap = std::clamp(
-      g_speedMax.load(std::memory_order_relaxed), 0.28f, 0.45f);
-  const float target = std::min(cap, kVanillaGroundSpeed * multiplier);
-
-  if (hSpeed < 0.02f) {
-    // Seed a gentle forward push from rest instead of teleporting to target
-    // speed; the game accelerates from here and we ramp the rest.
-    float dirX = 0.0f;
-    float dirZ = 0.0f;
-    if (!resolveMoveDir(actor, velocity, dirX, dirZ)) return;
-    writeVelocity(actor, dirX * 0.05f, velocity[1], dirZ * 0.05f);
-    return;
-  }
-  if (hSpeed >= target) return;
-
-  // Human-like ramp: bounded acceleration per tick toward the configured
-  // target, never overshooting it; drag/deceleration is left to the game.
-  const float add = std::min(target - hSpeed, kSpeedAccelPerTick);
-  const float scale = (hSpeed + add) / hSpeed;
-  writeVelocity(actor, velocity[0] * scale, velocity[1], velocity[2] * scale);
+  return safeWrite(state + kStatePosition, position, sizeof(float) * 3);
 }
 
-void applyFly(void *actor) {
-  if (!g_flyEnabled.load(std::memory_order_relaxed)) {
-    g_flyCompValid = false;
+void localInputDir(void *actor, float &dirX, float &dirZ, float &magnitude) {
+  dirX = 0.0f;
+  dirZ = 0.0f;
+  magnitude = 0.0f;
+  float strafe = g_packetMoveX.load(std::memory_order_relaxed);
+  float forward = g_packetMoveZ.load(std::memory_order_relaxed);
+  float len = horizontalLength(strafe, forward);
+  if (!g_packetHookInstalled || len < 0.01f) {
     return;
   }
-  float position[3]{};
-  float previous[3]{};
-  float velocity[3]{};
-  if (!getState(actor, position, previous, velocity)) return;
+  magnitude = std::min(1.0f, len);
+  strafe /= len;
+  forward /= len;
+  float yaw = 0.0f;
+  float pitch = 0.0f;
+  if (!readYawPitch(actor, yaw, pitch)) return;
+  const float rad = yaw * kDegToRad;
+  const float fwdX = -std::sin(rad);
+  const float fwdZ = std::cos(rad);
+  const float rightX = std::cos(rad);
+  const float rightZ = std::sin(rad);
+  dirX = fwdX * forward + rightX * strafe;
+  dirZ = fwdZ * forward + rightZ * strafe;
+  const float l = horizontalLength(dirX, dirZ);
+  if (l < 0.001f) {
+    dirX = dirZ = 0.0f;
+    magnitude = 0.0f;
+    return;
+  }
+  dirX /= l;
+  dirZ /= l;
+}
 
-  gameecs::MoveInputState inputState{};
-  const bool haveInput = gameecs::readMoveInput(actor, inputState);
-
-  // Creative-like vertical control: hold jump to rise, sneak to sink, release
-  // to hover. Packet bits are authoritative while the packet hook is active.
+struct PlayerControl {
   bool jumping = false;
   bool sneaking = false;
+  bool sprinting = false;
+  bool onGround = false;
+};
+
+PlayerControl readControl(void *actor) {
+  PlayerControl c{};
+  gameecs::MoveInputState input{};
+  if (gameecs::readMoveInput(actor, input)) {
+    c.jumping = input.jumping;
+    c.sneaking = input.sneaking;
+    c.sprinting = input.sprinting;
+  }
   if (g_packetHookInstalled) {
-    jumping = packetBit(kBitJumping) || packetBit(kBitJumpDown) ||
-              packetBit(kBitAscend);
-    sneaking = packetBit(kBitSneaking) || packetBit(kBitSneakDown) ||
-               packetBit(kBitDescend);
-  } else if (haveInput) {
-    jumping = inputState.jumping;
-    sneaking = inputState.sneaking;
+    c.jumping = c.jumping || packetBit(kBitJumping) ||
+                packetBit(kBitJumpDown) || packetBit(kBitAscend) ||
+                packetBit(kBitNorthJump);
+    c.sneaking = c.sneaking || packetBit(kBitSneaking) ||
+                 packetBit(kBitSneakDown) || packetBit(kBitDescend);
   }
-  if (sneaking) jumping = false;
+  c.onGround = gameecs::hasOnGround(actor);
+  return c;
+}
 
-  // Self-calibrating gravity compensation: whatever the game subtracts from
-  // our vertical velocity during the tick is added back, so hovering with no
-  // input is truly neutral instead of drifting upward or sinking.
-  // Only calibrate while hovering (no vertical input): then the observed
-  // change in velocity is purely the game's gravity and drag, so the loop
-  // converges to the exact per-tick gravity value of this build.
-  if (g_flyCompValid && std::fabs(g_flyLastDesiredY) < 0.001f) {
-    const float observedDelta = velocity[1] - g_flyLastSetVy;
-    if (std::isfinite(observedDelta) && observedDelta > -0.6f &&
-        observedDelta < 0.6f) {
-      const float measured = std::clamp(-observedDelta, 0.0f, 0.16f);
-      g_flyGravityComp = std::clamp(
-          g_flyGravityComp * 0.88f + measured * 0.12f, 0.0f, 0.16f);
-    }
-  }
+float g_prevX = 0.0f;
+float g_prevY = 0.0f;
+float g_prevZ = 0.0f;
+void *g_prevPlayer = nullptr;
+uint64_t g_prevTick = 0;
+bool g_prevValid = false;
 
-  const float hSpeed = horizontalLength(velocity[0], velocity[2]);
-  const bool active = packetInputActive() ||
-                      (!g_packetHookInstalled && hSpeed > 0.02f);
+float g_stepNextLiftMs = 0.0f;
+int g_stepBlockedTicks = 0;
+int g_stepInputTicks = 0;
 
-  float targetX = 0.0f;
-  float targetZ = 0.0f;
-  if (active) {
-    float dirX = 0.0f;
-    float dirZ = 0.0f;
-    if (resolveMoveDir(actor, velocity, dirX, dirZ)) {
-      const float speed = std::clamp(
-          g_flySpeed.load(std::memory_order_relaxed), 0.08f, 0.65f);
-      targetX = dirX * speed;
-      targetZ = dirZ * speed;
-    }
+// Each module computes its target from the real game tick already applied
+// (cur) and writes position/velocity back. Working after the game's own
+// integration avoids the engine overwriting velocity before it is used.
+bool applySpeedPost(void *actor, const float pos[3], const float prev[3],
+                    const float velocity[3], const PlayerControl &control,
+                    bool hasDir, float dirX, float dirZ, float dirMag,
+                    float outPos[3], float outVel[3]) {
+  if (!g_speedEnabled.load(std::memory_order_relaxed)) return false;
+  if (control.sneaking) return false;
+  const int mode = g_speedMode.load(std::memory_order_relaxed);
+  const bool allowed = (mode == 0 && control.onGround) || (mode == 1) ||
+                       (mode == 2 && !control.onGround);
+  if (!allowed) return false;
+
+  if (g_speedAutoSprint.load(std::memory_order_relaxed) &&
+      control.onGround && !control.sprinting) {
+    gameecs::setMoveSprinting(actor, true);
+    gameecs::setSprintingFlag(actor, true);
   }
 
+  float moveX = pos[0] - prev[0];
+  float moveZ = pos[2] - prev[2];
+  float moved = horizontalLength(moveX, moveZ);
+  if (moved > 0.60f) return false;  // teleport / server correction
+
+  float useX = dirX;
+  float useZ = dirZ;
+  if (moved > 0.004f) {
+    useX = moveX / moved;
+    useZ = moveZ / moved;
+  } else if (!hasDir || dirMag < 0.05f) {
+    return false;
+  }
+  const float hVel = horizontalLength(velocity[0], velocity[2]);
+  if (!hasDir && hVel < 0.02f && moved < 0.004f) return false;
+
+  // Additive speed increase: base walk speed plus an absolute bonus derived
+  // from the configured percentage, never a multiplicative scaling of the
+  // current velocity (so it cannot blow up over ticks).
+  const float multiplier = std::clamp(
+      g_speedMultiplier.load(std::memory_order_relaxed), 1.0f, 3.0f);
+  const float target = std::clamp(
+      kVanillaGroundSpeed * 0.77f + (multiplier - 1.0f) * 0.25f, 0.22f,
+      0.68f);
+  float add = target * (hasDir ? std::max(0.25f, dirMag) : 1.0f) - moved;
+  if (add <= 0.0f) return false;
+  add = std::min(add, 0.24f);
+
+  outPos[0] += useX * add;
+  outPos[2] += useZ * add;
+  const float outSpeed = moved + add;
+  outVel[0] = useX * outSpeed;
+  outVel[2] = useZ * outSpeed;
+  return true;
+}
+
+bool applyFlyPost(void *actor, const float pos[3], const float prev[3],
+                  const float velocity[3], const PlayerControl &control,
+                  bool hasDir, float dirX, float dirZ, float dirMag,
+                  float outPos[3], float outVel[3]) {
+  if (!g_flyEnabled.load(std::memory_order_relaxed)) return false;
+  (void)velocity;
+  const float speed = std::clamp(
+      g_flySpeed.load(std::memory_order_relaxed), 0.08f, 0.80f);
   const float vertical = std::clamp(
-      g_flyVerticalSpeed.load(std::memory_order_relaxed), 0.08f, 0.5f);
-  const float glide = std::clamp(
-      g_flyGlideSpeed.load(std::memory_order_relaxed), 0.01f, 0.2f);
-  const int mode = g_flyMode.load(std::memory_order_relaxed);
+      g_flyVerticalSpeed.load(std::memory_order_relaxed), 0.08f, 0.60f);
 
-  float desiredY = 0.0f;
-  if (jumping) {
-    desiredY = vertical;
-  } else if (sneaking) {
-    desiredY = -vertical;
-  } else if (mode == 1) {
-    desiredY = -glide;
+  float vx = 0.0f;
+  float vz = 0.0f;
+  if (hasDir && dirMag > 0.01f) {
+    vx = dirX * speed * dirMag;
+    vz = dirZ * speed * dirMag;
+  }
+  float vy = 0.0f;
+  if (control.jumping) {
+    vy = vertical;
+  } else if (control.sneaking) {
+    vy = -vertical;
+  }
+  if (control.onGround && vy < 0.0f) vy = 0.0f;
+
+  // Creative-style flight anchored to our own previous position: gravity is
+  // ignored, releasing the controls keeps the exact height/direction.
+  outPos[0] = prev[0] + vx;
+  outPos[1] = prev[1] + vy;
+  outPos[2] = prev[2] + vz;
+  outVel[0] = vx;
+  outVel[1] = vy;
+  outVel[2] = vz;
+  return true;
+}
+
+bool applyBlockFlyPost(void *actor, const float pos[3], const float prev[3],
+                       const float velocity[3], const PlayerControl &control,
+                       bool hasDir, float dirX, float dirZ, float dirMag,
+                       float outPos[3], float outVel[3]) {
+  if (!g_blockFlyEnabled.load(std::memory_order_relaxed)) return false;
+  (void)velocity;
+  const float speed = 0.34f;
+  const float vertical = 0.26f;
+
+  // On the ground without holding jump, leave normal walking physics alone.
+  if (control.onGround && !control.jumping && !control.sneaking) {
+    return false;
+  }
+  if (control.onGround && !control.jumping && control.sneaking) {
+    return false;
   }
 
   float vx = 0.0f;
   float vz = 0.0f;
-  if (active) {
-    vx = approach(velocity[0], targetX, 0.05f);
-    vz = approach(velocity[2], targetZ, 0.05f);
-  } else {
-    vx = velocity[0] * 0.60f;
-    vz = velocity[2] * 0.60f;
+  if (hasDir && dirMag > 0.01f) {
+    vx = dirX * speed * dirMag;
+    vz = dirZ * speed * dirMag;
   }
-
-  const float setVy = desiredY + g_flyGravityComp;
-  writeVelocity(actor, vx, setVy, vz);
-  g_flyLastSetVy = setVy;
-  g_flyLastDesiredY = desiredY;
-  g_flyCompValid = true;
-}
-
-void applyStep(void *actor) {
-  if (!g_stepEnabled.load(std::memory_order_relaxed)) return;
-  if (!gameecs::hasOnGround(actor)) {
-    g_stepArmed = false;
-    return;
+  float vy = 0.0f;
+  if (control.jumping) {
+    vy = vertical;
+  } else if (control.sneaking) {
+    vy = -vertical;
   }
+  if (control.onGround && vy < 0.0f) vy = 0.0f;
 
-  gameecs::MoveInputState inputState{};
-  if (gameecs::readMoveInput(actor, inputState) && inputState.sneaking) {
-    g_stepArmed = false;
-    return;
-  }
-
-  float position[3]{};
-  float previous[3]{};
-  float velocity[3]{};
-  if (!getState(actor, position, previous, velocity)) return;
-
-  const float hSpeed = horizontalLength(velocity[0], velocity[2]);
-  const float progress =
-      horizontalLength(position[0] - previous[0], position[2] - previous[2]);
-  const bool hasInput = packetInputActive() || hSpeed > 0.04f;
-
-  if (!hasInput) {
-    g_stepArmed = false;
-    return;
-  }
-  // Real horizontal movement means we are not blocked; re-arm for later.
-  if (progress > 0.03f) {
-    g_stepArmed = false;
-    return;
-  }
-
-  // Only treat as blocked once the game has repeatedly failed to advance us
-  // while move input is held. This filters the initial acceleration tick and
-  // standing-still jitter, so stepping only triggers at an actual obstacle.
-  static int blockedTicks = 0;
-  const bool blockedTick =
-      (hSpeed > 0.015f || packetInputActive()) && progress < 0.006f;
-  if (!blockedTick) {
-    blockedTicks = 0;
-    return;
-  }
-  if (blockedTicks < 2) {
-    ++blockedTicks;
-    return;
-  }
-
-  const double now = steadyMs();
-  if (now < static_cast<double>(g_stepCooldownUntilMs)) return;
-  if (g_stepArmed) return;  // already stepped here; wait for real progress
-
-  const float height = std::clamp(
-      g_stepHeight.load(std::memory_order_relaxed), 0.6f, 1.5f);
-  const float newY = position[1] + height;
-  if (!std::isfinite(newY) || newY < -1000.0f || newY > 1000.0f) return;
-  if (!writePositionY(actor, newY)) return;
-
-  // Carry horizontal momentum so the player actually lands on the step.
-  float dirX = 0.0f;
-  float dirZ = 0.0f;
-  if (resolveMoveDir(actor, velocity, dirX, dirZ)) {
-    const float carry = std::max(hSpeed, 0.16f);
-    writeVelocity(actor, dirX * carry, 0.0f, dirZ * carry);
-  }
-
-  g_stepCooldownUntilMs = static_cast<float>(now + 320.0);
-  g_stepArmed = true;
-  blockedTicks = 0;
-}
-
-bool inventoryFor(void *player, uintptr_t &begin, size_t &count) {
-  if (!player) return false;
-  uintptr_t proxy = 0;
-  uintptr_t container = 0;
-  if (!readPointer(reinterpret_cast<uintptr_t>(player) + kPlayerInventory,
-                   proxy) ||
-      !readPointer(proxy + kPlayerInventoryProxyContainer, container)) {
-    container = reinterpret_cast<uintptr_t>(gameecs::handItemContainer(player));
-    if (container < 0x1000) return false;
-  }
-  uintptr_t itemsBegin = 0;
-  uintptr_t itemsEnd = 0;
-  if (!readPointer(container + kContainerItems, itemsBegin) ||
-      !readPointer(container + kContainerItems + sizeof(uintptr_t), itemsEnd)) {
-    return false;
-  }
-  if (itemsEnd < itemsBegin || (itemsEnd - itemsBegin) % kItemStackSize != 0) {
-    return false;
-  }
-  const size_t slots = (itemsEnd - itemsBegin) / kItemStackSize;
-  if (slots < 9 || slots > 64) return false;
-  begin = itemsBegin;
-  count = slots;
+  outPos[0] = prev[0] + vx;
+  outPos[1] = prev[1] + vy;
+  outPos[2] = prev[2] + vz;
+  outVel[0] = vx;
+  outVel[1] = vy;
+  outVel[2] = vz;
   return true;
 }
 
-int selectedHotbarSlot(void *player, void *handStack) {
-  uintptr_t begin = 0;
-  size_t count = 0;
-  if (!inventoryFor(player, begin, count)) return 0;
-  const uintptr_t handAddress = reinterpret_cast<uintptr_t>(handStack);
-  if (handAddress >= begin && handAddress < begin + count * kItemStackSize) {
-    const size_t slot = (handAddress - begin) / kItemStackSize;
-    return slot <= 8 ? static_cast<int>(slot) : 0;
+bool applyStepPost(void *actor, const float pos[3], const float prev[3],
+                   const PlayerControl &control, bool hasDir, float dirX,
+                   float dirZ, float dirMag, float outPos[3], float outVel[3]) {
+  if (!g_stepEnabled.load(std::memory_order_relaxed)) {
+    g_stepBlockedTicks = 0;
+    g_stepInputTicks = 0;
+    return false;
   }
-
-  uintptr_t handItem = 0;
-  uint16_t handAux = 0;
-  uint8_t handCount = 0;
-  const bool haveHand = readValue(handAddress + kItemStackItem, handItem) &&
-                        readValue(handAddress + kItemStackAux, handAux) &&
-                        readValue(handAddress + kItemStackCount, handCount);
-  if (!haveHand) return 0;
-
-  const size_t limit = std::min<size_t>(count, 9);
-  for (size_t slot = 0; slot < limit; ++slot) {
-    const uintptr_t stack = begin + slot * kItemStackSize;
-    uintptr_t item = 0;
-    uint16_t aux = 0;
-    uint8_t itemCount = 0;
-    if (!readValue(stack + kItemStackItem, item) ||
-        !readValue(stack + kItemStackAux, aux) ||
-        !readValue(stack + kItemStackCount, itemCount)) {
-      continue;
-    }
-    if (item == handItem && aux == handAux && itemCount == handCount) {
-      return static_cast<int>(slot);
-    }
+  if (!control.onGround || control.sneaking) {
+    g_stepBlockedTicks = 0;
+    g_stepInputTicks = 0;
+    return false;
   }
-  return 0;
+  if (!hasDir || dirMag < 0.05f) {
+    g_stepBlockedTicks = 0;
+    g_stepInputTicks = 0;
+    return false;
+  }
+  ++g_stepInputTicks;
+  const float moved = horizontalLength(pos[0] - prev[0], pos[2] - prev[2]);
+  if (moved > 0.025f) {
+    g_stepBlockedTicks = 0;
+    return false;
+  }
+  // Two ticks of held movement with no horizontal progress means a ledge or
+  // wall is blocking us. Does not depend on auto-jump being enabled.
+  if (g_stepInputTicks < 2) return false;
+  ++g_stepBlockedTicks;
+  if (g_stepBlockedTicks < 2) return false;
+
+  const double now = steadyMs();
+  if (now < static_cast<double>(g_stepNextLiftMs)) return false;
+
+  const float height = std::clamp(
+      g_stepHeight.load(std::memory_order_relaxed), 0.6f, 10.0f);
+  outPos[0] += dirX * 0.72f;
+  outPos[1] += height;
+  outPos[2] += dirZ * 0.72f;
+  outVel[0] = dirX * 0.28f;
+  outVel[1] = 0.0f;
+  outVel[2] = dirZ * 0.28f;
+  g_stepNextLiftMs = static_cast<float>(now + 90.0);
+  g_stepBlockedTicks = 0;
+  return true;
 }
 
-bool placeAtTarget(void *player, void *gameMode, const BlockPos &target,
-                   int hotbarSlot, void *handStack) {
-  const auto fn = reinterpret_cast<UseItemOnFn>(
-      g_useItemOn.load(std::memory_order_acquire));
-  if (!fn || !gameMode || !handStack) return false;
+void applyPostTick(void *actor) {
+  if (!actor) return;
+  void *localPlayer = g_localPlayer.load(std::memory_order_relaxed);
+  if (!localPlayer || actor != localPlayer) return;
 
-  static const int kDx[6] = {0, 0, 0, 0, -1, 1};
-  static const int kDy[6] = {-1, 1, 0, 0, 0, 0};
-  static const int kDz[6] = {0, 0, -1, 1, 0, 0};
-  static const uint8_t kFace[6] = {1, 0, 3, 2, 5, 4};
-  static const float kNormalX[6] = {0, 0, 0, 0, 1, -1};
-  static const float kNormalY[6] = {1, -1, 0, 0, 0, 0};
-  static const float kNormalZ[6] = {0, 0, 1, -1, 0, 0};
-
-  for (int i = 0; i < 6; ++i) {
-    const int nx = target.x + kDx[i];
-    const int ny = target.y + kDy[i];
-    const int nz = target.z + kDz[i];
-    // No block-state calls here: the game itself validates the face/target in
-    // useItemOn and simply rejects invalid clicks, avoiding any risky vtable
-    // dispatch that could crash the process.
-    BlockPos clickBlock{nx, ny, nz};
-    const Vec3 clickPoint{
-        static_cast<float>(nx) + 0.5f + kNormalX[i] * 0.5f,
-        static_cast<float>(ny) + 0.5f + kNormalY[i] * 0.5f,
-        static_cast<float>(nz) + 0.5f + kNormalZ[i] * 0.5f};
-    const bool placed = fn(gameMode, handStack, &clickBlock, kFace[i],
-                           &clickPoint, hotbarSlot, nullptr, false);
-    if (placed) return true;
-  }
-  return false;
-}
-
-void applyBlockFly(void *actor) {
-  if (!g_blockFlyEnabled.load(std::memory_order_relaxed)) return;
-  const uintptr_t gameMode = reinterpret_cast<uintptr_t>(
-      g_gameMode.load(std::memory_order_acquire));
-  if (!gameMode) return;
+  float pos[3]{};
+  float previousState[3]{};
+  float velocity[3]{};
+  if (!getState(actor, pos, previousState, velocity)) return;
 
   const uint64_t tick = g_tickCounter.load(std::memory_order_relaxed);
-  const int delay = std::clamp(
-      g_blockFlyDelay.load(std::memory_order_relaxed), 1, 10);
-  if (tick - g_lastPlaceTick < static_cast<uint64_t>(delay)) return;
-
-  if (gameecs::hasOnGround(actor)) {
-    g_lastPlaceTick = tick;
-    return;
+  if (!g_prevValid || g_prevPlayer != actor || tick > g_prevTick + 4) {
+    g_prevX = pos[0];
+    g_prevY = pos[1];
+    g_prevZ = pos[2];
+    g_prevPlayer = actor;
+    g_prevTick = tick;
+    g_prevValid = true;
+    g_stepBlockedTicks = 0;
+    g_stepInputTicks = 0;
+  }
+  float prev[3] = {g_prevX, g_prevY, g_prevZ};
+  if (std::fabs(pos[0] - prev[0]) > 8.0f ||
+      std::fabs(pos[1] - prev[1]) > 8.0f ||
+      std::fabs(pos[2] - prev[2]) > 8.0f) {
+    prev[0] = pos[0];
+    prev[1] = pos[1];
+    prev[2] = pos[2];
   }
 
-  void *handStack = gameecs::handItemStack(actor, 0);
-  if (!handStack) return;
-  uint8_t count = 0;
-  if (!readValue(reinterpret_cast<uintptr_t>(handStack) + kItemStackCount,
-                 count) ||
-      count == 0) {
-    return;
-  }
-
-  float position[3]{};
-  float previous[3]{};
-  float velocity[3]{};
-  if (!getState(actor, position, previous, velocity)) return;
-
-  const int hotbarSlot = selectedHotbarSlot(actor, handStack);
-  void *gameModePtr = reinterpret_cast<void *>(gameMode);
-
-  const int underX = static_cast<int>(std::floor(position[0]));
-  const int underY = static_cast<int>(std::floor(position[1])) - 1;
-  const int underZ = static_cast<int>(std::floor(position[2]));
-  const BlockPos under{underX, underY, underZ};
-  bool placed = placeAtTarget(actor, gameModePtr, under, hotbarSlot, handStack);
-
-  if (!placed && g_blockFlyBehind.load(std::memory_order_relaxed)) {
-    const float hSpeed = horizontalLength(velocity[0], velocity[2]);
-    float dirX = 0.0f;
-    float dirZ = 0.0f;
-    if (hSpeed > 0.015f) {
-      dirX = velocity[0] / hSpeed;
-      dirZ = velocity[2] / hSpeed;
-    } else {
-      float yaw = 0.0f;
-      float pitch = 0.0f;
-      if (readYawPitch(actor, yaw, pitch)) forwardFromYaw(yaw, dirX, dirZ);
-    }
-    if (horizontalLength(dirX, dirZ) > 0.01f) {
-      const BlockPos behind{
-          static_cast<int>(std::floor(position[0] - dirX * 0.95f)),
-          underY,
-          static_cast<int>(std::floor(position[2] - dirZ * 0.95f))};
-      if (behind.x != under.x || behind.y != under.y ||
-          behind.z != under.z) {
-        placed = placeAtTarget(actor, gameModePtr, behind, hotbarSlot,
-                               handStack);
-      }
+  const PlayerControl control = readControl(actor);
+  float dirX = 0.0f;
+  float dirZ = 0.0f;
+  float dirMag = 0.0f;
+  localInputDir(actor, dirX, dirZ, dirMag);
+  bool hasDir = dirMag > 0.01f;
+  if (!hasDir) {
+    const float hVel = horizontalLength(velocity[0], velocity[2]);
+    if (!g_packetHookInstalled && hVel > 0.03f) {
+      dirX = velocity[0] / hVel;
+      dirZ = velocity[2] / hVel;
+      dirMag = 1.0f;
+      hasDir = true;
     }
   }
 
-  if (placed) {
-    g_lastPlaceTick = tick;
+  float outPos[3] = {pos[0], pos[1], pos[2]};
+  float outVel[3] = {velocity[0], velocity[1], velocity[2]};
+  bool changed = false;
+
+  const bool fly = g_flyEnabled.load(std::memory_order_relaxed);
+  const bool blockFly = g_blockFlyEnabled.load(std::memory_order_relaxed);
+  if (fly) {
+    changed = applyFlyPost(actor, pos, prev, velocity, control, hasDir, dirX,
+                           dirZ, dirMag, outPos, outVel);
+  } else if (blockFly) {
+    changed = applyBlockFlyPost(actor, pos, prev, velocity, control, hasDir,
+                                dirX, dirZ, dirMag, outPos, outVel);
+  } else {
+    if (g_speedEnabled.load(std::memory_order_relaxed)) {
+      changed = applySpeedPost(actor, pos, prev, velocity, control, hasDir,
+                               dirX, dirZ, dirMag, outPos, outVel) ||
+                changed;
+    }
+    const float preStep[3] = {outPos[0], outPos[1], outPos[2]};
+    if (applyStepPost(actor, pos, prev, control, hasDir, dirX, dirZ, dirMag,
+                      outPos, outVel)) {
+      // Step offsets are relative to the current position, which may already
+      // include the horizontal speed correction above.
+      outPos[0] = outPos[0];
+      outPos[1] = preStep[1] + (outPos[1] - pos[1]);
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    writePosition(actor, outPos);
+    writeVelocity(actor, outVel[0], outVel[1], outVel[2]);
+  }
+  g_prevX = changed ? outPos[0] : pos[0];
+  g_prevY = changed ? outPos[1] : pos[1];
+  g_prevZ = changed ? outPos[2] : pos[2];
+  g_prevPlayer = actor;
+  g_prevTick = tick;
+  g_prevValid = true;
+
+  if (g_debug.load(std::memory_order_relaxed) &&
+      (tick % 40) == 0) {
+    __android_log_print(
+        ANDROID_LOG_INFO, kTag,
+        "tick=%llu pos=(%.2f,%.2f,%.2f) vel=(%.3f,%.3f,%.3f) "
+        "speed=%d fly=%d step=%d blockfly=%d",
+        static_cast<unsigned long long>(tick),
+        static_cast<double>(pos[0]), static_cast<double>(pos[1]),
+        static_cast<double>(pos[2]),
+        static_cast<double>(velocity[0]), static_cast<double>(velocity[1]),
+        static_cast<double>(velocity[2]),
+        g_speedEnabled.load(std::memory_order_relaxed) ? 1 : 0,
+        g_flyEnabled.load(std::memory_order_relaxed) ? 1 : 0,
+        g_stepEnabled.load(std::memory_order_relaxed) ? 1 : 0,
+        g_blockFlyEnabled.load(std::memory_order_relaxed) ? 1 : 0);
   }
 }
 
@@ -698,45 +683,26 @@ void applyPreTick(void *actor) {
   if (!actor) return;
   void *localPlayer = g_localPlayer.load(std::memory_order_relaxed);
   if (!localPlayer || actor != localPlayer) return;
-
-  const uint64_t tick =
-      g_tickCounter.fetch_add(1, std::memory_order_relaxed) + 1;
-  applyStep(actor);
-  const bool flying = g_flyEnabled.load(std::memory_order_relaxed);
-  if (flying) {
-    applyFly(actor);
-  } else {
-    applySpeed(actor);
-  }
-
-  if (g_debug.load(std::memory_order_relaxed) &&
-      tick - g_lastDebugTick >= 40) {
-    g_lastDebugTick = tick;
-    float position[3]{};
-    float previous[3]{};
-    float velocity[3]{};
-    if (getState(actor, position, previous, velocity)) {
-      __android_log_print(
-          ANDROID_LOG_INFO, kTag,
-          "tick=%llu pos=(%.2f,%.2f,%.2f) vel=(%.3f,%.3f,%.3f) "
-          "speed=%d fly=%d step=%d blockfly=%d",
-          static_cast<unsigned long long>(tick),
-          static_cast<double>(position[0]), static_cast<double>(position[1]),
-          static_cast<double>(position[2]),
-          static_cast<double>(velocity[0]), static_cast<double>(velocity[1]),
-          static_cast<double>(velocity[2]),
-          g_speedEnabled.load(std::memory_order_relaxed) ? 1 : 0,
-          g_flyEnabled.load(std::memory_order_relaxed) ? 1 : 0,
-          g_stepEnabled.load(std::memory_order_relaxed) ? 1 : 0,
-          g_blockFlyEnabled.load(std::memory_order_relaxed) ? 1 : 0);
+  g_tickCounter.fetch_add(1, std::memory_order_relaxed);
+  if (g_debug.load(std::memory_order_relaxed)) {
+    const uint64_t tick = g_tickCounter.load(std::memory_order_relaxed);
+    if (tick - g_lastDebugTick >= 40) {
+      g_lastDebugTick = tick;
+      float position[3]{};
+      float previous[3]{};
+      float velocity[3]{};
+      if (getState(actor, position, previous, velocity)) {
+        __android_log_print(
+            ANDROID_LOG_INFO, kTag,
+            "pre tick=%llu pos=(%.2f,%.2f,%.2f) vel=(%.3f,%.3f,%.3f)",
+            static_cast<unsigned long long>(tick),
+            static_cast<double>(position[0]), static_cast<double>(position[1]),
+            static_cast<double>(position[2]),
+            static_cast<double>(velocity[0]), static_cast<double>(velocity[1]),
+            static_cast<double>(velocity[2]));
+      }
     }
   }
-}
-
-void applyPostTick(void *actor) {
-  if (!actor) return;
-  void *localPlayer = g_localPlayer.load(std::memory_order_relaxed);
-  if (localPlayer && actor == localPlayer) applyBlockFly(actor);
 }
 
 void baseTickDetour(void *actor) {
@@ -847,9 +813,24 @@ void *playerAuthInputWriteDetour(void *packet, void *a1, void *a2, void *a3) {
     if (haveAnalog) magnitude = std::max(magnitude, horizontalLength(analog[0], analog[1]));
     if (haveMove) magnitude = std::max(magnitude, horizontalLength(move[0], move[1]));
     if (haveRaw) magnitude = std::max(magnitude, horizontalLength(raw[0], raw[1]));
-    if (haveMove) {
-      g_packetMoveX.store(move[0], std::memory_order_relaxed);
-      g_packetMoveZ.store(move[1], std::memory_order_relaxed);
+    {
+      float bestX = 0.0f;
+      float bestZ = 0.0f;
+      float bestLen = 0.0f;
+      if (haveMove) {
+        const float l = horizontalLength(move[0], move[1]);
+        if (l > bestLen) { bestLen = l; bestX = move[0]; bestZ = move[1]; }
+      }
+      if (haveRaw) {
+        const float l = horizontalLength(raw[0], raw[1]);
+        if (l > bestLen) { bestLen = l; bestX = raw[0]; bestZ = raw[1]; }
+      }
+      if (haveAnalog) {
+        const float l = horizontalLength(analog[0], analog[1]);
+        if (l > bestLen) { bestLen = l; bestX = analog[0]; bestZ = analog[1]; }
+      }
+      g_packetMoveX.store(bestX, std::memory_order_relaxed);
+      g_packetMoveZ.store(bestZ, std::memory_order_relaxed);
     }
     uint64_t bits = 0;
     if (safeRead(reinterpret_cast<uintptr_t>(packet) + kPacketInputData, &bits,
@@ -987,6 +968,7 @@ extern "C" JNIEXPORT void JNICALL
 JNI_MOVEMENT_PREFIX(nativeSetSpeedEnabled)(JNIEnv *, jclass,
                                            jboolean enabled) {
   g_speedEnabled.store(enabled == JNI_TRUE, std::memory_order_relaxed);
+  g_prevValid = false;
   if (enabled == JNI_TRUE) {
     g_flyEnabled.store(false, std::memory_order_relaxed);
   }
@@ -1007,14 +989,14 @@ extern "C" JNIEXPORT void JNICALL
 JNI_MOVEMENT_PREFIX(nativeSetSpeedMultiplier)(JNIEnv *, jclass,
                                               jfloat multiplier) {
   if (!std::isfinite(multiplier)) return;
-  g_speedMultiplier.store(std::clamp(static_cast<float>(multiplier), 1.0f, 1.6f),
+  g_speedMultiplier.store(std::clamp(static_cast<float>(multiplier), 1.0f, 3.0f),
                           std::memory_order_relaxed);
 }
 
 extern "C" JNIEXPORT void JNICALL
 JNI_MOVEMENT_PREFIX(nativeSetSpeedMax)(JNIEnv *, jclass, jfloat maxSpeed) {
   if (!std::isfinite(maxSpeed)) return;
-  g_speedMax.store(std::clamp(static_cast<float>(maxSpeed), 0.28f, 0.45f),
+  g_speedMax.store(std::clamp(static_cast<float>(maxSpeed), 0.28f, 0.80f),
                    std::memory_order_relaxed);
 }
 
@@ -1027,10 +1009,10 @@ JNI_MOVEMENT_PREFIX(nativeSetSpeedAutoSprint)(JNIEnv *, jclass,
 extern "C" JNIEXPORT void JNICALL
 JNI_MOVEMENT_PREFIX(nativeSetFlyEnabled)(JNIEnv *, jclass, jboolean enabled) {
   g_flyEnabled.store(enabled == JNI_TRUE, std::memory_order_relaxed);
+  g_prevValid = false;
   if (enabled == JNI_TRUE) {
     g_speedEnabled.store(false, std::memory_order_relaxed);
-  } else {
-    g_flyCompValid = false;
+    g_blockFlyEnabled.store(false, std::memory_order_relaxed);
   }
 }
 
@@ -1071,6 +1053,8 @@ JNI_MOVEMENT_PREFIX(nativeSetFlyGlideSpeed)(JNIEnv *, jclass, jfloat speed) {
 extern "C" JNIEXPORT void JNICALL
 JNI_MOVEMENT_PREFIX(nativeSetStepEnabled)(JNIEnv *, jclass, jboolean enabled) {
   g_stepEnabled.store(enabled == JNI_TRUE, std::memory_order_relaxed);
+  g_stepBlockedTicks = 0;
+  g_stepInputTicks = 0;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -1081,7 +1065,7 @@ JNI_MOVEMENT_PREFIX(nativeIsStepEnabled)(JNIEnv *, jclass) {
 extern "C" JNIEXPORT void JNICALL
 JNI_MOVEMENT_PREFIX(nativeSetStepHeight)(JNIEnv *, jclass, jfloat height) {
   if (!std::isfinite(height)) return;
-  g_stepHeight.store(std::clamp(static_cast<float>(height), 0.6f, 1.5f),
+  g_stepHeight.store(std::clamp(static_cast<float>(height), 0.6f, 10.0f),
                      std::memory_order_relaxed);
 }
 
@@ -1089,6 +1073,11 @@ extern "C" JNIEXPORT void JNICALL
 JNI_MOVEMENT_PREFIX(nativeSetBlockFlyEnabled)(JNIEnv *, jclass,
                                               jboolean enabled) {
   g_blockFlyEnabled.store(enabled == JNI_TRUE, std::memory_order_relaxed);
+  g_prevValid = false;
+  if (enabled == JNI_TRUE) {
+    g_flyEnabled.store(false, std::memory_order_relaxed);
+    g_speedEnabled.store(false, std::memory_order_relaxed);
+  }
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

@@ -354,13 +354,13 @@ public class InbuiltModManager {
     }
 
     public int getSpeedMultiplier() {
-        return Math.max(100, Math.min(160,
+        return Math.max(100, Math.min(300,
                 prefs.getInt(KEY_SPEED_MULTIPLIER, DEFAULT_SPEED_MULTIPLIER)));
     }
 
     public void setSpeedMultiplier(int multiplier) {
         prefs.edit().putInt(KEY_SPEED_MULTIPLIER,
-                Math.max(100, Math.min(160, multiplier))).apply();
+                Math.max(100, Math.min(300, multiplier))).apply();
     }
 
     public int getSpeedMode() {
@@ -410,11 +410,11 @@ public class InbuiltModManager {
 
     public float getStepHeight() {
         return clampF(prefs.getFloat(KEY_STEP_HEIGHT, DEFAULT_STEP_HEIGHT),
-                0.6f, 1.5f);
+                0.6f, 10.0f);
     }
 
     public void setStepHeight(float height) {
-        prefs.edit().putFloat(KEY_STEP_HEIGHT, clampF(height, 0.6f, 1.5f)).apply();
+        prefs.edit().putFloat(KEY_STEP_HEIGHT, clampF(height, 0.6f, 10.0f)).apply();
     }
 
     public int getBlockFlyDelay() {
