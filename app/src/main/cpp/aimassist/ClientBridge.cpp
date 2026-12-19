@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include <dlfcn.h>
 #include <mutex>
 #include <pthread.h>
 #include <type_traits>
@@ -63,6 +64,40 @@ using IsSolidBlockingBlockFn = bool (*)(void *, int32_t, int32_t, int32_t);
 // Touch-HUD builder: принимает указатель на объект-layout с вектором контролов.
 using ControlBuilderFn = void (*)(void *);
 using PlayerAuthInputWriteFn = void *(*)(void *, void *, void *, void *);
+using MovementSetContextFn = void (*)(void *, void *, void *);
+using MovementPacketFn = void (*)(void *);
+using MovementTickFn = void (*)(void *);
+
+MovementSetContextFn g_movementSetContext = nullptr;
+MovementPacketFn g_movementAuthInput = nullptr;
+MovementTickFn g_movementPreTick = nullptr;
+MovementTickFn g_movementPostTick = nullptr;
+
+void resolveMovementCallbacks() {
+  if (g_movementSetContext && g_movementAuthInput && g_movementPreTick &&
+      g_movementPostTick) {
+    return;
+  }
+  void *handle = dlopen("libspeedmod.so", RTLD_NOW | RTLD_NOLOAD);
+  if (!handle) handle = dlopen("libspeedmod.so", RTLD_NOW);
+  if (!handle) return;
+  if (!g_movementSetContext) {
+    g_movementSetContext = reinterpret_cast<MovementSetContextFn>(
+        dlsym(handle, "movementNativeSetContext"));
+  }
+  if (!g_movementAuthInput) {
+    g_movementAuthInput = reinterpret_cast<MovementPacketFn>(
+        dlsym(handle, "movementNativeAuthInput"));
+  }
+  if (!g_movementPreTick) {
+    g_movementPreTick = reinterpret_cast<MovementTickFn>(
+        dlsym(handle, "movementNativePreTick"));
+  }
+  if (!g_movementPostTick) {
+    g_movementPostTick = reinterpret_cast<MovementTickFn>(
+        dlsym(handle, "movementNativePostTick"));
+  }
+}
 
 NormalTickFn g_normalTickOriginal = nullptr;
 ClientInstanceUpdateFn g_clientUpdateOriginal = nullptr;
@@ -107,6 +142,10 @@ int64_t steadyMsNow() {
 }
 
 void *playerAuthInputWriteDetour(void *packet, void *a1, void *a2, void *a3) {
+  if (packet) {
+    resolveMovementCallbacks();
+    if (g_movementAuthInput) g_movementAuthInput(packet);
+  }
   // Killaura owns the whole packet when active: exact script spoof + attack.
   const bool killauraHandled =
       packet && AimAssist::instance().handleKillauraPacket(packet);
@@ -1237,6 +1276,12 @@ void *clientUpdateDetour(void *client, bool value, bool second) {
       g_localPlayer.store(isLiveActor(localPlayer) ? localPlayer : nullptr,
                           std::memory_order_release);
     }
+    if (g_movementSetContext) {
+      g_movementSetContext(
+          client, g_localPlayer.load(std::memory_order_relaxed),
+          reinterpret_cast<void *>(g_gameModeDirect.load(
+              std::memory_order_relaxed)));
+    }
     // Скан touch-HUD (кнопка атаки) удалён: он читал гигабайты памяти в
     // фоне, из-за чего Android вешал ANR при старте, и относился к способу
     // «нажимать кнопку», который не используется.
@@ -1449,12 +1494,15 @@ void normalTickDetour(void *actor) {
   // rotationScheduler commit at the end of input_tick. The camera angle is
   // restored right after normalTick, so the player's view does not move.
   if (isLocal) {
+    resolveMovementCallbacks();
+    if (g_movementPreTick) g_movementPreTick(actor);
     AimAssist::instance().prepareKillauraTick(actor);
   }
   if (g_normalTickOriginal) {
     g_normalTickOriginal(actor);
   }
   if (isLocal) {
+    if (g_movementPostTick) g_movementPostTick(actor);
     // Killaura20 calls interactEntity from the player_auth_input handler,
     // while the scheduler rotation is still committed. Our queued hit must
     // therefore run before finishKillauraTick restores the camera, otherwise
@@ -1492,6 +1540,7 @@ bool ClientBridge::initialize() {
   if (g_initialized.load(std::memory_order_acquire)) {
     return true;
   }
+  resolveMovementCallbacks();
 
   const uintptr_t normalTick =
       pl::memory::resolveSignature(offsets::kNormalTickSignature,

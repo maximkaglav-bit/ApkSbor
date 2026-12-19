@@ -102,9 +102,13 @@ struct Settings {
   bool triggerBot = false;
   int triggerDelayMs = 25;
   // Пауза между ударами триггера (мс). Реакция берётся из triggerDelayMs.
-  // 500 ms is the vanilla damage-immunity window: attacking faster only
-  // burns packets without dealing damage.
   int triggerIntervalMs = 500;
+  // TriggerBot CPS (1..20). When randomization is on, a fresh CPS in the
+  // configured range is chosen for every hit; otherwise cpsMin is used.
+  int triggerCpsMin = 8;
+  int triggerCpsMax = 12;
+  bool triggerRandomize = true;
+  bool triggerAutoJump = false;
 
   // Триггер работает по пересечению луча прицела с хитбоксом, а не по
   // углу до цели aim assist. Дальность — до поверхности хитбокса.
@@ -298,6 +302,9 @@ public:
   void setTriggerBot(bool enabled);
   void setTriggerDelay(int delayMs);
   void setTriggerInterval(int intervalMs);
+  void setTriggerCps(int minCps, int maxCps);
+  void setTriggerRandomize(bool enabled);
+  void setTriggerAutoJump(bool enabled);
   void setTriggerRange(float range);
   void setTriggerTolerance(float tolerance);
   void setHumanization(bool enabled);
@@ -479,6 +486,7 @@ private:
   // Last frame the trigger ray actually hit something; used to keep the
   // reaction timer alive across a one-frame miss.
   int64_t m_triggerLastSeenMs = 0;
+  int64_t m_triggerJumpUntilMs = 0;
   int64_t m_lastSwitchMs = 0;
 
   bool m_hasLocal = false;

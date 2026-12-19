@@ -795,7 +795,7 @@ void *clientInstanceUpdateDetour(void *clientInstance, bool value) {
   return result;
 }
 
-void *playerAuthInputWriteDetour(void *packet, void *a1, void *a2, void *a3) {
+void capturePacketInput(void *packet) {
   if (packet) {
     float analog[2]{};
     float move[2]{};
@@ -838,7 +838,12 @@ void *playerAuthInputWriteDetour(void *packet, void *a1, void *a2, void *a3) {
       g_packetInputBits.store(bits, std::memory_order_relaxed);
     }
     g_packetInputActive.store(magnitude > 0.02f, std::memory_order_relaxed);
+    g_packetHookInstalled = true;
   }
+}
+
+void *playerAuthInputWriteDetour(void *packet, void *a1, void *a2, void *a3) {
+  capturePacketInput(packet);
   return g_playerAuthInputWriteOriginal
              ? g_playerAuthInputWriteOriginal(packet, a1, a2, a3)
              : nullptr;
@@ -911,38 +916,21 @@ bool initialize() {
     g_useItemOn.store(useItemOn, std::memory_order_release);
   }
 
-  if (!g_clientHookInstalled) {
-    if (pl::memory::hook(
-            reinterpret_cast<pl::memory::FuncPtr>(clientUpdateAddress),
-            reinterpret_cast<pl::memory::FuncPtr>(clientInstanceUpdateDetour),
-            reinterpret_cast<pl::memory::FuncPtr *>(
-                &g_clientUpdateOriginal)) != 0) {
-      logWarning("Unable to hook ClientInstance::update");
-      return false;
-    }
-    g_clientHookInstalled = true;
-  }
-
-  if (!g_tickHookInstalled) {
-    if (pl::memory::hook(
-            reinterpret_cast<pl::memory::FuncPtr>(normalTickAddress),
-            reinterpret_cast<pl::memory::FuncPtr>(normalTickDetour),
-            reinterpret_cast<pl::memory::FuncPtr *>(&g_normalTickOriginal)) !=
-        0) {
-      logWarning("Unable to hook LocalPlayer::normalTick");
-      return false;
-    }
-    g_tickHookInstalled = true;
-  }
-
+  // Movement hooks are driven by libaimassist's single shared
+  // ClientInstance::update / LocalPlayer::normalTick / PlayerAuthInput::write
+  // hooks. Installing a second set of inline hooks here corrupted one of the
+  // two detours and left post-tick running at Actor::baseTick time.
   Dl_info info{};
   uintptr_t gameBase = 0;
-  if (dladdr(reinterpret_cast<void *>(normalTickAddress), &info) != 0) {
+  if (useItemOn &&
+      dladdr(reinterpret_cast<void *>(useItemOn), &info) != 0) {
     gameBase = reinterpret_cast<uintptr_t>(info.dli_fbase);
   }
-  if (!installPacketHook(gameBase)) {
-    logWarning("Packet input tracking disabled");
+  if (!gameBase && normalTickAddress &&
+      dladdr(reinterpret_cast<void *>(normalTickAddress), &info) != 0) {
+    gameBase = reinterpret_cast<uintptr_t>(info.dli_fbase);
   }
+  (void)gameBase;
 
   g_installed = true;
   __android_log_print(ANDROID_LOG_INFO, kTag,
@@ -955,6 +943,31 @@ bool initialize() {
 }
 
 }  // namespace
+
+extern "C" __attribute__((visibility("default"))) void
+movementNativeSetContext(void *client, void *localPlayer, void *gameMode) {
+  void *previous = g_localPlayer.exchange(localPlayer, std::memory_order_acq_rel);
+  g_clientInstance.store(client, std::memory_order_release);
+  g_gameMode.store(gameMode, std::memory_order_release);
+  if (previous != localPlayer) {
+    g_prevValid = false;
+  }
+}
+
+extern "C" __attribute__((visibility("default"))) void
+movementNativeAuthInput(void *packet) {
+  capturePacketInput(packet);
+}
+
+extern "C" __attribute__((visibility("default"))) void
+movementNativePreTick(void *actor) {
+  applyPreTick(actor);
+}
+
+extern "C" __attribute__((visibility("default"))) void
+movementNativePostTick(void *actor) {
+  applyPostTick(actor);
+}
 
 #define JNI_MOVEMENT_PREFIX(call) \
   Java_org_levimc_launcher_core_mods_inbuilt_nativemod_MovementNative_##call

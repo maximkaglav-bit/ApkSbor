@@ -802,6 +802,10 @@
     <string name="mod_config_trigger_bot_target_mobs">Триггер бот: мобы</string>
     <string name="mod_config_trigger_bot_humanization">Триггер бот: человекоподобность</string>
     <string name="mod_config_trigger_bot_interval">Триггер бот: интервал ударов (мс)</string>
+    <string name="mod_config_trigger_bot_cps_min">Триггер бот: минимальный CPS</string>
+    <string name="mod_config_trigger_bot_cps_max">Триггер бот: максимальный CPS</string>
+    <string name="mod_config_trigger_bot_randomize">Триггер бот: рандомизация CPS</string>
+    <string name="mod_config_trigger_bot_auto_jump">Триггер бот: авто-прыжок</string>
     <string name="mod_config_trigger_bot_interval_jitter">Триггер бот: разброс интервала (мс)</string>
     <string name="mod_config_trigger_bot_skip_chance">Триггер бот: шанс пропуска (%)</string>
     <string name="mod_config_trigger_bot_only_crit">Триггер бот: только криты</string>

@@ -1744,12 +1744,11 @@ bool suppressIncomingResponse(void *packet) {
     if (!current) continue;
     applyResponseEntry(data, now);
   }
-  // Always deliver the response to the game's ItemStackNetManager: the request
-  // was submitted through its native builder, and dropping the matching reply
-  // leaves the pending request (and the swapped/offhand slot) locked.
-  (void)allOwned;
-  (void)foundOwned;
-  return false;
+  // The request is sent as a raw wire packet (not through the native
+  // ItemStackNetManager builder), so its response must not reach the native
+  // manager either. Delivering it made the manager attach the reply to a
+  // non-existent hidden screen and lock the offhand slot.
+  return foundOwned && allOwned;
 }
 
 bool submitPendingRequestLocked() {
@@ -1880,160 +1879,57 @@ bool submitPendingRequestLocked() {
     std::memcpy(dst.netId.bytes, &secondId, sizeof(secondId));
   }
 
-  // Native builder path (no hand-built buffers). Hex dumps of the native
-  // action/data are logged to compare against the manual PacketSwap layout.
-  void *client = ClientBridge::instance().getClientInstance();
-  const uintptr_t builderVtable = g_session.base + kRequestBuilderVtable;
-  void *builder = nullptr;
-  {
-    uintptr_t manager = 0;
-    if (readPointer(reinterpret_cast<uintptr_t>(task.player) + 0xAB8,
-                    manager) &&
-        manager) {
-      builder = findRequestBuilder(reinterpret_cast<void *>(manager),
-                                   builderVtable);
-      diagLog(kTag, "submit: builder via player+0xAB8 manager=%p builder=%p",
-              reinterpret_cast<void *>(manager), builder);
-    }
-  }
-  if (!builder) builder = findRequestBuilder(client, builderVtable);
-  if (!builder) builder = findRequestBuilder(task.player, builderVtable);
-  if (!builder) {
-    diagLog(kTag, "submit: request builder not found player=%p client=%p",
-            task.player, client);
-    return false;
-  }
+  // Manual wire request, identical to the userscript PacketSwap. The native
+  // builder ties the request to an ItemStackNetManager screen; because the
+  // hidden ContainerOpen is swallowed, that pending request could never be
+  // released and blocked manual removal of the offhand item.
   void *action = nullptr;
-  // The userscript always sends a SwapAction, including when the offhand is
-  // empty (destination stack id 0). Match that wire format exactly.
   reinterpret_cast<MakeSwapActionFn>(g_session.base + kMakeSwapAction)(
       &action, &src, &dst);
   if (!action) {
     diagLog(kTag, "submit: action allocation failed");
     return false;
   }
-  {
-    unsigned char dump[0x60]{};
-    aimbot::mem::read(reinterpret_cast<uintptr_t>(action), dump, sizeof(dump));
-    diagLog(kTag,
-            "dump action=%p v=%llx f8=%08x src=%02x%02x%02x%02x%02x%02x%02x%02x "
-            "srcnet=%d dst=%02x%02x%02x%02x%02x%02x%02x%02x dstnet=%d",
-            action,
-            static_cast<unsigned long long>(
-                *reinterpret_cast<uint64_t *>(dump)),
-            *reinterpret_cast<uint32_t *>(dump + 8), dump[0x10], dump[0x11],
-            dump[0x12], dump[0x13], dump[0x14], dump[0x15], dump[0x16],
-            dump[0x17],
-            *reinterpret_cast<int32_t *>(dump + 0x20), dump[0x38], dump[0x39],
-            dump[0x3a], dump[0x3b], dump[0x3c], dump[0x3d], dump[0x3e],
-            dump[0x3f],
-            *reinterpret_cast<int32_t *>(dump + 0x48));
-    diagLog(kTag, "dump slots srcslot=%u dstslot=%u srcc=%u dstc=%u",
-            dump[0x1c], dump[0x44], dump[0x10], dump[0x38]);
-  }
-  auto *initRequest =
-      reinterpret_cast<InitRequestFn>(g_session.base + kInitRequest);
-  initRequest(builder, 1);
-  uintptr_t data = 0;
-  int32_t requestId = 0;
-  if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x60, data) ||
-      !aimbot::mem::isPlausiblePointer(data) ||
-      !aimbot::mem::read(data + 0x08, requestId) || requestId == 0) {
-    diagLog(kTag, "submit: init failed builder=%p data=%p", builder,
-            reinterpret_cast<void *>(data));
-    return false;
-  }
-  task.request = requestId;
-  {
-    unsigned char dump[0x48]{};
-    aimbot::mem::read(data, dump, sizeof(dump));
-    diagLog(kTag,
-            "dump data=%p v=%llx id=%d m28=%d vec30=%llx vec38=%llx vec40=%llx",
-            reinterpret_cast<void *>(data),
-            static_cast<unsigned long long>(
-                *reinterpret_cast<uint64_t *>(dump)),
-            *reinterpret_cast<int32_t *>(dump + 8),
-            *reinterpret_cast<int32_t *>(dump + 0x28),
-            static_cast<unsigned long long>(
-                *reinterpret_cast<uint64_t *>(dump + 0x30)),
-            static_cast<unsigned long long>(
-                *reinterpret_cast<uint64_t *>(dump + 0x38)),
-            static_cast<unsigned long long>(
-                *reinterpret_cast<uint64_t *>(dump + 0x40)));
-  }
-  reinterpret_cast<AddRequestActionFn>(g_session.base + kAddRequestAction)(
-      builder, &action);
-  if (action) {
-    diagLog(kTag, "submit: action rejected type=%u",
-            static_cast<unsigned>(static_cast<unsigned char *>(action)[0x58]));
-    return false;
-  }
-  {
-    unsigned char dump[0x48]{};
-    aimbot::mem::read(data, dump, sizeof(dump));
-    uintptr_t vec30Begin = *reinterpret_cast<uintptr_t *>(dump + 0x30);
-    uintptr_t firstPtr = 0;
-    if (vec30Begin) {
-      aimbot::mem::read(vec30Begin, firstPtr);
+  auto *actionBytes = static_cast<unsigned char *>(action);
+  actionBytes[0x58] = 2;
+  auto *data = static_cast<unsigned char *>(std::malloc(0x48));
+  void *packet = nullptr;
+  bool sent = false;
+  if (data && g_session.sender) {
+    std::memset(data, 0, 0x48);
+    *reinterpret_cast<uintptr_t *>(data) = kRequestDataVtable;
+    *reinterpret_cast<int32_t *>(data + 0x08) = task.request;
+    *reinterpret_cast<int32_t *>(data + 0x40) = -1;
+    *reinterpret_cast<void **>(data + 0x10) = action;
+    *reinterpret_cast<void **>(data + 0x18) = actionBytes + 0x60;
+    *reinterpret_cast<void **>(data + 0x20) = actionBytes + 0x60;
+    packet = createRawPacket(g_session.base, kItemStackRequestCtor,
+                             kItemStackRequestSize);
+    if (packet) {
+      auto *bytes = static_cast<unsigned char *>(packet);
+      *reinterpret_cast<void **>(bytes + 0x30) = data;
+      *reinterpret_cast<void **>(bytes + 0x38) = data + 0x48;
+      *reinterpret_cast<void **>(bytes + 0x40) = data + 0x48;
+      *reinterpret_cast<int32_t *>(bytes + 0x48) = 5;
+      sent = sendToServer(g_session.sender, packet);
     }
-    diagLog(kTag,
-            "dump afterAdd data=%p v10=%llx v18=%llx v20=%llx v30=%llx v38=%llx "
-            "v40=%llx firstPtr=%llx",
-            reinterpret_cast<void *>(data),
-            static_cast<unsigned long long>(
-                *reinterpret_cast<uint64_t *>(dump + 0x10)),
-            static_cast<unsigned long long>(
-                *reinterpret_cast<uint64_t *>(dump + 0x18)),
-            static_cast<unsigned long long>(
-                *reinterpret_cast<uint64_t *>(dump + 0x20)),
-            static_cast<unsigned long long>(vec30Begin),
-            static_cast<unsigned long long>(
-                *reinterpret_cast<uint64_t *>(dump + 0x38)),
-            static_cast<unsigned long long>(
-                *reinterpret_cast<uint64_t *>(dump + 0x40)),
-            static_cast<unsigned long long>(firstPtr));
   }
-  uint8_t gate = 0;
-  aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x08, gate);
-  diagLog(kTag, "submit: builder gate byte=%u (no longer forced)", gate);
-  reinterpret_cast<RequestLifecycleFn>(g_session.base + kTakeRequest)(builder);
-  {
-    unsigned char dump[0x48]{};
-    aimbot::mem::read(data, dump, sizeof(dump));
-    diagLog(kTag,
-            "dump afterTake v10=%llx v18=%llx v20=%llx v30=%llx v38=%llx "
-            "v40=%llx builder60=%llx",
-            static_cast<unsigned long long>(
-                *reinterpret_cast<uint64_t *>(dump + 0x10)),
-            static_cast<unsigned long long>(
-                *reinterpret_cast<uint64_t *>(dump + 0x18)),
-            static_cast<unsigned long long>(
-                *reinterpret_cast<uint64_t *>(dump + 0x20)),
-            static_cast<unsigned long long>(
-                *reinterpret_cast<uint64_t *>(dump + 0x30)),
-            static_cast<unsigned long long>(
-                *reinterpret_cast<uint64_t *>(dump + 0x38)),
-            static_cast<unsigned long long>(
-                *reinterpret_cast<uint64_t *>(dump + 0x40)),
-            static_cast<unsigned long long>([&] {
-              uintptr_t v = 0;
-              aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x60, v);
-              return v;
-            }()));
+  std::free(packet);
+  std::free(data);
+  std::free(action);
+  if (!sent) {
+    diagLog(kTag, "submit: raw send failed req=%d sender=%p", task.request,
+            g_session.sender);
+    return false;
   }
-  reinterpret_cast<RequestLifecycleFn>(g_session.base + kFlushRequests)(
-      builder);
   task.submitted = true;
   task.submittedAt = nowMs();
   diagLog(kTag,
-          "submit: req=%d builder=%p data=%p first=%u/%u id=%d second=%u/%u "
-          "id=%d",
-          task.request, builder, reinterpret_cast<void *>(data),
-          firstContainer, task.firstRequestSlot, firstId, secondContainer,
-          task.secondRequestSlot, secondId);
+          "submit raw: req=%d first=%u/%u id=%d second=%u/%u id=%d sent=1",
+          task.request, firstContainer, task.firstRequestSlot, firstId,
+          secondContainer, task.secondRequestSlot, secondId);
   return true;
 }
-
 
 // Choose the next configured item to move into the left hand. This is used
 // both for the initial press and again after the hidden inventory snapshot

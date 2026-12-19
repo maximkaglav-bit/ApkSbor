@@ -386,8 +386,11 @@ void AimAssist::setTriggerBot(bool enabled) {
   m_triggerLastSeenMs = 0;
   m_triggerDelayForTargetMs = 0;
   m_nextAttackAtMs = 0;
+  m_triggerJumpUntilMs = 0;
   if (!enabled) {
     m_onTarget.store(false, std::memory_order_release);
+    m_externalTapInFlight.store(false, std::memory_order_release);
+    m_externalTapAtMs.store(0, std::memory_order_relaxed);
   }
   aimbot::diagLog(kTag, "setTriggerBot(%d)",
                       enabled ? 1 : 0);
@@ -402,6 +405,27 @@ void AimAssist::setTriggerDelay(int delayMs) {
 void AimAssist::setTriggerInterval(int intervalMs) {
   std::lock_guard<std::mutex> lock(m_settingsMutex);
   m_settings.triggerIntervalMs = std::max(150, std::min(2000, intervalMs));
+}
+
+void AimAssist::setTriggerCps(int minCps, int maxCps) {
+  std::lock_guard<std::mutex> lock(m_settingsMutex);
+  const int lo = std::max(1, std::min(20, minCps));
+  const int hi = std::max(lo, std::min(20, maxCps));
+  m_settings.triggerCpsMin = lo;
+  m_settings.triggerCpsMax = hi;
+}
+
+void AimAssist::setTriggerRandomize(bool enabled) {
+  std::lock_guard<std::mutex> lock(m_settingsMutex);
+  m_settings.triggerRandomize = enabled;
+}
+
+void AimAssist::setTriggerAutoJump(bool enabled) {
+  std::lock_guard<std::mutex> lock(m_settingsMutex);
+  m_settings.triggerAutoJump = enabled;
+  if (!enabled) {
+    m_triggerJumpUntilMs = 0;
+  }
 }
 
 void AimAssist::setTriggerRange(float range) {
@@ -2650,6 +2674,26 @@ void AimAssist::prepareKillauraTick(void *player) {
     return;
   }
 
+  // Re-apply the commanded visible view at the start of the player tick.
+  // Some engine paths rebuild ActorRotationComponent from input during the
+  // tick; committing here keeps the camera and packet aligned with the
+  // Killaura controller instead of falling back to the user's old view.
+  if (kv.target) {
+    ViewAngles current{};
+    if (m_bridge.getViewAngles(player, current) &&
+        std::isfinite(current.yaw) && std::isfinite(current.pitch)) {
+      const float wantYaw = m_localYaw.load(std::memory_order_relaxed);
+      const float wantPitch = m_localPitch.load(std::memory_order_relaxed);
+      const float dy = shortestDelta(current.yaw, wantYaw);
+      const float dp = wantPitch - current.pitch;
+      if (std::fabs(dy) > 0.01f || std::fabs(dp) > 0.01f) {
+        if (!m_bridge.applyTurnDelta(player, -dp, dy)) {
+          m_bridge.setViewAngles(player, wantPitch, wantYaw);
+        }
+      }
+    }
+  }
+
   const int64_t now = nowMs();
   if (!settings.onlyCrit) {
     if (kv.critPhase != 0) {
@@ -3071,12 +3115,27 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
   const float newYaw = normalizeYaw(cur.yaw + stepYaw);
   const float newPitch = clampf(cur.pitch + stepPitch, -89.0f, 89.0f);
   if (std::isfinite(newYaw) && std::isfinite(newPitch)) {
-    if (m_bridge.setViewAngles(player, newPitch, newYaw)) {
+    // Use the game's own camera-turn entry point. Directly overwriting only
+    // the first two floats of ActorRotationComponent is re-derived during
+    // input/tick, so the visible camera never actually turned and the module
+    // degraded into a triggerbot. applyTurnDelta updates the full native
+    // rotation state before the next packet/render.
+    bool turned = m_bridge.applyTurnDelta(player, -stepPitch, stepYaw);
+    if (!turned) turned = m_bridge.setViewAngles(player, newPitch, newYaw);
+    if (turned) {
       kv.speedDeg =
           std::sqrt((stepYaw / frameDt) * (stepYaw / frameDt) +
                     (stepPitch / frameDt) * (stepPitch / frameDt));
-      m_localYaw.store(newYaw, std::memory_order_relaxed);
-      m_localPitch.store(newPitch, std::memory_order_relaxed);
+      ViewAngles applied{};
+      if (m_bridge.getViewAngles(player, applied) &&
+          std::isfinite(applied.yaw) && std::isfinite(applied.pitch)) {
+        m_localYaw.store(normalizeYaw(applied.yaw), std::memory_order_relaxed);
+        m_localPitch.store(clampf(applied.pitch, -89.9f, 89.9f),
+                           std::memory_order_relaxed);
+      } else {
+        m_localYaw.store(newYaw, std::memory_order_relaxed);
+        m_localPitch.store(newPitch, std::memory_order_relaxed);
+      }
     }
   }
 
@@ -3488,6 +3547,21 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
   }
   m_triggerLastSeenMs = now;
 
+  if (settings.triggerAutoJump) {
+    if (now < m_triggerJumpUntilMs) {
+      gameecs::setMoveJumping(player, true);
+    } else {
+      gameecs::setMoveJumping(player, false);
+      if (gameecs::hasOnGround(player) && bestActor) {
+        gameecs::setMoveJumping(player, true);
+        m_triggerJumpUntilMs = now + 70;
+      }
+    }
+  } else if (m_triggerJumpUntilMs != 0) {
+    gameecs::setMoveJumping(player, false);
+    m_triggerJumpUntilMs = 0;
+  }
+
   // Атака выполняется прямо здесь, на игровом потоке: тот же путь, что у
   // внутренних читов (Killaura/Aura) — GameMode::attack, без инъекции
   // касаний и без участия UI-потока.
@@ -3749,23 +3823,32 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
     // Attacking every 220 ms (the old default) meant every second packet was
     // discarded and crit windows were wasted. Never schedule inside the
     // window; a tiny positive jitter avoids a perfectly periodic packet.
-    int64_t next =
-        now + std::max<int64_t>(settings.triggerIntervalMs, 500);
-    // Two-tier interval jitter: mostly a tight 0-28 ms, sometimes a longer
-    // 30-70 ms gap. A constant cadence is one of the easiest ML features.
-    const int maxJitter =
-        std::min(160, std::max(60, settings.attackIntervalJitterMs));
-    const float rhythm = randomFloat(0.0f, 1.0f);
-    const int jitter = rhythm < 0.62f
-                           ? randomInt(0, 45)
-                           : (rhythm < 0.90f ? randomInt(50, maxJitter)
-                                             : randomInt(140, 320));
-    next += jitter;
-    // Редкий «сбитый ритм»: человек не бьёт по секундомеру.
-    if (settings.antiCheatMode && randomFloat(0.0f, 1.0f) < 0.10f) {
-      next += randomInt(150, 420);
+    const int cpsLo = std::max(1, std::min(20, settings.triggerCpsMin));
+    const int cpsHi = std::max(cpsLo, std::min(20, settings.triggerCpsMax));
+    const int cps = settings.triggerRandomize
+                        ? randomInt(cpsLo, cpsHi)
+                        : cpsLo;
+    const float baseInterval = 1000.0f / static_cast<float>(cps);
+    int64_t next = now + static_cast<int64_t>(baseInterval);
+    if (settings.triggerRandomize) {
+      // Humanize only when randomization is enabled; otherwise the selected
+      // CPS is exact.
+      const int maxJitter =
+          std::min(160, std::max(20, settings.attackIntervalJitterMs));
+      const float rhythm = randomFloat(0.0f, 1.0f);
+      const int jitter = rhythm < 0.62f
+                             ? randomInt(0, std::max(1, maxJitter / 3))
+                             : (rhythm < 0.90f
+                                    ? randomInt(maxJitter / 3 + 1, maxJitter)
+                                    : randomInt(maxJitter + 1,
+                                                std::max(maxJitter + 2,
+                                                         maxJitter * 2)));
+      next += jitter;
+      if (settings.antiCheatMode && randomFloat(0.0f, 1.0f) < 0.10f) {
+        next += randomInt(80, 240);
+      }
     }
-    m_nextAttackAtMs = std::max(now + 80, next);
+    m_nextAttackAtMs = std::max(now + 50, next);
   } else {
     // GameMode ещё не готов (меню/загрузка) — не долбим каждый кадр.
     m_nextAttackAtMs = now + 100;

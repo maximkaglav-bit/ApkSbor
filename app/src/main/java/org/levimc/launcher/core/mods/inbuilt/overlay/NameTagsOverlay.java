@@ -82,6 +82,7 @@ public class NameTagsOverlay extends View {
         String offhand = "";
         int armorMask;
         boolean friend;
+        float health;
     }
 
     private final Runnable showRunnable = new Runnable() {
@@ -333,6 +334,11 @@ public class NameTagsOverlay extends View {
                     label.friend = "1".equals(parts[6].trim());
                     label.offhand = parts[7];
                     label.name = parts[8];
+                    try {
+                        label.health = Float.parseFloat(parts[4].trim());
+                    } catch (NumberFormatException ignored) {
+                        label.health = 0.0f;
+                    }
                 } else if (parts.length >= 7) {
                     label.armorMask = (int) Long.parseLong(parts[5].trim(), 16);
                     label.name = parts[6];
@@ -400,6 +406,18 @@ public class NameTagsOverlay extends View {
         textPaint.setStyle(Paint.Style.FILL);
         textPaint.setColor(label.friend ? FRIEND_COLOR : nameColor);
         canvas.drawText(label.name, label.x, baseline, textPaint);
+
+        // HP врага под ником.
+        if (label.health > 0.0f) {
+            final String hpText = String.format(java.util.Locale.US, "HP %.1f", label.health);
+            final float oldSize = textPaint.getTextSize();
+            textPaint.setTextSize(Math.max(8.0f, nameSize * 0.82f) * density);
+            textPaint.setTextAlign(Paint.Align.CENTER);
+            textPaint.setStyle(Paint.Style.FILL);
+            textPaint.setColor(label.friend ? FRIEND_COLOR : 0xFFFF5A5A);
+            canvas.drawText(hpText, label.x, baseline + dp(11f) + oldSize * 0.15f, textPaint);
+            textPaint.setTextSize(oldSize);
+        }
         textPaint.setTextAlign(Paint.Align.LEFT);
 
         // Офф-хенд предмет — слева от ника.

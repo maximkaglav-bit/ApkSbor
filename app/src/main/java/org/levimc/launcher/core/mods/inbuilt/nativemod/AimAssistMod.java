@@ -199,6 +199,18 @@ public final class AimAssistMod {
     }
 
     /** Reach триггера: до поверхности хитбокса, в блоках. */
+    public static void setTriggerCps(int minCps, int maxCps) {
+        if (initialized) nativeSetTriggerCps(minCps, maxCps);
+    }
+
+    public static void setTriggerRandomize(boolean enabled) {
+        if (initialized) nativeSetTriggerRandomize(enabled);
+    }
+
+    public static void setTriggerAutoJump(boolean enabled) {
+        if (initialized) nativeSetTriggerAutoJump(enabled);
+    }
+
     public static void setTriggerRange(float range) {
         if (initialized) nativeSetTriggerRange(range);
     }
@@ -343,6 +355,9 @@ public final class AimAssistMod {
     private static native void nativeSetTriggerBot(boolean enabled);
     private static native void nativeSetTriggerDelay(int delayMs);
     private static native void nativeSetTriggerInterval(int intervalMs);
+    private static native void nativeSetTriggerCps(int minCps, int maxCps);
+    private static native void nativeSetTriggerRandomize(boolean enabled);
+    private static native void nativeSetTriggerAutoJump(boolean enabled);
     private static native void nativeSetTriggerRange(float range);
     private static native void nativeSetTriggerTolerance(float tolerance);
     private static native void nativeSetHumanization(boolean enabled);

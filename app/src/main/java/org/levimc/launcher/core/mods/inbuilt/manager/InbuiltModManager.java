@@ -113,6 +113,10 @@ public class InbuiltModManager {
     private static final String KEY_TRIGGER_BOT_HUMANIZATION = "trigger_bot_humanization";
     private static final String KEY_TRIGGER_BOT_INTERVAL = "trigger_bot_interval";
     private static final String KEY_TRIGGER_BOT_INTERVAL_JITTER = "trigger_bot_interval_jitter";
+    private static final String KEY_TRIGGER_BOT_CPS_MIN = "trigger_bot_cps_min";
+    private static final String KEY_TRIGGER_BOT_CPS_MAX = "trigger_bot_cps_max";
+    private static final String KEY_TRIGGER_BOT_RANDOMIZE = "trigger_bot_randomize";
+    private static final String KEY_TRIGGER_BOT_AUTO_JUMP = "trigger_bot_auto_jump";
     private static final String KEY_TRIGGER_BOT_SKIP_CHANCE = "trigger_bot_skip_chance";
     private static final String KEY_TRIGGER_BOT_ONLY_CRIT = "trigger_bot_only_crit";
     private static final String KEY_INBUILT_KEYBIND_PREFIX = "inbuilt_keybind_";
@@ -219,6 +223,10 @@ public class InbuiltModManager {
     private static final boolean DEFAULT_TRIGGER_BOT_HUMANIZATION = true;
     private static final int DEFAULT_TRIGGER_BOT_INTERVAL = 500;
     private static final int DEFAULT_TRIGGER_BOT_INTERVAL_JITTER = 50;
+    private static final int DEFAULT_TRIGGER_BOT_CPS_MIN = 8;
+    private static final int DEFAULT_TRIGGER_BOT_CPS_MAX = 12;
+    private static final boolean DEFAULT_TRIGGER_BOT_RANDOMIZE = true;
+    private static final boolean DEFAULT_TRIGGER_BOT_AUTO_JUMP = false;
     private static final int DEFAULT_TRIGGER_BOT_SKIP_CHANCE = 0;
     private static final boolean DEFAULT_TRIGGER_BOT_ONLY_CRIT = false;
     private static final int DEFAULT_GYRO_SENSITIVITY_MULTIPLIER = 100;
@@ -1301,6 +1309,42 @@ public class InbuiltModManager {
     public void setTriggerBotIntervalJitter(int jitterMs) {
         prefs.edit().putInt(KEY_TRIGGER_BOT_INTERVAL_JITTER,
                 Math.max(0, Math.min(400, jitterMs))).apply();
+    }
+
+    public int getTriggerBotCpsMin() {
+        return Math.max(1, Math.min(20,
+                prefs.getInt(KEY_TRIGGER_BOT_CPS_MIN, DEFAULT_TRIGGER_BOT_CPS_MIN)));
+    }
+
+    public void setTriggerBotCpsMin(int cps) {
+        prefs.edit().putInt(KEY_TRIGGER_BOT_CPS_MIN,
+                Math.max(1, Math.min(20, cps))).apply();
+    }
+
+    public int getTriggerBotCpsMax() {
+        return Math.max(getTriggerBotCpsMin(), Math.min(20,
+                prefs.getInt(KEY_TRIGGER_BOT_CPS_MAX, DEFAULT_TRIGGER_BOT_CPS_MAX)));
+    }
+
+    public void setTriggerBotCpsMax(int cps) {
+        prefs.edit().putInt(KEY_TRIGGER_BOT_CPS_MAX,
+                Math.max(1, Math.min(20, cps))).apply();
+    }
+
+    public boolean isTriggerBotRandomize() {
+        return prefs.getBoolean(KEY_TRIGGER_BOT_RANDOMIZE, DEFAULT_TRIGGER_BOT_RANDOMIZE);
+    }
+
+    public void setTriggerBotRandomize(boolean enabled) {
+        prefs.edit().putBoolean(KEY_TRIGGER_BOT_RANDOMIZE, enabled).apply();
+    }
+
+    public boolean isTriggerBotAutoJump() {
+        return prefs.getBoolean(KEY_TRIGGER_BOT_AUTO_JUMP, DEFAULT_TRIGGER_BOT_AUTO_JUMP);
+    }
+
+    public void setTriggerBotAutoJump(boolean enabled) {
+        prefs.edit().putBoolean(KEY_TRIGGER_BOT_AUTO_JUMP, enabled).apply();
     }
 
     public int getTriggerBotSkipChance() {

@@ -289,6 +289,24 @@ Java_org_levimc_launcher_core_mods_inbuilt_nativemod_AimAssistMod_nativeSetTrigg
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_org_levimc_launcher_core_mods_inbuilt_nativemod_AimAssistMod_nativeSetTriggerCps(
+    JNIEnv *, jclass, jint minCps, jint maxCps) {
+  aimbot::AimAssist::instance().setTriggerCps(minCps, maxCps);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_levimc_launcher_core_mods_inbuilt_nativemod_AimAssistMod_nativeSetTriggerRandomize(
+    JNIEnv *, jclass, jboolean enabled) {
+  aimbot::AimAssist::instance().setTriggerRandomize(enabled == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_levimc_launcher_core_mods_inbuilt_nativemod_AimAssistMod_nativeSetTriggerAutoJump(
+    JNIEnv *, jclass, jboolean enabled) {
+  aimbot::AimAssist::instance().setTriggerAutoJump(enabled == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_org_levimc_launcher_core_mods_inbuilt_nativemod_AimAssistMod_nativeSetTriggerRange(
     JNIEnv *, jclass, jfloat range) {
   aimbot::AimAssist::instance().setTriggerRange(range);

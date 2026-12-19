@@ -829,6 +829,10 @@
     <string name="mod_config_trigger_bot_target_mobs">Trigger Bot: mobs</string>
     <string name="mod_config_trigger_bot_humanization">Trigger Bot: humanization</string>
     <string name="mod_config_trigger_bot_interval">Trigger Bot: attack interval (ms)</string>
+    <string name="mod_config_trigger_bot_cps_min">Trigger Bot: minimum CPS</string>
+    <string name="mod_config_trigger_bot_cps_max">Trigger Bot: maximum CPS</string>
+    <string name="mod_config_trigger_bot_randomize">Trigger Bot: randomize CPS</string>
+    <string name="mod_config_trigger_bot_auto_jump">Trigger Bot: auto jump</string>
     <string name="mod_config_trigger_bot_interval_jitter">Trigger Bot: interval jitter (ms)</string>
     <string name="mod_config_trigger_bot_skip_chance">Trigger Bot: skip chance (%)</string>
     <string name="mod_config_trigger_bot_only_crit">Trigger Bot: critical hits only</string>

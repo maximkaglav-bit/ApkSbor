@@ -47,31 +47,13 @@ public class TriggerBotOverlay extends BaseOverlayButton {
 
     // Native trigger решает, когда бить (цель/LOS/тайминг). Финальный удар
     // выполняется настоящим touch/кликом, чтобы сервер видел input игрока.
+    // Synthetic taps are intentionally disabled. Mixing a synthetic pointer
+    // with live joystick/jump pointers left controls stuck; attacks already go
+    // through native GameMode::attack.
     private final Runnable attackTapRunnable = new Runnable() {
         @Override
         public void run() {
-            if (!isActive) return;
-            boolean gameplay = false;
-            try {
-                gameplay = org.levimc.launcher.preloader.PreloaderInput.isHudScreenOpen()
-                        && !org.levimc.launcher.preloader.PreloaderInput.isPauseMenuOpen();
-            } catch (Throwable ignored) {
-            }
-            if (AimAssistMod.consumeTapRequest() > 0 && gameplay &&
-                    activity instanceof MinecraftActivity) {
-                boolean sent = false;
-                try {
-                    sent = ((MinecraftActivity) activity).performTriggerBotAttack();
-                } catch (Throwable ignored) {
-                }
-                AimAssistMod.notifyExternalTapResult(sent);
-                if (!sent) {
-                    triggerHandler.postDelayed(() -> {
-                        if (isActive) AimAssistMod.setExternalAttack(true);
-                    }, 180L);
-                }
-            }
-            triggerHandler.postDelayed(this, 12L);
+            AimAssistMod.setExternalAttack(false);
         }
     };
 
@@ -102,7 +84,7 @@ public class TriggerBotOverlay extends BaseOverlayButton {
                 nativeTriggerEnabled = gateOpen;
                 AimAssistMod.setTriggerBot(gateOpen);
             }
-            triggerHandler.postDelayed(this, gateOpen ? 100L : 300L);
+            triggerHandler.postDelayed(this, 25L);
         }
     };
 
@@ -147,6 +129,9 @@ public class TriggerBotOverlay extends BaseOverlayButton {
         // модули не перезаписывали друг друга).
         AimAssistMod.setTriggerDelay(reactionDelayMs);
         AimAssistMod.setTriggerInterval(attackIntervalMs);
+        AimAssistMod.setTriggerCps(manager.getTriggerBotCpsMin(), manager.getTriggerBotCpsMax());
+        AimAssistMod.setTriggerRandomize(manager.isTriggerBotRandomize());
+        AimAssistMod.setTriggerAutoJump(manager.isTriggerBotAutoJump());
         AimAssistMod.setTriggerRange(triggerRange);
         AimAssistMod.setTriggerTolerance(triggerTolerance);
         AimAssistMod.setTriggerTargetPlayers(manager.isTriggerBotTargetPlayers());
@@ -156,7 +141,7 @@ public class TriggerBotOverlay extends BaseOverlayButton {
         AimAssistMod.setAttackMissChance(skipChancePercent / 100.0f);
         AimAssistMod.setAntiBot(manager.isTriggerBotAntiBot());
         AimAssistMod.setRandomAimPoint(manager.isTriggerBotRandomPoint());
-        AimAssistMod.setExternalAttack(true);
+        AimAssistMod.setExternalAttack(false);
         AimAssistMod.setTriggerBot(true);
         EspMod.setFriendNames(manager.isFriendModuleEnabled()
                 ? manager.getFriendNames() : "");
@@ -224,7 +209,6 @@ public class TriggerBotOverlay extends BaseOverlayButton {
         targetSince = 0L;
         nextAttackAt = 0L;
         triggerHandler.post(triggerRunnable);
-        triggerHandler.post(attackTapRunnable);
     }
 
     private void stopLoop() {
