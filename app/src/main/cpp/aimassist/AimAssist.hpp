@@ -934,6 +934,22 @@ private:
     bool hasPrevView = false;
     float prevViewYaw = 0.0f;
     float prevViewPitch = 0.0f;
+    // Humanization / anti-pattern emission. The killaura emits camera deltas
+    // that look like real mouse counts: a per-session sensitivity grid, a
+    // slowly modulated gain (never a fixed loop gain), and a repeat breaker so
+    // two consecutive emitted steps are never bit-identical. All bounded, so
+    // the motion stays smooth and never trembles.
+    float mouseStep = 0.0f;      // synthesized sensitivity GCD (deg per count)
+    float stepModYaw = 1.0f;     // current slowly-varying gain multiplier
+    float stepModPitch = 1.0f;
+    float wantStepModYaw = 1.0f;
+    float wantStepModPitch = 1.0f;
+    int64_t nextStepModAt = 0;
+    float lastEmitStepYaw = 0.0f;
+    float lastEmitStepPitch = 0.0f;
+    int64_t lastEmitAt = 0;
+    int dwellMs = 62;            // randomized per-target attack dwell gate
+    int64_t switchBlockUntil = 0;  // min lock window to avoid A<->B flapping
     // onlyCrit / auto-jump: real local sprint and jump state, never packets.
     int critPhase = 0; // 0 idle, 1 sprint released, 2 airborne, 3 restore
     int critTicks = 0;

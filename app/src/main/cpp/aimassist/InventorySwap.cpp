@@ -1462,7 +1462,10 @@ void setServerStack(void *stack, const SlotResult &result) {
 
 bool spanValid(uintptr_t begin, uintptr_t end, size_t stride, size_t limit) {
   if (!begin && !end) return true;
-  if (!begin || !end || end < begin || stride == 0) return false;
+  if (!begin || !end || !aimbot::mem::isPlausiblePointer(begin) ||
+      !aimbot::mem::isPlausiblePointer(end) || end < begin || stride == 0) {
+    return false;
+  }
   const uintptr_t bytes = end - begin;
   return (bytes % stride) == 0 && (bytes / stride) <= limit;
 }
@@ -1727,28 +1730,38 @@ bool suppressIncomingResponse(void *packet) {
     return false;
   }
   const int64_t now = nowMs();
+  const bool haveCurrent = g_pending.active && g_pending.submitted &&
+                           g_pending.request != 0;
+  // Validate every entry before touching state so a mixed response (ours plus
+  // an unrelated request) is forwarded untouched instead of half-applied.
   bool allOwned = true;
   bool foundOwned = false;
   for (uintptr_t entry = begin; entry < end; entry += 0x30) {
     unsigned char data[0x30]{};
     if (!aimbot::mem::read(entry, data, sizeof(data))) return false;
     const int32_t request = *reinterpret_cast<const int32_t *>(data + 0x10);
-    const bool current = g_pending.active && g_pending.submitted &&
-                         request == g_pending.request;
-    const bool retired = isRetired(request, now);
+    const bool current = haveCurrent && request == g_pending.request;
+    const bool retired = request != 0 && isRetired(request, now);
     if (!current && !retired) {
-      allOwned = false;
-      continue;
+      return false;
     }
     foundOwned = true;
-    if (!current) continue;
-    applyResponseEntry(data, now);
+  }
+  if (!foundOwned || !allOwned) return false;
+
+  for (uintptr_t entry = begin; entry < end; entry += 0x30) {
+    unsigned char data[0x30]{};
+    if (!aimbot::mem::read(entry, data, sizeof(data))) return false;
+    const int32_t request = *reinterpret_cast<const int32_t *>(data + 0x10);
+    if (haveCurrent && request == g_pending.request) {
+      applyResponseEntry(data, now);
+    }
   }
   // The request is sent as a raw wire packet (not through the native
   // ItemStackNetManager builder), so its response must not reach the native
   // manager either. Delivering it made the manager attach the reply to a
   // non-existent hidden screen and lock the offhand slot.
-  return foundOwned && allOwned;
+  return true;
 }
 
 bool submitPendingRequestLocked() {
@@ -1883,51 +1896,101 @@ bool submitPendingRequestLocked() {
   // builder ties the request to an ItemStackNetManager screen; because the
   // hidden ContainerOpen is swallowed, that pending request could never be
   // released and blocked manual removal of the offhand item.
+  if (!g_session.base || !g_session.sender || task.request == 0) {
+    diagLog(kTag, "submit: invalid session base=%p sender=%p req=%d",
+            reinterpret_cast<void *>(g_session.base), g_session.sender,
+            task.request);
+    return false;
+  }
+  const uintptr_t makeSwap = g_session.base + kMakeSwapAction;
+  const uintptr_t dataVtable = g_session.base + kRequestDataVtable;
+  if (!aimbot::mem::isGameAddress(reinterpret_cast<void *>(makeSwap)) ||
+      !aimbot::mem::isGameAddress(reinterpret_cast<void *>(dataVtable)) ||
+      !aimbot::mem::isGameAddress(reinterpret_cast<void *>(
+          g_session.base + kItemStackRequestCtor))) {
+    diagLog(kTag, "submit: request symbols outside libminecraftpe");
+    return false;
+  }
+
+  auto *data = static_cast<unsigned char *>(std::malloc(0x48));
+  auto *actionPtrs = static_cast<unsigned char *>(std::malloc(sizeof(void *)));
+  if (!data || !actionPtrs) {
+    std::free(data);
+    std::free(actionPtrs);
+    diagLog(kTag, "submit: request buffer allocation failed");
+    return false;
+  }
+  std::memset(data, 0, 0x48);
+  std::memset(actionPtrs, 0, sizeof(void *));
+
   void *action = nullptr;
-  reinterpret_cast<MakeSwapActionFn>(g_session.base + kMakeSwapAction)(
-      &action, &src, &dst);
+  reinterpret_cast<MakeSwapActionFn>(makeSwap)(&action, &src, &dst);
   if (!action) {
+    std::free(data);
+    std::free(actionPtrs);
     diagLog(kTag, "submit: action allocation failed");
     return false;
   }
-  auto *actionBytes = static_cast<unsigned char *>(action);
-  actionBytes[0x58] = 2;
-  auto *data = static_cast<unsigned char *>(std::malloc(0x48));
-  void *packet = nullptr;
-  bool sent = false;
-  if (data && g_session.sender) {
-    std::memset(data, 0, 0x48);
-    *reinterpret_cast<uintptr_t *>(data) = kRequestDataVtable;
-    *reinterpret_cast<int32_t *>(data + 0x08) = task.request;
-    *reinterpret_cast<int32_t *>(data + 0x40) = -1;
-    *reinterpret_cast<void **>(data + 0x10) = action;
-    *reinterpret_cast<void **>(data + 0x18) = actionBytes + 0x60;
-    *reinterpret_cast<void **>(data + 0x20) = actionBytes + 0x60;
-    packet = createRawPacket(g_session.base, kItemStackRequestCtor,
-                             kItemStackRequestSize);
-    if (packet) {
-      auto *bytes = static_cast<unsigned char *>(packet);
-      *reinterpret_cast<void **>(bytes + 0x30) = data;
-      *reinterpret_cast<void **>(bytes + 0x38) = data + 0x48;
-      *reinterpret_cast<void **>(bytes + 0x40) = data + 0x48;
-      *reinterpret_cast<int32_t *>(bytes + 0x48) = 5;
-      sent = sendToServer(g_session.sender, packet);
-    }
+  uintptr_t actionVtable = 0;
+  if (!readPointer(reinterpret_cast<uintptr_t>(action), actionVtable) ||
+      !aimbot::mem::isGameAddress(reinterpret_cast<void *>(actionVtable))) {
+    std::free(data);
+    std::free(actionPtrs);
+    diagLog(kTag, "submit: invalid swap action=%p vtable=%p", action,
+            reinterpret_cast<void *>(actionVtable));
+    return false;
   }
-  std::free(packet);
-  std::free(data);
-  std::free(action);
+
+  // Native ItemStackRequestData layout (verified against the native builder):
+  // vptr +0x00, request id +0x08, -1 +0x28, vector<Action*> at +0x30..+0x40.
+  // The vector element is the action pointer itself, so +0x30 points to an
+  // 8-byte slot holding the action. The action already carries its own type
+  // tag and net ids from MakeSwapAction; do not overwrite action[0x58].
+  std::memcpy(data, &dataVtable, sizeof(dataVtable));
+  *reinterpret_cast<int32_t *>(data + 0x08) = task.request;
+  *reinterpret_cast<int32_t *>(data + 0x28) = -1;
+  std::memcpy(actionPtrs, &action, sizeof(action));
+  auto *ptrEnd = actionPtrs + sizeof(void *);
+  std::memcpy(data + 0x30, &actionPtrs, sizeof(actionPtrs));
+  std::memcpy(data + 0x38, &ptrEnd, sizeof(ptrEnd));
+  std::memcpy(data + 0x40, &ptrEnd, sizeof(ptrEnd));
+
+  void *packet = createRawPacket(g_session.base, kItemStackRequestCtor,
+                                 kItemStackRequestSize);
+  if (!packet) {
+    diagLog(kTag, "submit: request packet allocation failed");
+    return false;
+  }
+  uintptr_t packetVtable = 0;
+  if (!readPointer(reinterpret_cast<uintptr_t>(packet), packetVtable) ||
+      !aimbot::mem::isGameAddress(reinterpret_cast<void *>(packetVtable))) {
+    diagLog(kTag, "submit: packet ctor left invalid vtable=%p",
+            reinterpret_cast<void *>(packetVtable));
+    return false;
+  }
+  auto *bytes = static_cast<unsigned char *>(packet);
+  std::memcpy(bytes + 0x30, &data, sizeof(data));
+  auto *payloadEnd = data + 0x48;
+  std::memcpy(bytes + 0x38, &payloadEnd, sizeof(payloadEnd));
+  std::memcpy(bytes + 0x40, &payloadEnd, sizeof(payloadEnd));
+  *reinterpret_cast<int32_t *>(bytes + 0x48) = 5;
+
+  const bool sent = sendToServer(g_session.sender, packet);
   if (!sent) {
     diagLog(kTag, "submit: raw send failed req=%d sender=%p", task.request,
             g_session.sender);
     return false;
   }
+  // The loopback send may serialize and destroy the packet asynchronously.
+  // Hand ownership over instead of freeing packet/data/action here.
   task.submitted = true;
   task.submittedAt = nowMs();
   diagLog(kTag,
-          "submit raw: req=%d first=%u/%u id=%d second=%u/%u id=%d sent=1",
-          task.request, firstContainer, task.firstRequestSlot, firstId,
-          secondContainer, task.secondRequestSlot, secondId);
+          "submit raw: req=%d data=%p action=%p first=%u/%u id=%d "
+          "second=%u/%u id=%d sent=1",
+          task.request, static_cast<void *>(data), action, firstContainer,
+          task.firstRequestSlot, firstId, secondContainer,
+          task.secondRequestSlot, secondId);
   return true;
 }
 

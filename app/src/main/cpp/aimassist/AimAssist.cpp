@@ -2674,10 +2674,13 @@ void AimAssist::prepareKillauraTick(void *player) {
     return;
   }
 
-  // Re-apply the commanded visible view at the start of the player tick.
-  // Some engine paths rebuild ActorRotationComponent from input during the
-  // tick; committing here keeps the camera and packet aligned with the
-  // Killaura controller instead of falling back to the user's old view.
+  // Re-apply the commanded visible view at the start of the player tick, but
+  // only as a small, bounded drift correction. The previous code re-applied the
+  // full error in one call; when the engine rebuilt ActorRotationComponent from
+  // raw input during the tick, that became an instant (impossible) rotation
+  // jump which is exactly what a server-side rotation check flags. A large gap
+  // now means the engine accepted the user's view, so we adopt it and let the
+  // smooth controller re-aim instead of snapping the camera back.
   if (kv.target) {
     ViewAngles current{};
     if (m_bridge.getViewAngles(player, current) &&
@@ -2686,9 +2689,36 @@ void AimAssist::prepareKillauraTick(void *player) {
       const float wantPitch = m_localPitch.load(std::memory_order_relaxed);
       const float dy = shortestDelta(current.yaw, wantYaw);
       const float dp = wantPitch - current.pitch;
-      if (std::fabs(dy) > 0.01f || std::fabs(dp) > 0.01f) {
-        if (!m_bridge.applyTurnDelta(player, -dp, dy)) {
-          m_bridge.setViewAngles(player, wantPitch, wantYaw);
+      const float gap = std::sqrt(dy * dy + dp * dp);
+      if (gap > 12.0f) {
+        // Adopt the real view; do not fight it with a one-tick teleport.
+        m_localYaw.store(normalizeYaw(current.yaw), std::memory_order_relaxed);
+        m_localPitch.store(clampf(current.pitch, -89.9f, 89.9f),
+                           std::memory_order_relaxed);
+        kv.yawVel = 0.0f;
+        kv.pitchVel = 0.0f;
+      } else if (gap > 0.01f) {
+        // Quantize the correction to the same sensitivity grid the per-frame
+        // controller emits, so a tick correction cannot introduce an off-grid
+        // delta the server would read as a different rotation source.
+        const float ms = kv.mouseStep > 0.0f ? kv.mouseStep : 0.09f;
+        const float corrYaw =
+            std::round(clampf(dy, -8.0f, 8.0f) / ms) * ms;
+        const float corrPitch =
+            std::round(clampf(dp, -5.0f, 5.0f) / ms) * ms;
+        if (std::fabs(corrYaw) > 1.0e-5f || std::fabs(corrPitch) > 1.0e-5f) {
+          if (!m_bridge.applyTurnDelta(player, -corrPitch, corrYaw)) {
+            m_bridge.setViewAngles(player, current.pitch + corrPitch,
+                                   normalizeYaw(current.yaw + corrYaw));
+          }
+        }
+        ViewAngles applied{};
+        if (m_bridge.getViewAngles(player, applied) &&
+            std::isfinite(applied.yaw) && std::isfinite(applied.pitch)) {
+          m_localYaw.store(normalizeYaw(applied.yaw),
+                           std::memory_order_relaxed);
+          m_localPitch.store(clampf(applied.pitch, -89.9f, 89.9f),
+                             std::memory_order_relaxed);
         }
       }
     }
@@ -2830,10 +2860,13 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
   if (!kv.init) {
     kv.init = true;
     kv.lastFrameMs = now;
-    kv.tremorHz = randomFloat(6.2f, 9.2f);
+    // Sub-degree, low-frequency hand sway only. Kept well under 2 Hz and a
+    // tenth of a degree so it breaks perfect constancy without ever reading as
+    // high-frequency trembling.
+    kv.tremorHz = randomFloat(0.55f, 1.35f);
     kv.tremorPhase = randomFloat(0.0f, 6.2831853f);
-    kv.tremorAmpYaw = randomFloat(0.06f, 0.13f);
-    kv.tremorAmpPitch = randomFloat(0.045f, 0.095f);
+    kv.tremorAmpYaw = randomFloat(0.020f, 0.050f);
+    kv.tremorAmpPitch = randomFloat(0.015f, 0.038f);
     kv.nextAimOffAt = now + randomInt(900, 2400);
     kv.nextPauseAt = now + randomInt(2200, 6000);
     kv.nextMotorTuneAt = now + randomInt(1000, 2600);
@@ -2845,6 +2878,20 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
     kv.motorMaxSpeed = clampf(
         settings.killauraRotationSpeed * randomFloat(0.62f, 0.84f), 300.0f,
         700.0f);
+    // Synthesize a plausible mouse sensitivity once per session. Every emitted
+    // camera delta is a whole number of these counts, so the GCD between
+    // successive rotations matches a real client instead of an arbitrary grid.
+    {
+      const float sens = randomFloat(0.30f, 0.55f);
+      const float f = 0.6f * sens + 0.2f;
+      kv.mouseStep = std::max(0.045f, 8.0f * f * f * f * 0.15f);
+    }
+    kv.wantStepModYaw = randomFloat(0.84f, 1.16f);
+    kv.wantStepModPitch = randomFloat(0.82f, 1.14f);
+    kv.stepModYaw = kv.wantStepModYaw;
+    kv.stepModPitch = kv.wantStepModPitch;
+    kv.nextStepModAt = now + randomInt(700, 1600);
+    kv.dwellMs = randomInt(50, 92);
   }
   if (now - kv.lastFrameMs > 250) {
     kv.yawVel = 0.0f;
@@ -2919,7 +2966,12 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
     // a hysteresis bonus so the crosshair does not flip between two fights.
     // Angular error is not gated: targets at any bearing 0..360 are eligible.
     float score = ang * 0.85f + dist * 4.0f;
-    if (wasLocked) score -= 13.0f;
+    if (wasLocked) {
+      // Stronger hold for a short window after a switch: prevents the camera
+      // from snapping back and forth between two equidistant targets, which
+      // looks like an impossible oscillation to a rotation check.
+      score -= (now < kv.switchBlockUntil) ? 26.0f : 13.0f;
+    }
     if (score < bestScore) {
       bestScore = score;
       best = actor;
@@ -2959,12 +3011,26 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
     kv.driftPitch = 0.0f;
     kv.aimOffX = randomFloat(-0.22f, 0.22f);
     kv.aimOffZ = randomFloat(-0.22f, 0.22f);
-    kv.aimFracY = randomFloat(0.58f, 0.86f);
+    // Variable aim point per engagement: mostly chest, sometimes head/upper
+    // torso, occasionally a lower body part. It is chosen once and then only
+    // glides a little, so the crosshair never jumps between body parts.
+    {
+      const float zoneRoll = randomFloat(0.0f, 1.0f);
+      if (zoneRoll < 0.28f) {
+        kv.aimFracY = randomFloat(0.80f, 0.93f); // head / upper torso
+      } else if (zoneRoll < 0.84f) {
+        kv.aimFracY = randomFloat(0.54f, 0.76f); // chest
+      } else {
+        kv.aimFracY = randomFloat(0.28f, 0.48f); // lower body / limb
+      }
+    }
     kv.wantOffX = kv.aimOffX;
     kv.wantOffZ = kv.aimOffZ;
     kv.wantFracY = kv.aimFracY;
     kv.nextAimOffAt = now + randomInt(900, 2600);
     kv.missForceAfter = 26 + randomInt(0, 20);
+    kv.switchBlockUntil = now + randomInt(200, 420);
+    kv.dwellMs = randomInt(50, 92);
     // Visuomotor reaction time before the hand starts moving.
     int reaction = randomInt(110, 240);
     if (settings.killauraReactionMs > 0.0f) {
@@ -2985,22 +3051,38 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
     kv.motorMaxSpeed = clampf(
         settings.killauraRotationSpeed * randomFloat(0.60f, 0.82f), 300.0f,
         700.0f);
-    kv.tremorHz = randomFloat(6.2f, 9.2f);
-    kv.tremorAmpYaw = randomFloat(0.06f, 0.13f);
-    kv.tremorAmpPitch = randomFloat(0.045f, 0.095f);
+    kv.tremorHz = randomFloat(0.55f, 1.35f);
+    kv.tremorAmpYaw = randomFloat(0.020f, 0.050f);
+    kv.tremorAmpPitch = randomFloat(0.015f, 0.038f);
+  }
+
+  // Slow gain modulation: the approach/acceleration never repeats the same
+  // curve twice. The target multiplier is smoothed, so this adds variation
+  // without any discontinuity.
+  if (now >= kv.nextStepModAt) {
+    kv.nextStepModAt = now + randomInt(650, 1900);
+    kv.wantStepModYaw = randomFloat(0.84f, 1.16f);
+    kv.wantStepModPitch = randomFloat(0.82f, 1.14f);
+  }
+  {
+    const float modSmooth = 1.0f - std::exp(-frameDt / 0.35f);
+    kv.stepModYaw += (kv.wantStepModYaw - kv.stepModYaw) * modSmooth;
+    kv.stepModPitch += (kv.wantStepModPitch - kv.stepModPitch) * modSmooth;
   }
 
   const float boxW = std::max(0.15f, bestBox.max.x - bestBox.min.x);
   const float boxH = std::max(0.30f, bestBox.max.y - bestBox.min.y);
   const float boxD = std::max(0.15f, bestBox.max.z - bestBox.min.z);
 
-  // Aim point glides slowly across the upper torso/head area; it never
-  // pins a geometric centre and never jumps between frames.
+  // Aim point glides slowly across the body; it never pins a geometric centre
+  // and never jumps between frames. Vertical re-rolls stay close to the
+  // engagement zone, so a head aim does not suddenly dive to the feet.
   if (now >= kv.nextAimOffAt) {
     kv.nextAimOffAt = now + randomInt(1100, 3200);
     kv.wantOffX = randomFloat(-0.24f, 0.24f);
     kv.wantOffZ = randomFloat(-0.24f, 0.24f);
-    kv.wantFracY = randomFloat(0.58f, 0.90f);
+    kv.wantFracY = clampf(kv.aimFracY + randomFloat(-0.10f, 0.10f), 0.26f,
+                          0.94f);
   }
   const float offSmooth = 1.0f - std::exp(-frameDt / 0.55f);
   kv.aimOffX += (kv.wantOffX - kv.aimOffX) * offSmooth;
@@ -3095,7 +3177,8 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
     kv.pitchVel = clampf(kv.pitchVel, -maxPitch, maxPitch);
   }
 
-  // Continuous hand tremor, applied as a tiny velocity so it stays smooth.
+  // Sub-degree, low-frequency hand sway. It is applied as a tiny velocity, so
+  // it stays smooth and can never read as a high-frequency tremor.
   kv.tremorPhase += frameDt * kv.tremorHz * 6.2831853f;
   if (kv.tremorPhase > 6.2831853f * 64.0f) {
     kv.tremorPhase -= 6.2831853f * 64.0f;
@@ -3107,42 +3190,81 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
       kv.tremorAmpPitch * kv.tremorHz * 6.2831853f *
       std::cos(kv.tremorPhase * 0.83f + 1.1f) * tremScale;
 
-  float stepYaw = kv.yawVel * frameDt + tremVelYaw * frameDt;
-  float stepPitch = kv.pitchVel * frameDt + tremVelPitch * frameDt;
+  // Raw commanded step for this frame, with the slow gain modulation applied.
+  float stepYaw = (kv.yawVel * frameDt + tremVelYaw * frameDt) * kv.stepModYaw;
+  float stepPitch =
+      (kv.pitchVel * frameDt + tremVelPitch * frameDt) * kv.stepModPitch;
   stepYaw = clampf(stepYaw, -10.0f, 10.0f);
   stepPitch = clampf(stepPitch, -7.5f, 7.5f);
 
-  const float newYaw = normalizeYaw(cur.yaw + stepYaw);
-  const float newPitch = clampf(cur.pitch + stepPitch, -89.0f, 89.0f);
-  if (std::isfinite(newYaw) && std::isfinite(newPitch)) {
+  // Emit whole mouse counts, like a real client. The synthetic grid is fixed
+  // for the session so the GCD between successive rotations stays plausible.
+  const float mouseStep = kv.mouseStep > 0.0f ? kv.mouseStep : 0.09f;
+  const float halfCount = mouseStep * 0.5f;
+  float qYaw = std::round(stepYaw / mouseStep) * mouseStep;
+  float qPitch = std::round(stepPitch / mouseStep) * mouseStep;
+  // Deadband: once the crosshair is essentially settled, sub-count corrections
+  // are dropped instead of being emitted as visible stair-stepping.
+  if (kv.errMag < 1.2f) {
+    if (std::fabs(stepYaw) < halfCount) qYaw = 0.0f;
+    if (std::fabs(stepPitch) < halfCount) qPitch = 0.0f;
+  }
+  // Repeat breaker: never emit the exact same non-zero step twice in a row
+  // (that is the "fixed rotation pattern" an anticheat looks for). One count
+  // of random direction is imperceptible and bounded.
+  if (kv.lastEmitAt != 0 && now - kv.lastEmitAt < 45 &&
+      (qYaw != 0.0f || qPitch != 0.0f) &&
+      std::fabs(qYaw - kv.lastEmitStepYaw) < mouseStep * 0.05f &&
+      std::fabs(qPitch - kv.lastEmitStepPitch) < mouseStep * 0.05f &&
+      randomFloat(0.0f, 1.0f) < 0.7f) {
+    qYaw += (randomFloat(0.0f, 1.0f) < 0.5f ? -mouseStep : mouseStep);
+  }
+  kv.lastEmitStepYaw = qYaw;
+  kv.lastEmitStepPitch = qPitch;
+  kv.lastEmitAt = now;
+
+  const float newYaw = normalizeYaw(cur.yaw + qYaw);
+  const float newPitch = clampf(cur.pitch + qPitch, -89.0f, 89.0f);
+  // Actual delta after wrap/clamp; this is what the camera and the packet see.
+  const float applyYaw = shortestDelta(cur.yaw, newYaw);
+  const float applyPitch = newPitch - cur.pitch;
+  if (std::isfinite(newYaw) && std::isfinite(newPitch) &&
+      (std::fabs(applyYaw) > 1.0e-5f || std::fabs(applyPitch) > 1.0e-5f)) {
     // Use the game's own camera-turn entry point. Directly overwriting only
     // the first two floats of ActorRotationComponent is re-derived during
     // input/tick, so the visible camera never actually turned and the module
     // degraded into a triggerbot. applyTurnDelta updates the full native
     // rotation state before the next packet/render.
-    bool turned = m_bridge.applyTurnDelta(player, -stepPitch, stepYaw);
+    bool turned = m_bridge.applyTurnDelta(player, -applyPitch, applyYaw);
     if (!turned) turned = m_bridge.setViewAngles(player, newPitch, newYaw);
     if (turned) {
-      kv.speedDeg =
-          std::sqrt((stepYaw / frameDt) * (stepYaw / frameDt) +
-                    (stepPitch / frameDt) * (stepPitch / frameDt));
       ViewAngles applied{};
       if (m_bridge.getViewAngles(player, applied) &&
           std::isfinite(applied.yaw) && std::isfinite(applied.pitch)) {
+        const float realYaw = shortestDelta(cur.yaw, applied.yaw);
+        const float realPitch = applied.pitch - cur.pitch;
+        kv.speedDeg = std::sqrt((realYaw / frameDt) * (realYaw / frameDt) +
+                                (realPitch / frameDt) * (realPitch / frameDt));
         m_localYaw.store(normalizeYaw(applied.yaw), std::memory_order_relaxed);
         m_localPitch.store(clampf(applied.pitch, -89.9f, 89.9f),
                            std::memory_order_relaxed);
       } else {
+        kv.speedDeg = std::sqrt((applyYaw / frameDt) * (applyYaw / frameDt) +
+                                (applyPitch / frameDt) * (applyPitch / frameDt));
         m_localYaw.store(newYaw, std::memory_order_relaxed);
         m_localPitch.store(newPitch, std::memory_order_relaxed);
       }
     }
+  } else {
+    kv.speedDeg = 0.0f;
   }
 
   // Dwell on target at low angular speed: a human clicks after the crosshair
-  // settles, not on the first frame it touches the hitbox.
+  // settles, not on the first frame it touches the hitbox. Use the resulting
+  // (post-step) view so the dwell clock only starts when the crosshair is
+  // actually on the target after this frame's rotation.
   const bool onTargetNow = !reacting && kv.errMag < 8.0f &&
-                           kaRayAabb(eye, cur.yaw, cur.pitch, bestBox,
+                           kaRayAabb(eye, newYaw, newPitch, bestBox,
                                      0.0f) < 1.0e8f &&
                            kv.speedDeg < 150.0f;
   if (onTargetNow) {
@@ -3276,7 +3398,7 @@ void AimAssist::processKillauraAttack() {
 
   if (now < kv.reactUntil) return;
   if (now < kv.nextAttackAt) return;
-  if (kv.dwellSince == 0 || now - kv.dwellSince < 55) return;
+  if (kv.dwellSince == 0 || now - kv.dwellSince < kv.dwellMs) return;
 
   ViewAngles cur{};
   if (!m_bridge.getViewAngles(player, cur) || !std::isfinite(cur.yaw) ||
@@ -3288,10 +3410,12 @@ void AimAssist::processKillauraAttack() {
   // The visible ray and the last server-sent ray must both hit the real
   // hitbox. Whether the attack arrives before or after the next auth input,
   // the server validates it against a ray that actually crosses the target.
+  // A short staleness window keeps the attack tied to a packet that still
+  // reflects where the crosshair actually is (no attack after a big turn).
   const float sentYaw = m_kaSentYaw.load(std::memory_order_relaxed);
   const float sentPitch = m_kaSentPitch.load(std::memory_order_relaxed);
   const int64_t sentAt = m_kaSentAt.load(std::memory_order_relaxed);
-  if (sentAt == 0 || now - sentAt > 320 || !std::isfinite(sentYaw) ||
+  if (sentAt == 0 || now - sentAt > 180 || !std::isfinite(sentYaw) ||
       !std::isfinite(sentPitch)) {
     return;
   }
@@ -3328,8 +3452,11 @@ void AimAssist::processKillauraAttack() {
     interval += randomFloat(180.0f, 520.0f);
   }
   auto scheduleNext = [&]() {
+    // Re-roll the settle gate too, so the click never lands at a fixed delay
+    // after the crosshair arrives.
+    kv.dwellMs = randomInt(48, 95);
     if (critMode) {
-      kv.nextAttackAt = now + randomInt(120, 190);
+      kv.nextAttackAt = now + randomInt(110, 205);
     } else {
       kv.nextAttackAt =
           now + static_cast<int64_t>(std::max(interval, 60.0f));

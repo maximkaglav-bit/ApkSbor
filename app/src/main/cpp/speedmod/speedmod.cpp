@@ -78,6 +78,9 @@ constexpr float kSpeedAccelPerTick = 0.012f;
 constexpr float kFlyHorizontalAccel = 0.12f;
 constexpr float kFlyVerticalAccel = 0.15f;
 constexpr float kStepMaxDeltaPerTick = 0.25f;
+constexpr float kStepLookahead = 0.55f;
+constexpr float kBlockFlyJumpVelocity = 0.50f;
+constexpr float kBlockFlyStepHeight = 1.0f;
 constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
 
 using NormalTickFn = void (*)(void *);
@@ -108,6 +111,7 @@ BaseTickFn g_baseTickOriginal = nullptr;
 PlayerAuthInputWriteFn g_playerAuthInputWriteOriginal = nullptr;
 
 std::atomic<uintptr_t> g_useItemOn{0};
+std::atomic<uintptr_t> g_isSolidBlockingBlock{0};
 std::atomic<bool> g_packetInputActive{false};
 std::atomic<float> g_packetMoveX{0.0f};
 std::atomic<float> g_packetMoveZ{0.0f};
@@ -134,6 +138,12 @@ bool g_stepArmed = false;
 std::atomic_bool g_blockFlyEnabled{false};
 std::atomic_int g_blockFlyDelay{3};
 std::atomic_bool g_blockFlyBehind{true};
+bool g_blockFlyInitialized = false;
+bool g_blockFlyHopping = false;
+void *g_blockFlyActor = nullptr;
+float g_blockFlySurfaceY = 0.0f;
+float g_blockFlyTargetY = 0.0f;
+int g_blockFlyCooldownTicks = 0;
 
 std::atomic_bool g_debug{false};
 float g_flyGravityComp = 0.0784f;
@@ -283,6 +293,79 @@ double steadyMs() {
           .count());
 }
 
+using IsSolidBlockingBlockFn = bool (*)(void *, int32_t, int32_t, int32_t);
+
+bool solidBlockPrologue(uintptr_t candidate) {
+  if (!candidate || !isMinecraftAddress(candidate)) return false;
+  uint32_t prologue[4]{};
+  return safeRead(candidate, prologue, sizeof(prologue)) &&
+         prologue[0] == 0xD10103FFu && prologue[1] == 0xA9027BFDu &&
+         prologue[2] == 0xF9001BF3u;
+}
+
+uintptr_t resolveSolidBlockFn(void *region) {
+  uintptr_t fn = g_isSolidBlockingBlock.load(std::memory_order_acquire);
+  if (fn && solidBlockPrologue(fn)) return fn;
+  if (fn) g_isSolidBlockingBlock.store(0, std::memory_order_release);
+
+  static double lastScanMs = -100000.0;
+  const double now = steadyMs();
+  if (now - lastScanMs < 1000.0) return 0;
+  lastScanMs = now;
+
+  if (region) {
+    uintptr_t vtable = 0;
+    if (readPointer(reinterpret_cast<uintptr_t>(region), vtable)) {
+      for (size_t slot = 0; slot < 96; ++slot) {
+        uintptr_t candidate = 0;
+        if (!safeRead(vtable + slot * sizeof(uintptr_t), &candidate,
+                     sizeof(candidate))) {
+          break;
+        }
+        if (solidBlockPrologue(candidate)) {
+          g_isSolidBlockingBlock.store(candidate, std::memory_order_release);
+          return candidate;
+        }
+      }
+    }
+  }
+  for (size_t slot = 0; slot < 96; ++slot) {
+    const uintptr_t candidate = pl::memory::resolveVtableFunction(
+        "11BlockSource", slot, kMinecraftLibrary);
+    if (solidBlockPrologue(candidate)) {
+      g_isSolidBlockingBlock.store(candidate, std::memory_order_release);
+      return candidate;
+    }
+  }
+  return 0;
+}
+
+bool blockSolidAt(void *actor, int32_t x, int32_t y, int32_t z) {
+  if (!actor) return false;
+  uintptr_t dimension = 0;
+  uintptr_t region = 0;
+  if (!readPointer(reinterpret_cast<uintptr_t>(actor) + kPlayerDimension,
+                   dimension) ||
+      !readPointer(dimension + kDimensionBlockSource, region)) {
+    return false;
+  }
+  const uintptr_t fn =
+      resolveSolidBlockFn(reinterpret_cast<void *>(region));
+  if (!fn) return false;
+  return reinterpret_cast<IsSolidBlockingBlockFn>(fn)(
+      reinterpret_cast<void *>(region), x, y, z);
+}
+
+bool standingOnGround(void *actor, const float pos[3],
+                      const float velocity[3], bool ecsOnGround) {
+  if (ecsOnGround) return true;
+  if (std::fabs(velocity[1]) > 0.12f) return false;
+  const int32_t bx = static_cast<int32_t>(std::floor(pos[0]));
+  const int32_t by = static_cast<int32_t>(std::floor(pos[1] - 0.08f));
+  const int32_t bz = static_cast<int32_t>(std::floor(pos[2]));
+  return blockSolidAt(actor, bx, by, bz);
+}
+
 // Resolves the horizontal movement direction in world space. Prefer the
 // direction the game is already moving the player (robust against local vs.
 // world packet vector conventions); fall back to converting the local
@@ -392,6 +475,9 @@ float g_prevZ = 0.0f;
 void *g_prevPlayer = nullptr;
 uint64_t g_prevTick = 0;
 bool g_prevValid = false;
+float g_lastDirX = 0.0f;
+float g_lastDirZ = 0.0f;
+bool g_lastDirValid = false;
 
 float g_stepNextLiftMs = 0.0f;
 int g_stepBlockedTicks = 0;
@@ -489,90 +575,235 @@ bool applyFlyPost(void *actor, const float pos[3], const float prev[3],
   return true;
 }
 
+void resetBlockFlyState() {
+  g_blockFlyInitialized = false;
+  g_blockFlyHopping = false;
+  g_blockFlyActor = nullptr;
+  g_blockFlySurfaceY = 0.0f;
+  g_blockFlyTargetY = 0.0f;
+  g_blockFlyCooldownTicks = 0;
+}
+
 bool applyBlockFlyPost(void *actor, const float pos[3], const float prev[3],
                        const float velocity[3], const PlayerControl &control,
                        bool hasDir, float dirX, float dirZ, float dirMag,
                        float outPos[3], float outVel[3]) {
-  if (!g_blockFlyEnabled.load(std::memory_order_relaxed)) return false;
-  (void)velocity;
-  const float speed = 0.34f;
-  const float vertical = 0.26f;
-
-  // On the ground without holding jump, leave normal walking physics alone.
-  if (control.onGround && !control.jumping && !control.sneaking) {
-    return false;
-  }
-  if (control.onGround && !control.jumping && control.sneaking) {
+  (void)hasDir;
+  (void)dirX;
+  (void)dirZ;
+  (void)dirMag;
+  if (!g_blockFlyEnabled.load(std::memory_order_relaxed)) {
+    resetBlockFlyState();
     return false;
   }
 
-  float vx = 0.0f;
-  float vz = 0.0f;
-  if (hasDir && dirMag > 0.01f) {
-    vx = dirX * speed * dirMag;
-    vz = dirZ * speed * dirMag;
+  const bool grounded =
+      standingOnGround(actor, pos, velocity, control.onGround);
+  if (!g_blockFlyInitialized || g_blockFlyActor != actor) {
+    g_blockFlyActor = actor;
+    g_blockFlyInitialized = true;
+    g_blockFlySurfaceY = grounded ? pos[1] : std::floor(pos[1]);
+    g_blockFlyTargetY = g_blockFlySurfaceY;
+    g_blockFlyHopping = false;
+    g_blockFlyCooldownTicks = 0;
   }
-  float vy = 0.0f;
-  if (control.jumping) {
-    vy = vertical;
+  if (std::fabs(pos[0] - prev[0]) > 4.0f ||
+      std::fabs(pos[1] - prev[1]) > 4.0f ||
+      std::fabs(pos[2] - prev[2]) > 4.0f) {
+    g_blockFlySurfaceY = grounded ? pos[1] : std::floor(pos[1]);
+    g_blockFlyTargetY = g_blockFlySurfaceY;
+    g_blockFlyHopping = false;
+    g_blockFlyCooldownTicks = 0;
+  }
+
+  const int delay = std::clamp(g_blockFlyDelay.load(std::memory_order_relaxed),
+                               1, 10);
+  if (g_blockFlyCooldownTicks > 0) --g_blockFlyCooldownTicks;
+
+  bool changed = false;
+  const int32_t columnX = static_cast<int32_t>(std::floor(pos[0]));
+  const int32_t columnZ = static_cast<int32_t>(std::floor(pos[2]));
+
+  if (g_blockFlyHopping) {
+    // Complete the jump only when the player actually reaches the next block
+    // surface on the upward arc. The engine integrates the jump normally.
+    if (pos[1] >= g_blockFlyTargetY - 0.001f) {
+      outPos[1] = g_blockFlyTargetY;
+      outVel[1] = 0.0f;
+      g_blockFlySurfaceY = g_blockFlyTargetY;
+      g_blockFlyHopping = false;
+      g_blockFlyCooldownTicks = delay;
+      changed = true;
+    } else if (velocity[1] <= 0.0f) {
+      // Ceiling/obstruction stopped the jump before the next block top.
+      g_blockFlyHopping = false;
+      g_blockFlyCooldownTicks = delay;
+      if (pos[1] <= g_blockFlySurfaceY) {
+        outPos[1] = g_blockFlySurfaceY;
+        outVel[1] = 0.0f;
+        changed = true;
+      }
+    }
+  } else if (control.jumping) {
+    if (g_blockFlyCooldownTicks <= 0) {
+      const float target = g_blockFlySurfaceY + kBlockFlyStepHeight;
+      const int32_t targetFeetY =
+          static_cast<int32_t>(std::floor(target + 0.001f));
+      if (!blockSolidAt(actor, columnX, targetFeetY, columnZ) &&
+          !blockSolidAt(actor, columnX, targetFeetY + 1, columnZ)) {
+        g_blockFlyTargetY = target;
+        g_blockFlyHopping = true;
+        outPos[1] = std::max(pos[1], g_blockFlySurfaceY);
+        outVel[1] = kBlockFlyJumpVelocity;
+        changed = true;
+      }
+    } else if (pos[1] <= g_blockFlySurfaceY + 0.02f) {
+      outPos[1] = g_blockFlySurfaceY;
+      outVel[1] = 0.0f;
+      changed = true;
+    }
   } else if (control.sneaking) {
-    vy = -vertical;
+    if (g_blockFlyCooldownTicks <= 0) {
+      const float next = g_blockFlySurfaceY - kBlockFlyStepHeight;
+      const int32_t nextFeetY =
+          static_cast<int32_t>(std::floor(next + 0.001f));
+      if (next > -64.0f &&
+          !blockSolidAt(actor, columnX, nextFeetY, columnZ)) {
+        g_blockFlySurfaceY = next;
+        outPos[1] = next;
+        outVel[1] = 0.0f;
+        g_blockFlyCooldownTicks = delay;
+        changed = true;
+      }
+    } else if (pos[1] <= g_blockFlySurfaceY + 0.02f) {
+      outPos[1] = g_blockFlySurfaceY;
+      outVel[1] = 0.0f;
+      changed = true;
+    }
+  } else if (pos[1] <= g_blockFlySurfaceY + 0.02f) {
+    // Stand on the current phantom block: no free-fly hover, no falling.
+    if (std::fabs(pos[1] - g_blockFlySurfaceY) > 0.001f ||
+        std::fabs(velocity[1]) > 0.001f) {
+      changed = true;
+    }
+    outPos[1] = g_blockFlySurfaceY;
+    outVel[1] = 0.0f;
   }
-  if (control.onGround && vy < 0.0f) vy = 0.0f;
 
-  outPos[0] = prev[0] + vx;
-  outPos[1] = prev[1] + vy;
-  outPos[2] = prev[2] + vz;
-  outVel[0] = vx;
-  outVel[1] = vy;
-  outVel[2] = vz;
+  if (!g_blockFlyHopping && pos[1] < g_blockFlySurfaceY - 0.001f) {
+    outPos[1] = g_blockFlySurfaceY;
+    outVel[1] = 0.0f;
+    changed = true;
+  }
+  return changed;
+}
+
+bool tryStepCandidate(void *actor, const float pos[3],
+                      const float velocity[3], float dirX, float dirZ,
+                      float height, int maxSteps, float outPos[3],
+                      float outVel[3]) {
+  if (!std::isfinite(dirX) || !std::isfinite(dirZ)) return false;
+  const float len = horizontalLength(dirX, dirZ);
+  if (len < 0.01f) return false;
+  dirX /= len;
+  dirZ /= len;
+
+  const int32_t feetBlockY =
+      static_cast<int32_t>(std::floor(pos[1] + 0.001f));
+  const int32_t frontX = static_cast<int32_t>(
+      std::floor(pos[0] + dirX * kStepLookahead));
+  const int32_t frontZ = static_cast<int32_t>(
+      std::floor(pos[2] + dirZ * kStepLookahead));
+  if (!blockSolidAt(actor, frontX, feetBlockY, frontZ)) return false;
+
+  int32_t topBlockY = feetBlockY;
+  int climbed = 0;
+  while (climbed < maxSteps &&
+         blockSolidAt(actor, frontX, topBlockY + 1, frontZ)) {
+    ++topBlockY;
+    ++climbed;
+  }
+  const float surfaceY = static_cast<float>(topBlockY + 1);
+  const float delta = surfaceY - pos[1];
+  if (delta <= 0.05f || delta > height + 0.05f) return false;
+  // Two blocks of clear space are required for the player's 1.8-block body.
+  if (blockSolidAt(actor, frontX, topBlockY + 1, frontZ) ||
+      blockSolidAt(actor, frontX, topBlockY + 2, frontZ)) {
+    return false;
+  }
+
+  outPos[0] = static_cast<float>(frontX) + 0.5f;
+  outPos[1] = surfaceY;
+  outPos[2] = static_cast<float>(frontZ) + 0.5f;
+  const float hSpeed = horizontalLength(velocity[0], velocity[2]);
+  const float keepSpeed = std::clamp(hSpeed, 0.18f, 0.28f);
+  outVel[0] = dirX * keepSpeed;
+  outVel[1] = 0.0f;
+  outVel[2] = dirZ * keepSpeed;
   return true;
 }
 
 bool applyStepPost(void *actor, const float pos[3], const float prev[3],
-                   const PlayerControl &control, bool hasDir, float dirX,
-                   float dirZ, float dirMag, float outPos[3], float outVel[3]) {
+                   const float velocity[3], const PlayerControl &control,
+                   bool hasDir, float dirX, float dirZ, float dirMag,
+                   float outPos[3], float outVel[3]) {
+  (void)prev;
   if (!g_stepEnabled.load(std::memory_order_relaxed)) {
     g_stepBlockedTicks = 0;
     g_stepInputTicks = 0;
     return false;
   }
-  if (!control.onGround || control.sneaking) {
+  if (control.sneaking) {
     g_stepBlockedTicks = 0;
     g_stepInputTicks = 0;
     return false;
   }
-  if (!hasDir || dirMag < 0.05f) {
+  if (!standingOnGround(actor, pos, velocity, control.onGround)) {
     g_stepBlockedTicks = 0;
     g_stepInputTicks = 0;
     return false;
   }
-  ++g_stepInputTicks;
-  const float moved = horizontalLength(pos[0] - prev[0], pos[2] - prev[2]);
-  if (moved > 0.025f) {
-    g_stepBlockedTicks = 0;
-    return false;
-  }
-  // Two ticks of held movement with no horizontal progress means a ledge or
-  // wall is blocking us. Does not depend on auto-jump being enabled.
-  if (g_stepInputTicks < 2) return false;
-  ++g_stepBlockedTicks;
-  if (g_stepBlockedTicks < 2) return false;
 
   const double now = steadyMs();
   if (now < static_cast<double>(g_stepNextLiftMs)) return false;
 
   const float height = std::clamp(
       g_stepHeight.load(std::memory_order_relaxed), 0.6f, 10.0f);
-  outPos[0] += dirX * 0.72f;
-  outPos[1] += height;
-  outPos[2] += dirZ * 0.72f;
-  outVel[0] = dirX * 0.28f;
-  outVel[1] = 0.0f;
-  outVel[2] = dirZ * 0.28f;
-  g_stepNextLiftMs = static_cast<float>(now + 90.0);
-  g_stepBlockedTicks = 0;
-  return true;
+  const int maxSteps = std::max(
+      1, static_cast<int>(std::floor(height + 0.0001f)));
+
+  float candidatesX[3]{};
+  float candidatesZ[3]{};
+  int candidateCount = 0;
+  auto addCandidate = [&](float x, float z) {
+    if (candidateCount >= 3) return;
+    if (horizontalLength(x, z) < 0.01f) return;
+    for (int i = 0; i < candidateCount; ++i) {
+      if (std::fabs(candidatesX[i] * z - candidatesZ[i] * x) < 0.02f) {
+        return;
+      }
+    }
+    candidatesX[candidateCount] = x;
+    candidatesZ[candidateCount] = z;
+    ++candidateCount;
+  };
+
+  if (hasDir && dirMag >= 0.05f) addCandidate(dirX, dirZ);
+  addCandidate(velocity[0], velocity[2]);
+  if (candidateCount == 0 && g_lastDirValid) {
+    addCandidate(g_lastDirX, g_lastDirZ);
+  }
+
+  for (int i = 0; i < candidateCount; ++i) {
+    if (tryStepCandidate(actor, pos, velocity, candidatesX[i],
+                         candidatesZ[i], height, maxSteps, outPos, outVel)) {
+      g_stepNextLiftMs = static_cast<float>(now + 40.0);
+      g_stepBlockedTicks = 0;
+      g_stepInputTicks = 0;
+      return true;
+    }
+  }
+  return false;
 }
 
 void applyPostTick(void *actor) {
@@ -613,12 +844,25 @@ void applyPostTick(void *actor) {
   bool hasDir = dirMag > 0.01f;
   if (!hasDir) {
     const float hVel = horizontalLength(velocity[0], velocity[2]);
-    if (!g_packetHookInstalled && hVel > 0.03f) {
+    if (hVel > 0.03f) {
       dirX = velocity[0] / hVel;
       dirZ = velocity[2] / hVel;
       dirMag = 1.0f;
       hasDir = true;
     }
+  }
+  if (!hasDir && g_lastDirValid && packetInputActive()) {
+    dirX = g_lastDirX;
+    dirZ = g_lastDirZ;
+    dirMag = 1.0f;
+    hasDir = true;
+  }
+  if (hasDir) {
+    g_lastDirX = dirX;
+    g_lastDirZ = dirZ;
+    g_lastDirValid = true;
+  } else {
+    g_lastDirValid = false;
   }
 
   float outPos[3] = {pos[0], pos[1], pos[2]};
@@ -639,13 +883,8 @@ void applyPostTick(void *actor) {
                                dirX, dirZ, dirMag, outPos, outVel) ||
                 changed;
     }
-    const float preStep[3] = {outPos[0], outPos[1], outPos[2]};
-    if (applyStepPost(actor, pos, prev, control, hasDir, dirX, dirZ, dirMag,
-                      outPos, outVel)) {
-      // Step offsets are relative to the current position, which may already
-      // include the horizontal speed correction above.
-      outPos[0] = outPos[0];
-      outPos[1] = preStep[1] + (outPos[1] - pos[1]);
+    if (applyStepPost(actor, pos, prev, velocity, control, hasDir, dirX,
+                      dirZ, dirMag, outPos, outVel)) {
       changed = true;
     }
   }
@@ -712,6 +951,7 @@ void baseTickDetour(void *actor) {
 }
 
 bool isMinecraftAddress(uintptr_t address) {
+  if (address < 0x1000) return false;
   Dl_info info{};
   if (dladdr(reinterpret_cast<void *>(address), &info) == 0) return true;
   return info.dli_fname == nullptr ||
@@ -951,6 +1191,9 @@ movementNativeSetContext(void *client, void *localPlayer, void *gameMode) {
   g_gameMode.store(gameMode, std::memory_order_release);
   if (previous != localPlayer) {
     g_prevValid = false;
+    g_lastDirValid = false;
+    g_stepNextLiftMs = 0.0f;
+    resetBlockFlyState();
   }
 }
 
@@ -1026,6 +1269,7 @@ JNI_MOVEMENT_PREFIX(nativeSetFlyEnabled)(JNIEnv *, jclass, jboolean enabled) {
   if (enabled == JNI_TRUE) {
     g_speedEnabled.store(false, std::memory_order_relaxed);
     g_blockFlyEnabled.store(false, std::memory_order_relaxed);
+    resetBlockFlyState();
   }
 }
 
@@ -1068,6 +1312,7 @@ JNI_MOVEMENT_PREFIX(nativeSetStepEnabled)(JNIEnv *, jclass, jboolean enabled) {
   g_stepEnabled.store(enabled == JNI_TRUE, std::memory_order_relaxed);
   g_stepBlockedTicks = 0;
   g_stepInputTicks = 0;
+  g_stepNextLiftMs = 0.0f;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -1087,6 +1332,7 @@ JNI_MOVEMENT_PREFIX(nativeSetBlockFlyEnabled)(JNIEnv *, jclass,
                                               jboolean enabled) {
   g_blockFlyEnabled.store(enabled == JNI_TRUE, std::memory_order_relaxed);
   g_prevValid = false;
+  resetBlockFlyState();
   if (enabled == JNI_TRUE) {
     g_flyEnabled.store(false, std::memory_order_relaxed);
     g_speedEnabled.store(false, std::memory_order_relaxed);
