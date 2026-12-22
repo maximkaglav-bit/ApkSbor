@@ -246,6 +246,13 @@ public class InbuiltOverlayManager {
             ensureToggleShortcut(ModIds.KILLAURA);
         }
 
+        // Restore persisted movement modules even when their shortcut button is
+        // hidden. Previously only visible shortcuts re-enabled native state.
+        restorePersistedInbuiltModState(manager, ModIds.SPEED);
+        restorePersistedInbuiltModState(manager, ModIds.FLY);
+        restorePersistedInbuiltModState(manager, ModIds.STEP);
+        restorePersistedInbuiltModState(manager, ModIds.BLOCK_FLY);
+
         if (manager.resolveInbuiltModEnabled(ModIds.CHICK_PET, false)) {
             handleModToggle(ModIds.CHICK_PET, true);
         }
@@ -399,18 +406,18 @@ public class InbuiltOverlayManager {
         modActiveStates.put(modId, enabled);
 
         if (enabled) {
-            if (wasEnabled) return;
             boolean existed = modOverlayMap.containsKey(modId);
             try {
-                showModOverlay(modId);
+                if (!existed) showModOverlay(modId);
             } catch (RuntimeException ignored) {
                 modActiveStates.put(modId, false);
                 return;
             }
-            if (existed) {
-                BaseOverlayButton controller = modOverlayMap.get(modId);
-                if (controller != null) controller.onModuleConfigEnabled();
-            }
+            // Always re-sync the controller. Previously an already-enabled
+            // module returned early, so a stale/disabled native state was never
+            // repaired when the user toggled it on again.
+            BaseOverlayButton controller = modOverlayMap.get(modId);
+            if (controller != null) controller.onModuleConfigEnabled();
             return;
         }
 

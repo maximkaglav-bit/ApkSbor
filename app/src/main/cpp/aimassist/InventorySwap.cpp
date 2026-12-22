@@ -146,6 +146,7 @@ struct SlotResult {
   bool present = false;
   int count = 0;
   int32_t netId = 0;
+  bool fromResponse = false;
 };
 
 struct PendingSwap {
@@ -1475,20 +1476,25 @@ bool spanValid(uintptr_t begin, uintptr_t end, size_t stride, size_t limit) {
 
 void releaseSessionLocked() {
   if (!g_session.open) return;
-  const bool acknowledged = g_session.acknowledged;
   void *sender = g_session.sender;
   const uintptr_t base = g_session.base;
+  const int64_t now = nowMs();
   g_session.open = false;
   g_session.acknowledged = false;
   g_session.closeAckPending = false;
-  g_session.lateUntil = acknowledged ? 0 : nowMs() + kLateWindowMs;
+  g_session.openContainer = 0;
+  g_session.hasOpenContainer = false;
+  // Keep standing guard briefly even after an acknowledged open. A delayed or
+  // duplicated ContainerOpen that reached the native handler opened the real
+  // inventory screen, cancelled sprinting and left the server window out of
+  // sync with the client after the swap. Keep sender/base so a late open in
+  // this window can be answered with another close.
+  g_session.lateUntil = now + kLateWindowMs;
   if (sender && base) {
-    const int64_t now = nowMs();
     g_closeReplies.push_back(now + kCloseReplyWindowMs);
     while (g_closeReplies.size() > 64) g_closeReplies.pop_front();
-    closeHiddenInventory(base, sender, g_session.openContainer);
-  } else {
-    g_session = InventorySession{};
+    // Hidden player-inventory windows always use container id 0.
+    closeHiddenInventory(base, sender, 0);
   }
 }
 
@@ -1647,7 +1653,7 @@ void applyResponseEntry(const unsigned char *entry, int64_t now) {
         valid = false;
         break;
       }
-      SlotResult value{true, item[2], 0};
+      SlotResult value{true, item[2], 0, true};
       std::memcpy(&value.netId, item + 4, sizeof(value.netId));
       const int name = containerHeader[0];
       const int index = item[1];
@@ -1735,36 +1741,40 @@ bool suppressIncomingResponse(void *packet) {
   const int64_t now = nowMs();
   const bool haveCurrent = g_pending.active && g_pending.submitted &&
                            g_pending.request != 0;
-  // Validate every entry before touching state so a mixed response (ours plus
-  // an unrelated request) is forwarded untouched instead of half-applied.
-  bool allOwned = true;
-  bool foundOwned = false;
+  // Validate every entry before touching packet state or inventory caches.
+  for (uintptr_t entry = begin; entry < end; entry += 0x30) {
+    unsigned char data[0x30]{};
+    if (!aimbot::mem::read(entry, data, sizeof(data))) return false;
+  }
+
+  // Remove our current/retired entries from a mixed response batch. The raw
+  // wire request is not owned by the native ItemStackNetManager, so letting
+  // even one of its responses through attaches it to a non-existent hidden
+  // screen and can lock the offhand slot. Unrelated responses stay intact and
+  // are forwarded to the native handler.
+  uintptr_t write = begin;
   for (uintptr_t entry = begin; entry < end; entry += 0x30) {
     unsigned char data[0x30]{};
     if (!aimbot::mem::read(entry, data, sizeof(data))) return false;
     const int32_t request = *reinterpret_cast<const int32_t *>(data + 0x10);
     const bool current = haveCurrent && request == g_pending.request;
     const bool retired = request != 0 && isRetired(request, now);
-    if (!current && !retired) {
+    if (current) applyResponseEntry(data, now);
+    if (current || retired) continue;
+    if (write != entry) {
+      if (!aimbot::mem::write(write, data, sizeof(data))) return false;
+    }
+    write += 0x30;
+  }
+  if (write == begin) return true; // all entries were ours; swallow packet
+  if (write != end) {
+    const uintptr_t packetBytes =
+        reinterpret_cast<uintptr_t>(static_cast<unsigned char *>(packet));
+    if (!aimbot::mem::write(packetBytes + 0x38, &write, sizeof(write))) {
       return false;
     }
-    foundOwned = true;
   }
-  if (!foundOwned || !allOwned) return false;
-
-  for (uintptr_t entry = begin; entry < end; entry += 0x30) {
-    unsigned char data[0x30]{};
-    if (!aimbot::mem::read(entry, data, sizeof(data))) return false;
-    const int32_t request = *reinterpret_cast<const int32_t *>(data + 0x10);
-    if (haveCurrent && request == g_pending.request) {
-      applyResponseEntry(data, now);
-    }
-  }
-  // The request is sent as a raw wire packet (not through the native
-  // ItemStackNetManager builder), so its response must not reach the native
-  // manager either. Delivering it made the manager attach the reply to a
-  // non-existent hidden screen and lock the offhand slot.
-  return true;
+  return false;
 }
 
 bool submitPendingRequestLocked() {
@@ -2216,81 +2226,77 @@ void finishPendingLocked(const char *reason) {
     secondRes.count = task.firstCount;
     secondRes.netId = task.firstNet;
   }
-  if (accepted && first && second) {
-    if (!task.packetOnly) {
-      // The native request builder may already have applied its local
-      // prediction, so accept both the untouched and the predicted layout.
-      const bool alreadySwapped =
-          sameStackContent(first, task.secondBefore.data()) &&
-          sameStackContent(second, task.firstBefore.data());
-      if (alreadySwapped) {
-        setServerStack(first, firstRes);
-        setServerStack(second, secondRes);
-      } else if (rawSwapStacks(first, second)) {
-        // Covers both the untouched case and a half-applied prediction. The
-        // server accepted the swap, so forcing the expected layout is the only
-        // way to keep the client from showing the item twice.
-        setServerStack(first, firstRes);
-        setServerStack(second, secondRes);
-      } else {
-        accepted = false;
-      }
+  if (!task.packetOnly && accepted && first && second) {
+    // The native request builder may already have applied its local
+    // prediction, so accept both the untouched and the predicted layout.
+    const bool alreadySwapped =
+        sameStackContent(first, task.secondBefore.data()) &&
+        sameStackContent(second, task.firstBefore.data());
+    if (alreadySwapped) {
+      setServerStack(first, firstRes);
+      setServerStack(second, secondRes);
+    } else if (rawSwapStacks(first, second)) {
+      // Covers both the untouched case and a half-applied prediction. The
+      // server accepted the swap, so forcing the expected layout is the only
+      // way to keep the client from showing the item twice.
+      setServerStack(first, firstRes);
+      setServerStack(second, secondRes);
     } else {
-      // Packet-only mode still has live stacks in most server worlds; reflect
-      // the accepted move so the client does not show a desync/dupe.
-      int32_t firstId = 0;
-      int32_t secondId = 0;
-      serverStackId(first, firstId);
-      serverStackId(second, secondId);
-      const bool already =
-          (firstRes.netId == 0 || firstId == firstRes.netId) &&
-          (secondRes.netId == 0 || secondId == secondRes.netId) &&
-          stackCount(first) == firstRes.count &&
-          stackCount(second) == secondRes.count;
-      if (already) {
-        setServerStack(first, firstRes);
-        setServerStack(second, secondRes);
-      } else if (rawSwapStacks(first, second)) {
-        setServerStack(first, firstRes);
-        setServerStack(second, secondRes);
-      }
+      accepted = false;
     }
   }
+  // Packet-only mode deliberately performs no local stack prediction. The
+  // native inventory update owns the resulting live stacks; editing them here
+  // made a later manual removal look reverted because our old snapshot/net id
+  // was written back over the user's action.
   if (!task.packetOnly && accepted && (!first || !second)) accepted = false;
   if (accepted) {
+    const bool reportedSlots =
+        task.firstResult.fromResponse && task.secondResult.fromResponse;
     diagLog(kTag,
-            "finish local first c=%d second c=%d (expected %d/%d net %d/%d)",
+            "finish local first c=%d second c=%d (expected %d/%d net %d/%d "
+            "reported=%d)",
             stackCount(first), stackCount(second), task.firstResult.count,
             task.secondResult.count, task.firstResult.netId,
-            task.secondResult.netId);
-    // Keep the packet snapshot in lockstep with the accepted move. Without
-    // this the next scan sees the item in its old slot again and swaps it a
-    // second time (the dupe the userscript explicitly works around).
-    const auto applySnapshot = [](ServerStack &entry, const SlotResult &result,
-                                  const ServerStack &meta) {
-      entry = meta;
-      entry.count = result.count;
-      entry.netId = result.netId;
-      entry.present = result.present && (result.count > 0 || result.netId > 0);
-    };
-    const bool validSlot = task.sourceSlot >= 0 &&
-                           task.sourceSlot < static_cast<int>(g_serverInv.size());
-    if (task.kind == Pending::On) {
-      const ServerStack moved = validSlot ? g_serverInv[task.sourceSlot]
-                                          : ServerStack{};
-      const ServerStack oldOff = g_serverOffhand;
-      applySnapshot(g_serverOffhand, secondRes, moved);
-      if (validSlot) {
-        applySnapshot(g_serverInv[task.sourceSlot], firstRes, oldOff);
+            task.secondResult.netId, reportedSlots ? 1 : 0);
+    // Keep the packet snapshot in lockstep with the accepted move only when
+    // the response actually reported both resulting slots. Synthesizing the
+    // destination net id from the pre-swap snapshot can poison later scans
+    // and writes. When slots are omitted, server InventoryContent/Slot
+    // updates refresh g_serverInv and g_serverOffhand instead.
+    if (!task.packetOnly || reportedSlots) {
+      const auto applySnapshot = [](ServerStack &entry,
+                                    const SlotResult &result,
+                                    const ServerStack &meta) {
+        entry = meta;
+        entry.count = result.count;
+        entry.netId = result.netId;
+        entry.present =
+            result.present && (result.count > 0 || result.netId > 0);
+      };
+      const bool validSlot =
+          task.sourceSlot >= 0 &&
+          task.sourceSlot < static_cast<int>(g_serverInv.size());
+      if (task.kind == Pending::On) {
+        const ServerStack moved = validSlot ? g_serverInv[task.sourceSlot]
+                                            : ServerStack{};
+        const ServerStack oldOff = g_serverOffhand;
+        applySnapshot(g_serverOffhand, secondRes, moved);
+        if (validSlot) {
+          applySnapshot(g_serverInv[task.sourceSlot], firstRes, oldOff);
+        }
+      } else {
+        const ServerStack moved = g_serverOffhand;
+        const ServerStack oldDst = validSlot ? g_serverInv[task.sourceSlot]
+                                             : ServerStack{};
+        applySnapshot(g_serverOffhand, firstRes, oldDst);
+        if (validSlot) {
+          applySnapshot(g_serverInv[task.sourceSlot], secondRes, moved);
+        }
       }
     } else {
-      const ServerStack moved = g_serverOffhand;
-      const ServerStack oldDst = validSlot ? g_serverInv[task.sourceSlot]
-                                           : ServerStack{};
-      applySnapshot(g_serverOffhand, firstRes, oldDst);
-      if (validSlot) {
-        applySnapshot(g_serverInv[task.sourceSlot], secondRes, moved);
-      }
+      diagLog(kTag,
+              "finish: response omitted slots; awaiting inventory content");
     }
   }
 
@@ -2336,7 +2342,9 @@ void advanceHiddenSession() {
     if (g_session.sender && g_session.base) {
       g_closeReplies.push_back(now + kCloseReplyWindowMs);
       while (g_closeReplies.size() > 64) g_closeReplies.pop_front();
-      closeHiddenInventory(g_session.base, g_session.sender, g_session.openContainer);
+      g_session.openContainer = 0;
+      g_session.hasOpenContainer = false;
+      closeHiddenInventory(g_session.base, g_session.sender, 0);
     }
   }
   if (!g_pending.active) {
@@ -2344,7 +2352,6 @@ void advanceHiddenSession() {
         (now - g_session.touched >= kIdleCloseMs ||
          g_session.player != ClientBridge::instance().getLocalPlayer())) {
       releaseSessionLocked();
-      g_session = InventorySession{};
     }
     return;
   }
@@ -2807,9 +2814,21 @@ void noteNativeOutgoing(void *packet) {
     if (action != kPlayerActionOpenInventory) return;
     {
       std::lock_guard<std::recursive_mutex> lock(g_mutex);
-      if (g_pending.active && g_session.open) {
-        diagLog(kTag, "ignoring open during owned swap");
-        return;
+      const bool owned =
+          g_session.open || g_session.closeAckPending ||
+          nowMs() < g_session.lateUntil || g_pending.active;
+      if (owned) {
+        // The user pressed the inventory key. Drop the hidden holder and any
+        // standing close guard so their own ContainerOpen is delivered to the
+        // native UI and is never mistaken for a delayed hidden open.
+        diagLog(kTag, "native open releases owned hidden state");
+        if (g_session.open) releaseSessionLocked();
+        if (g_pending.active) {
+          g_pending.cancelled = true;
+          g_pending.ownsScreen = false;
+          if (!g_pending.submitted) g_pending.response = 255;
+        }
+        g_session = InventorySession{};
       }
     }
     int64_t target = 0;

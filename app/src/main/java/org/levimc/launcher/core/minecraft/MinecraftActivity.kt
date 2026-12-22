@@ -245,7 +245,8 @@ class MinecraftActivity : MainActivity(), PojavControlsHost {
     }
 
     private fun startInbuiltModServices() {
-        InbuiltModManager.getInstance(this).resetAllToDefaults()
+        // Do not wipe persisted inbuilt-mod state on every activity start;
+        // showEnabledOverlays() restores the saved enabled modules instead.
         overlayManager = InbuiltOverlayManager(this)
         overlayManager?.showEnabledOverlays()
         org.levimc.launcher.core.mods.inbuilt.nativemod.AimAssistMod.initializeAsync(null)

@@ -146,6 +146,7 @@ void *g_blockFlyActor = nullptr;
 float g_blockFlySurfaceY = 0.0f;
 float g_blockFlyTargetY = 0.0f;
 int g_blockFlyCooldownTicks = 0;
+int g_blockFlyHopTicks = 0;
 
 std::atomic_bool g_debug{false};
 float g_flyGravityComp = 0.0784f;
@@ -163,7 +164,9 @@ bool g_clientHookInstalled = false;
 bool g_tickHookInstalled = false;
 bool g_baseTickHookInstalled = false;
 bool g_baseTickHookAttempted = false;
-bool g_packetHookInstalled = false;
+std::atomic_bool g_packetHookInstalled{false};
+std::atomic_bool g_packetBitsSeen{false};
+std::atomic<int64_t> g_packetBitsMs{0};
 uintptr_t g_normalTickAddress = 0;
 std::chrono::steady_clock::time_point g_lastInitAttempt{};
 std::atomic<uint64_t> g_tickCounter{0};
@@ -281,8 +284,19 @@ void forwardFromYaw(float yaw, float &x, float &z) {
 }
 
 bool packetInputActive() {
-  return g_packetHookInstalled &&
+  return g_packetHookInstalled.load(std::memory_order_acquire) &&
          g_packetInputActive.load(std::memory_order_relaxed);
+}
+
+bool packetBitsAvailable() {
+  if (!g_packetHookInstalled.load(std::memory_order_acquire) ||
+      !g_packetBitsSeen.load(std::memory_order_acquire)) {
+    return false;
+  }
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  return now - g_packetBitsMs.load(std::memory_order_acquire) < 500;
 }
 
 bool packetBit(int bit) {
@@ -381,9 +395,15 @@ bool standingOnGround(void *actor, const float pos[3],
   if (ecsOnGround) return true;
   if (std::fabs(velocity[1]) > 0.12f) return false;
   const int32_t bx = static_cast<int32_t>(std::floor(pos[0]));
-  const int32_t by = static_cast<int32_t>(std::floor(pos[1] - 0.08f));
   const int32_t bz = static_cast<int32_t>(std::floor(pos[2]));
-  return blockSolidAt(actor, bx, by, bz);
+  // Feet can sit a hair above the surface due to interpolation/collision
+  // resolution. Probe a short distance below instead of only 0.08 blocks.
+  const float drops[] = {0.08f, 0.20f, 0.35f};
+  for (float drop : drops) {
+    const int32_t by = static_cast<int32_t>(std::floor(pos[1] - drop));
+    if (blockSolidAt(actor, bx, by, bz)) return true;
+  }
+  return false;
 }
 
 // Resolves the horizontal movement direction in world space. Prefer the
@@ -408,8 +428,9 @@ bool resolveMoveDir(void *actor, const float *velocity, float &dirX,
   const float rad = yaw * kDegToRad;
   const float fwdX = -std::sin(rad);
   const float fwdZ = std::cos(rad);
-  const float rightX = std::cos(rad);
-  const float rightZ = std::sin(rad);
+  // Minecraft: +Z at yaw 0, so the right-hand vector is (-cos, -sin).
+  const float rightX = -std::cos(rad);
+  const float rightZ = -std::sin(rad);
   dirX = fwdX * forward + rightX * strafe;
   dirZ = fwdZ * forward + rightZ * strafe;
   const float len = horizontalLength(dirX, dirZ);
@@ -437,7 +458,7 @@ void localInputDir(void *actor, float &dirX, float &dirZ, float &magnitude) {
   float strafe = g_packetMoveX.load(std::memory_order_relaxed);
   float forward = g_packetMoveZ.load(std::memory_order_relaxed);
   float len = horizontalLength(strafe, forward);
-  if (!g_packetHookInstalled || len < 0.01f) {
+  if (!packetBitsAvailable() || len < 0.01f) {
     return;
   }
   magnitude = std::min(1.0f, len);
@@ -449,8 +470,9 @@ void localInputDir(void *actor, float &dirX, float &dirZ, float &magnitude) {
   const float rad = yaw * kDegToRad;
   const float fwdX = -std::sin(rad);
   const float fwdZ = std::cos(rad);
-  const float rightX = std::cos(rad);
-  const float rightZ = std::sin(rad);
+  // Minecraft: +Z at yaw 0, so the right-hand vector is (-cos, -sin).
+  const float rightX = -std::cos(rad);
+  const float rightZ = -std::sin(rad);
   dirX = fwdX * forward + rightX * strafe;
   dirZ = fwdZ * forward + rightZ * strafe;
   const float l = horizontalLength(dirX, dirZ);
@@ -473,17 +495,22 @@ struct PlayerControl {
 PlayerControl readControl(void *actor) {
   PlayerControl c{};
   gameecs::MoveInputState input{};
-  if (gameecs::readMoveInput(actor, input)) {
+  const bool haveEcs = gameecs::readMoveInput(actor, input);
+  if (packetBitsAvailable()) {
+    // PlayerAuthInputData is the authoritative input snapshot. Do not OR the
+    // ECS MoveInput bits into it: the ECS flag layout is not verified and a
+    // stale/false sneak bit there made Step bail out exactly while walking.
+    c.jumping = packetBit(kBitJumping) || packetBit(kBitJumpDown) ||
+                packetBit(kBitAscend) || packetBit(kBitNorthJump);
+    c.sneaking = packetBit(kBitSneaking) || packetBit(kBitSneakDown) ||
+                 packetBit(kBitDescend);
+    c.sprinting = haveEcs && input.sprinting;
+  } else if (haveEcs) {
+    // Fallback only when no auth-input packet has been captured yet. Sneak is
+    // deliberately ignored here so a bad ECS mapping cannot disable Step.
     c.jumping = input.jumping;
-    c.sneaking = input.sneaking;
+    c.sneaking = false;
     c.sprinting = input.sprinting;
-  }
-  if (g_packetHookInstalled) {
-    c.jumping = c.jumping || packetBit(kBitJumping) ||
-                packetBit(kBitJumpDown) || packetBit(kBitAscend) ||
-                packetBit(kBitNorthJump);
-    c.sneaking = c.sneaking || packetBit(kBitSneaking) ||
-                 packetBit(kBitSneakDown) || packetBit(kBitDescend);
   }
   c.onGround = gameecs::hasOnGround(actor);
   return c;
@@ -603,6 +630,7 @@ void resetBlockFlyState() {
   g_blockFlySurfaceY = 0.0f;
   g_blockFlyTargetY = 0.0f;
   g_blockFlyCooldownTicks = 0;
+  g_blockFlyHopTicks = 0;
 }
 
 bool applyBlockFlyPost(void *actor, const float pos[3], const float prev[3],
@@ -623,6 +651,7 @@ bool applyBlockFlyPost(void *actor, const float pos[3], const float prev[3],
     g_blockFlyTargetY = g_blockFlySurfaceY;
     g_blockFlyHopping = false;
     g_blockFlyCooldownTicks = 0;
+    g_blockFlyHopTicks = 0;
   }
   if (std::fabs(pos[0] - prev[0]) > 4.0f ||
       std::fabs(pos[1] - prev[1]) > 4.0f ||
@@ -631,6 +660,7 @@ bool applyBlockFlyPost(void *actor, const float pos[3], const float prev[3],
     g_blockFlyTargetY = g_blockFlySurfaceY;
     g_blockFlyHopping = false;
     g_blockFlyCooldownTicks = 0;
+    g_blockFlyHopTicks = 0;
   }
 
   const int delay = std::clamp(g_blockFlyDelay.load(std::memory_order_relaxed),
@@ -642,6 +672,7 @@ bool applyBlockFlyPost(void *actor, const float pos[3], const float prev[3],
   const int32_t columnZ = static_cast<int32_t>(std::floor(pos[2]));
 
   if (g_blockFlyHopping) {
+    ++g_blockFlyHopTicks;
     // Complete the jump only when the player actually reaches the next block
     // surface on the upward arc. The engine integrates the jump normally.
     if (pos[1] >= g_blockFlyTargetY - 0.001f) {
@@ -650,12 +681,25 @@ bool applyBlockFlyPost(void *actor, const float pos[3], const float prev[3],
       g_blockFlySurfaceY = g_blockFlyTargetY;
       g_blockFlyHopping = false;
       g_blockFlyCooldownTicks = delay;
+      g_blockFlyHopTicks = 0;
       changed = true;
     } else if (velocity[1] <= 0.0f) {
       // Ceiling/obstruction stopped the jump before the next block top.
       g_blockFlyHopping = false;
       g_blockFlyCooldownTicks = delay;
+      g_blockFlyHopTicks = 0;
       if (pos[1] <= g_blockFlySurfaceY) {
+        outPos[1] = g_blockFlySurfaceY;
+        outVel[1] = 0.0f;
+        changed = true;
+      }
+    } else if (g_blockFlyHopTicks > 12) {
+      // The engine swallowed the impulse (ground clamp / collision). Keep the
+      // phantom surface but stop the stuck hop so the next jump can retry.
+      g_blockFlyHopping = false;
+      g_blockFlyCooldownTicks = delay;
+      g_blockFlyHopTicks = 0;
+      if (pos[1] <= g_blockFlySurfaceY + 0.02f) {
         outPos[1] = g_blockFlySurfaceY;
         outVel[1] = 0.0f;
         changed = true;
@@ -670,7 +714,10 @@ bool applyBlockFlyPost(void *actor, const float pos[3], const float prev[3],
           !blockSolidAt(actor, columnX, targetFeetY + 1, columnZ)) {
         g_blockFlyTargetY = target;
         g_blockFlyHopping = true;
-        outPos[1] = std::max(pos[1], g_blockFlySurfaceY);
+        g_blockFlyHopTicks = 0;
+        // A tiny initial lift guarantees the engine does not clamp the jump
+        // velocity back to zero because the feet are still on the ground.
+        outPos[1] = std::max(pos[1], g_blockFlySurfaceY + 0.03f);
         outVel[1] = kBlockFlyJumpVelocity;
         changed = true;
       }
@@ -787,6 +834,9 @@ bool applyStepPost(void *actor, const float pos[3], const float prev[3],
     g_stepInputTicks = 0;
     return false;
   }
+  // Packet-backed sneak only. When the auth hook has not delivered a packet
+  // yet, control.sneaking is forced false so an unverified ECS bit cannot
+  // suppress Step forever.
   if (control.sneaking) {
     g_stepBlockedTicks = 0;
     g_stepInputTicks = 0;
@@ -825,7 +875,7 @@ bool applyStepPost(void *actor, const float pos[3], const float prev[3],
   if (hasDir && dirMag >= 0.05f) addCandidate(dirX, dirZ);
   addCandidate(velocity[0], velocity[2]);
   if (candidateCount == 0 && g_lastDirValid &&
-      now - g_lastDirMs <= 250.0) {
+      now - g_lastDirMs <= 600.0) {
     addCandidate(g_lastDirX, g_lastDirZ);
   }
 
@@ -886,8 +936,8 @@ void applyPostTick(void *actor) {
       hasDir = true;
     }
   }
-  if (!hasDir && g_lastDirValid && packetInputActive() &&
-      steadyMs() - g_lastDirMs <= 250.0) {
+  if (!hasDir && g_lastDirValid &&
+      steadyMs() - g_lastDirMs <= 600.0) {
     dirX = g_lastDirX;
     dirZ = g_lastDirZ;
     dirMag = 1.0f;
@@ -1141,9 +1191,15 @@ void capturePacketInput(void *packet) {
     if (safeRead(reinterpret_cast<uintptr_t>(packet) + kPacketInputData, &bits,
                  sizeof(bits))) {
       g_packetInputBits.store(bits, std::memory_order_relaxed);
+      g_packetBitsMs.store(
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count(),
+          std::memory_order_release);
+      g_packetBitsSeen.store(true, std::memory_order_release);
     }
     g_packetInputActive.store(magnitude > 0.02f, std::memory_order_relaxed);
-    g_packetHookInstalled = true;
+    g_packetHookInstalled.store(true, std::memory_order_release);
   }
 }
 
@@ -1155,7 +1211,7 @@ void *playerAuthInputWriteDetour(void *packet, void *a1, void *a2, void *a3) {
 }
 
 bool installPacketHook(uintptr_t gameBase) {
-  if (g_packetHookInstalled) return true;
+  if (g_packetHookInstalled.load(std::memory_order_acquire)) return true;
   if (gameBase == 0) return false;
   const uintptr_t address = gameBase + kPlayerAuthInputWriteOffset;
   static const unsigned char kPrologue[16] = {
@@ -1178,7 +1234,7 @@ bool installPacketHook(uintptr_t gameBase) {
     logWarning("Unable to hook PlayerAuthInput::write");
     return false;
   }
-  g_packetHookInstalled = true;
+  g_packetHookInstalled.store(true, std::memory_order_release);
   __android_log_print(ANDROID_LOG_INFO, kTag,
                       "PlayerAuthInput::write hooked at %p",
                       reinterpret_cast<void *>(address));
@@ -1292,6 +1348,8 @@ JNI_MOVEMENT_PREFIX(nativeSetSpeedEnabled)(JNIEnv *, jclass,
   g_prevValid = false;
   if (enabled == JNI_TRUE) {
     g_flyEnabled.store(false, std::memory_order_relaxed);
+    g_blockFlyEnabled.store(false, std::memory_order_relaxed);
+    resetBlockFlyState();
   }
 }
 
@@ -1334,6 +1392,7 @@ JNI_MOVEMENT_PREFIX(nativeSetFlyEnabled)(JNIEnv *, jclass, jboolean enabled) {
   if (enabled == JNI_TRUE) {
     g_speedEnabled.store(false, std::memory_order_relaxed);
     g_blockFlyEnabled.store(false, std::memory_order_relaxed);
+    g_stepEnabled.store(false, std::memory_order_relaxed);
     resetBlockFlyState();
   }
 }
@@ -1378,6 +1437,14 @@ JNI_MOVEMENT_PREFIX(nativeSetStepEnabled)(JNIEnv *, jclass, jboolean enabled) {
   g_stepBlockedTicks = 0;
   g_stepInputTicks = 0;
   g_stepNextLiftMs = 0.0f;
+  g_prevValid = false;
+  if (enabled == JNI_TRUE) {
+    // Step used to be silently gated behind Fly/BlockFly. Enabling Step now
+    // takes ownership of the movement post-tick instead of doing nothing.
+    g_flyEnabled.store(false, std::memory_order_relaxed);
+    g_blockFlyEnabled.store(false, std::memory_order_relaxed);
+    resetBlockFlyState();
+  }
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -1401,6 +1468,7 @@ JNI_MOVEMENT_PREFIX(nativeSetBlockFlyEnabled)(JNIEnv *, jclass,
   if (enabled == JNI_TRUE) {
     g_flyEnabled.store(false, std::memory_order_relaxed);
     g_speedEnabled.store(false, std::memory_order_relaxed);
+    g_stepEnabled.store(false, std::memory_order_relaxed);
   }
 }
 

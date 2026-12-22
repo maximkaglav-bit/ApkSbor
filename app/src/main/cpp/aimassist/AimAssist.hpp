@@ -408,6 +408,17 @@ private:
                           bool actorsAlreadyFilled = false);
   void stabilizeFastAimAngles(float dt);
   void updateFastAimStealth(const Settings &settings, float dt);
+  // Long-session human hand model for fast aim: multi-timescale OU wander,
+  // wandering aim placement, acquisition overshoot, slips, blinks, rests,
+  // slow gain/fatigue drift and mouse-count quantization.
+  void initFastAimHand(const Settings &settings, int64_t now,
+                       int64_t engageAtMs, float curYaw, float curPitch,
+                       float targetYaw, float targetPitch);
+  void updateFastAimHand(const Settings &settings, float dt, int64_t now,
+                         float &offYaw, float &offPitch);
+  // Per-session human profile: distributions (not only the seed) must differ
+  // between launches, otherwise long-run statistics become a fingerprint.
+  void resetSessionProfile();
   void updateTrigger(void *player, const Settings &settings,
                      const ViewAngles &view, const Vec3 &eye, float dt);
   void updateKillaura(void *player, const Settings &settings, float dt);
@@ -464,6 +475,9 @@ private:
                        const Settings &settings, float dt);
   float randomFloat(float lo, float hi);
   int randomInt(int lo, int hi);
+  float gaussRandom();
+  float drawReactionMs(float medianMs, float sigma, float minMs, float maxMs);
+  int drawAuthFireDelay();
 
   ClientBridge &m_bridge = ClientBridge::instance();
 
@@ -496,6 +510,30 @@ private:
   int64_t m_triggerLastSeenMs = 0;
   int64_t m_triggerJumpUntilMs = 0;
   int64_t m_lastSwitchMs = 0;
+  // v7 click rhythm / miss / hit-point history.
+  int m_clickBurstLeft = 0;
+  int64_t m_lastMissSkipAt = 0;
+  void *m_hitDepthActor = nullptr;
+  float m_hitDepthBias = 0.5f;
+  // v7 target switching hesitation.
+  void *m_hesitateActor = nullptr;
+  int64_t m_switchHesitateUntil = 0;
+  int64_t m_lockReevalAt = 0;
+  // v7 per-session humanization profile: the ranges below are themselves drawn
+  // once per enable so sessions differ in distribution, not just in RNG seed.
+  float m_sessErrorScale = 1.0f;
+  float m_sessSwayScale = 1.0f;
+  float m_sessSpeedScale = 1.0f;
+  float m_sessReactionScale = 1.0f;
+  float m_sessMissScale = 1.0f;
+  float m_sessPauseScale = 1.0f;
+  float m_sessBurstiness = 0.45f;
+  float m_sessCpsBias = 0.0f;
+  float m_sessSwitchScale = 1.0f;
+  float m_sessMouseStep = 0.085f;
+  float m_faWantFatigue = 1.0f;
+  float m_faFatigue = 1.0f;
+  int64_t m_faNextFatigueAt = 0;
   // Manual click coordination. A manual swing must not overlap a module
   // attack, and the aim controller must stop moving the camera for a short
   // window so the rotation the server already has stays the rotation of the
@@ -816,6 +854,8 @@ private:
   float m_kaOrbitFreqY = 0.4f;
   float m_kaOrbitFreqZ = 0.5f;
   float m_kaOrbitRadius = 0.04f;
+  Vec3 m_kaOrbitOffset{};
+  int64_t m_kaOrbitAtMs = 0;
   float m_kaMoveRotateDeg = 2.0f;
   int64_t m_kaCritWindowBaseMs = 480;
   int64_t m_kaCritWindowJitterMs = 140;
@@ -912,6 +952,35 @@ private:
   int64_t m_nextFastPauseMs = 0;
   int64_t m_fastPauseUntilMs = 0;
   bool m_fastPauseIsDrop = false;
+  // v7 fast-aim hand model state (all degrees / seconds).
+  float m_faBiasYaw = 0.0f;
+  float m_faBiasPitch = 0.0f;
+  float m_faWantBiasYaw = 0.0f;
+  float m_faWantBiasPitch = 0.0f;
+  float m_faBiasTau = 1.1f;
+  int64_t m_faNextBiasAt = 0;
+  float m_faWanderYaw = 0.0f, m_faWanderPitch = 0.0f;
+  float m_faPostureYaw = 0.0f, m_faPosturePitch = 0.0f;
+  float m_faJitYaw = 0.0f, m_faJitPitch = 0.0f;
+  float m_faWanderTau = 1.0f, m_faPostureTau = 7.0f, m_faJitTau = 0.15f;
+  float m_faWanderSigma = 0.22f, m_faPostureSigma = 0.35f,
+        m_faJitSigma = 0.025f;
+  float m_faSlipYaw = 0.0f, m_faSlipPitch = 0.0f;
+  int64_t m_faNextSlipAt = 0;
+  float m_faOverYaw = 0.0f, m_faOverPitch = 0.0f;
+  int64_t m_faOverUntil = 0;
+  float m_faOverTau = 0.16f;
+  float m_faGainMod = 1.0f, m_faWantGainMod = 1.0f;
+  int64_t m_faNextGainAt = 0;
+  int64_t m_faNextRetuneAt = 0;
+  float m_faDzEnter = 0.30f, m_faDzExit = 0.90f;
+  float m_faJerkTau = 0.020f;
+  float m_faMouseResidYaw = 0.0f, m_faMouseResidPitch = 0.0f;
+  int64_t m_faNextRestAt = 0, m_faRestUntil = 0;
+  bool m_faResting = false;
+  int64_t m_faNextBlinkAt = 0, m_faBlinkUntil = 0;
+  float m_faBlinkYaw = 0.0f, m_faBlinkPitch = 0.0f;
+  float m_faBlinkWantYaw = 0.0f, m_faBlinkWantPitch = 0.0f;
 
   // ---- Killaura v2: natural visible aim, click and crit model ----
   struct KaV2State {
@@ -940,6 +1009,11 @@ private:
     float tremorHz = 7.5f;
     float tremorAmpYaw = 0.10f;
     float tremorAmpPitch = 0.08f;
+    // v7: broadband hand tremor (velocity OU) instead of a pure sinusoid.
+    float tremorYaw = 0.0f;
+    float tremorPitch = 0.0f;
+    float tremorTauY = 0.75f;
+    float tremorTauP = 0.95f;
     bool aimPointValid = false;
     Vec3 aimPoint{};
     Vec3 prevAimPoint{};
@@ -993,7 +1067,7 @@ private:
   int m_currentSwitchDelayMs = 0;
 
   mutable Vec3 m_eye{};
-  std::minstd_rand m_rng{0x5EED1234u};
+  std::mt19937_64 m_rng;
   std::chrono::steady_clock::time_point m_lastDebug{};
 };
 

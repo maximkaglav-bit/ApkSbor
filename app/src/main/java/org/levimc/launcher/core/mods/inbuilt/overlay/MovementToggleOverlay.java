@@ -45,11 +45,19 @@ public abstract class MovementToggleOverlay extends BaseOverlayButton {
     @Override
     public void show(int startX, int startY) {
         InbuiltModManager manager = InbuiltModManager.getInstance(activity);
-        if (!isActive && manager.resolveInbuiltModEnabled(getModId(), false)) {
+        boolean persisted = manager.resolveInbuiltModEnabled(getModId(), false);
+        if (persisted && !isActive) {
             if (enableNative()) {
                 isActive = true;
                 applyNativeSettings(manager);
             }
+        } else if (!persisted && isActive) {
+            disableNative();
+            isActive = false;
+            updateButtonState(false);
+        } else if (isActive) {
+            // Re-sync native settings even if the overlay already existed.
+            applyNativeSettings(manager);
         }
         super.show(startX, startY);
     }
@@ -57,8 +65,8 @@ public abstract class MovementToggleOverlay extends BaseOverlayButton {
     @Override
     protected void onButtonClick() {
         boolean nextState = !isActive;
+        InbuiltModManager manager = InbuiltModManager.getInstance(activity);
         if (nextState) {
-            InbuiltModManager manager = InbuiltModManager.getInstance(activity);
             if (!enableNative()) {
                 Toast.makeText(activity, getUnavailableMessage(), Toast.LENGTH_SHORT)
                         .show();
@@ -70,6 +78,10 @@ public abstract class MovementToggleOverlay extends BaseOverlayButton {
             disableNative();
         }
         isActive = nextState;
+        // Keep persisted state in sync with overlay-driven toggles; previously
+        // the button changed only the native flag and the menu/persistence
+        // disagreed with what was actually running.
+        manager.setInbuiltModEnabled(getModId(), nextState);
         updateButtonState(isActive);
     }
 

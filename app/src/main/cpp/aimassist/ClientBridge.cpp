@@ -14,6 +14,7 @@
 #include <cstring>
 #include <cstdio>
 #include <dlfcn.h>
+#include <link.h>
 #include <mutex>
 #include <pthread.h>
 #include <type_traits>
@@ -73,6 +74,40 @@ MovementPacketFn g_movementAuthInput = nullptr;
 MovementTickFn g_movementPreTick = nullptr;
 MovementTickFn g_movementPostTick = nullptr;
 
+struct SpeedmodSymbolQuery {
+  const char *name;
+  void *symbol;
+};
+
+void *lookupSpeedmodSymbol(const char *name) {
+  void *symbol = dlsym(RTLD_DEFAULT, name);
+  if (symbol) return symbol;
+  void *handle = dlopen("libspeedmod.so", RTLD_NOW | RTLD_NOLOAD);
+  if (!handle) handle = dlopen("libspeedmod.so", RTLD_NOW);
+  if (handle) {
+    symbol = dlsym(handle, name);
+    if (symbol) return symbol;
+  }
+  // Linker namespaces on Android can hide the library from a plain dlopen.
+  // Resolve it from the loaded object's full path as a last resort.
+  SpeedmodSymbolQuery query{name, nullptr};
+  dl_iterate_phdr(
+      [](dl_phdr_info *info, size_t, void *data) -> int {
+        auto *q = static_cast<SpeedmodSymbolQuery *>(data);
+        if (!info || !info->dlpi_name ||
+            !strstr(info->dlpi_name, "libspeedmod.so")) {
+          return 0;
+        }
+        void *h = dlopen(info->dlpi_name, RTLD_NOW | RTLD_NOLOAD);
+        if (!h) h = dlopen(info->dlpi_name, RTLD_NOW);
+        if (!h) return 0;
+        q->symbol = dlsym(h, q->name);
+        return q->symbol ? 1 : 0;
+      },
+      &query);
+  return query.symbol;
+}
+
 void resolveMovementCallbacks() {
   if (g_movementSetContext && g_movementAuthInput && g_movementPreTick &&
       g_movementPostTick) {
@@ -85,24 +120,21 @@ void resolveMovementCallbacks() {
   int64_t previous = lastAttemptMs.load(std::memory_order_relaxed);
   if (now - previous < 1000) return;
   if (!lastAttemptMs.compare_exchange_strong(previous, now)) return;
-  void *handle = dlopen("libspeedmod.so", RTLD_NOW | RTLD_NOLOAD);
-  if (!handle) handle = dlopen("libspeedmod.so", RTLD_NOW);
-  if (!handle) return;
   if (!g_movementSetContext) {
     g_movementSetContext = reinterpret_cast<MovementSetContextFn>(
-        dlsym(handle, "movementNativeSetContext"));
+        lookupSpeedmodSymbol("movementNativeSetContext"));
   }
   if (!g_movementAuthInput) {
     g_movementAuthInput = reinterpret_cast<MovementPacketFn>(
-        dlsym(handle, "movementNativeAuthInput"));
+        lookupSpeedmodSymbol("movementNativeAuthInput"));
   }
   if (!g_movementPreTick) {
     g_movementPreTick = reinterpret_cast<MovementTickFn>(
-        dlsym(handle, "movementNativePreTick"));
+        lookupSpeedmodSymbol("movementNativePreTick"));
   }
   if (!g_movementPostTick) {
     g_movementPostTick = reinterpret_cast<MovementTickFn>(
-        dlsym(handle, "movementNativePostTick"));
+        lookupSpeedmodSymbol("movementNativePostTick"));
   }
 }
 
