@@ -78,6 +78,13 @@ void resolveMovementCallbacks() {
       g_movementPostTick) {
     return;
   }
+  static std::atomic<int64_t> lastAttemptMs{0};
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  int64_t previous = lastAttemptMs.load(std::memory_order_relaxed);
+  if (now - previous < 1000) return;
+  if (!lastAttemptMs.compare_exchange_strong(previous, now)) return;
   void *handle = dlopen("libspeedmod.so", RTLD_NOW | RTLD_NOLOAD);
   if (!handle) handle = dlopen("libspeedmod.so", RTLD_NOW);
   if (!handle) return;
@@ -122,6 +129,9 @@ std::atomic<uintptr_t> g_controlLayout{0};
 std::atomic<bool> g_ctlScanStarted{false};
 std::atomic<bool> g_initialized{false};
 std::atomic<bool> g_hooksInstalled{false};
+std::atomic<bool> g_movementHooksInstalled{false};
+std::atomic<bool> g_authInputHookInstalled{false};
+std::atomic<bool> g_aimReady{false};
 std::mutex g_initMutex;
 
 std::chrono::steady_clock::time_point g_lastFrame{};
@@ -146,13 +156,14 @@ void *playerAuthInputWriteDetour(void *packet, void *a1, void *a2, void *a3) {
     resolveMovementCallbacks();
     if (g_movementAuthInput) g_movementAuthInput(packet);
   }
+  const bool aimReady = g_aimReady.load(std::memory_order_acquire);
   // Killaura owns the whole packet when active: exact script spoof + attack.
   const bool killauraHandled =
-      packet && AimAssist::instance().handleKillauraPacket(packet);
+      aimReady && packet && AimAssist::instance().handleKillauraPacket(packet);
   const bool silentRaw = g_silentAimActive.load(std::memory_order_relaxed);
   const int64_t silentSetAt = g_silentAimSetMs.load(std::memory_order_relaxed);
   const bool silentFresh =
-      silentRaw && steadyMsNow() - silentSetAt <= 250;
+      aimReady && silentRaw && steadyMsNow() - silentSetAt <= 250;
   if (!killauraHandled && packet && silentFresh) {
     // Silent aim: write the aim rotation into the outgoing packet only. The
     // local camera/actor rotation is untouched, so the user sees nothing, but
@@ -216,7 +227,8 @@ void *playerAuthInputWriteDetour(void *packet, void *a1, void *a2, void *a3) {
       g_silentAimWriteMs.store(steadyMsNow(), std::memory_order_relaxed);
     }
   }
-  if (!killauraHandled && packet && combatstate::sprintSuppressed()) {
+  if (aimReady && !killauraHandled && packet &&
+      combatstate::sprintSuppressed()) {
     auto *bits = reinterpret_cast<uint64_t *>(
         static_cast<char *>(packet) + offsets::kPlayerAuthInputInputData);
     auto clearBit = [bits](int bit) {
@@ -1264,13 +1276,17 @@ void *clientUpdateDetour(void *client, bool value, bool second) {
                     static_cast<unsigned long long>(updateCall), client,
                     reinterpret_cast<void *>(g_clientUpdateOriginal));
   }
+  resolveMovementCallbacks();
+  if (client) {
+    g_clientInstance.store(client, std::memory_order_release);
+  }
 
   void *result = g_clientUpdateOriginal
                      ? g_clientUpdateOriginal(client, value, second)
                      : nullptr;
 
   if (client) {
-    g_clientInstance.store(client, std::memory_order_relaxed);
+    g_clientInstance.store(client, std::memory_order_release);
     if (g_getLocalPlayer) {
       void *localPlayer = g_getLocalPlayer(client);
       g_localPlayer.store(isLiveActor(localPlayer) ? localPlayer : nullptr,
@@ -1286,8 +1302,10 @@ void *clientUpdateDetour(void *client, bool value, bool second) {
     // фоне, из-за чего Android вешал ANR при старте, и относился к способу
     // «нажимать кнопку», который не используется.
     // ClientInstance::update вызывается в кадровом цикле.
-    InventorySwap::instance().update();
-    AimAssist::instance().onRender(frameDelta());
+    if (g_aimReady.load(std::memory_order_acquire)) {
+      InventorySwap::instance().update();
+      AimAssist::instance().onRender(frameDelta());
+    }
   } else {
     g_clientInstance.store(nullptr, std::memory_order_release);
     g_localPlayer.store(nullptr, std::memory_order_release);
@@ -1488,27 +1506,51 @@ void applySwingStyle(void *actor) {
 }
 
 void normalTickDetour(void *actor) {
+  static std::atomic<int64_t> lastLocalResolveMs{0};
+  if (actor && g_localPlayer.load(std::memory_order_relaxed) == nullptr) {
+    const int64_t now = steadyMsNow();
+    int64_t previous = lastLocalResolveMs.load(std::memory_order_relaxed);
+    if (now - previous >= 250 &&
+        lastLocalResolveMs.compare_exchange_strong(previous, now)) {
+      void *client = g_clientInstance.load(std::memory_order_acquire);
+      if (client && g_getLocalPlayer) {
+        void *candidate = g_getLocalPlayer(client);
+        if (candidate == actor && isLiveActor(actor)) {
+          g_localPlayer.store(actor, std::memory_order_release);
+        }
+      }
+    }
+  }
   const bool isLocal =
       actor && actor == g_localPlayer.load(std::memory_order_relaxed);
+  const bool aimReady = g_aimReady.load(std::memory_order_acquire);
   // Commit the Killaura aim before travel/collision, like ProtoHax's
   // rotationScheduler commit at the end of input_tick. The camera angle is
   // restored right after normalTick, so the player's view does not move.
   if (isLocal) {
     resolveMovementCallbacks();
+    if (g_movementSetContext) {
+      g_movementSetContext(
+          g_clientInstance.load(std::memory_order_relaxed), actor,
+          reinterpret_cast<void *>(g_gameModeDirect.load(
+              std::memory_order_relaxed)));
+    }
     if (g_movementPreTick) g_movementPreTick(actor);
-    AimAssist::instance().prepareKillauraTick(actor);
+    if (aimReady) AimAssist::instance().prepareKillauraTick(actor);
   }
   if (g_normalTickOriginal) {
     g_normalTickOriginal(actor);
   }
   if (isLocal) {
     if (g_movementPostTick) g_movementPostTick(actor);
-    // Killaura20 calls interactEntity from the player_auth_input handler,
-    // while the scheduler rotation is still committed. Our queued hit must
-    // therefore run before finishKillauraTick restores the camera, otherwise
-    // GameMode::attack serialises the real (looking-away) rotation.
-    AimAssist::instance().processKillauraAttack();
-    AimAssist::instance().finishKillauraTick(actor);
+    if (aimReady) {
+      // Killaura20 calls interactEntity from the player_auth_input handler,
+      // while the scheduler rotation is still committed. Our queued hit must
+      // therefore run before finishKillauraTick restores the camera, otherwise
+      // GameMode::attack serialises the real (looking-away) rotation.
+      AimAssist::instance().processKillauraAttack();
+      AimAssist::instance().finishKillauraTick(actor);
+    }
   }
   static uint64_t s_tickCalls = 0;
   const uint64_t tickCall = ++s_tickCalls;
@@ -1519,13 +1561,43 @@ void normalTickDetour(void *actor) {
   }
   // Тик локального игрока — 20 Гц. Сетевую синхронизацию делаем только здесь.
   if (isLocal) {
-    applySwingStyle(actor);
+    if (aimReady) applySwingStyle(actor);
     g_tickCount.fetch_add(1, std::memory_order_relaxed);
-    if (aimbot::diagLogActive()) {
-      verifySwingTick(actor);
+    if (aimReady) {
+      if (aimbot::diagLogActive()) {
+        verifySwingTick(actor);
+      }
+      AimAssist::instance().onTick();
     }
-    AimAssist::instance().onTick();
   }
+}
+
+bool ensureAuthInputHook() {
+  if (g_authInputHookInstalled.load(std::memory_order_acquire)) return true;
+  const MapsInfo maps = readMaps();
+  if (maps.libStart == 0) return false;
+  const uintptr_t authWrite =
+      maps.libStart + offsets::kPlayerAuthInputWriteFileOffset;
+  // 1.26.60.4 arm64: stp x29,x30; stp x28,?; stp x22,x21; stp x20,x19.
+  static const unsigned char kPrologue[16] = {
+      0xfd, 0x7b, 0xbc, 0xa9, 0xfc, 0x5f, 0x01, 0xa9,
+      0xf6, 0x57, 0x02, 0xa9, 0xf4, 0x4f, 0x03, 0xa9};
+  if (std::memcmp(reinterpret_cast<const void *>(authWrite), kPrologue,
+                  sizeof(kPrologue)) != 0) {
+    aimbot::diagLog(kTag, "auth input prologue mismatch @0x%zx", authWrite);
+    return false;
+  }
+  if (pl::memory::hook(
+          reinterpret_cast<pl::memory::FuncPtr>(authWrite),
+          reinterpret_cast<pl::memory::FuncPtr>(&playerAuthInputWriteDetour),
+          reinterpret_cast<pl::memory::FuncPtr *>(
+              &g_playerAuthWriteOriginal)) != 0) {
+    aimbot::diagLog(kTag, "auth input hook failed @0x%zx", authWrite);
+    return false;
+  }
+  g_authInputHookInstalled.store(true, std::memory_order_release);
+  aimbot::diagLog(kTag, "auth input hooked @0x%zx", authWrite);
+  return true;
 }
 
 } // namespace
@@ -1572,6 +1644,39 @@ bool ClientBridge::initialize() {
     return address != 0 && mem::isGameAddress(
                                    reinterpret_cast<const void *>(address));
   };
+  if (validGameFn(getLocalPlayer)) {
+    g_getLocalPlayer = reinterpret_cast<GetLocalPlayerFn>(getLocalPlayer);
+  }
+
+  // Movement is useful even if one of the aim-only signatures fails on a
+  // game revision. Install the movement-critical hooks as soon as their three
+  // signatures resolve, and let the full aim path attach later.
+  const bool movementCoreReady =
+      validGameFn(normalTick) && validGameFn(clientUpdate) &&
+      validGameFn(getLocalPlayer);
+  if (movementCoreReady) {
+    if (!g_movementHooksInstalled.load(std::memory_order_acquire)) {
+      if (pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(normalTick),
+                           reinterpret_cast<pl::memory::FuncPtr>(
+                               &normalTickDetour),
+                           reinterpret_cast<pl::memory::FuncPtr *>(
+                               &g_normalTickOriginal)) != 0) {
+        aimbot::diagLog(kTag, "normalTick hook failed");
+        return false;
+      }
+      if (pl::memory::hook(
+              reinterpret_cast<pl::memory::FuncPtr>(clientUpdate),
+              reinterpret_cast<pl::memory::FuncPtr>(&clientUpdateDetour),
+              reinterpret_cast<pl::memory::FuncPtr *>(
+                  &g_clientUpdateOriginal)) != 0) {
+        aimbot::diagLog(kTag, "ClientInstance::update hook failed");
+        return false;
+      }
+      g_movementHooksInstalled.store(true, std::memory_order_release);
+    }
+    ensureAuthInputHook();
+  }
+
   if (!validGameFn(normalTick) || !validGameFn(clientUpdate) ||
       !validGameFn(getLocalPlayer) || !validGameFn(applyTurnDelta) ||
       !validGameFn(fetchNearbyActors) || !validGameFn(actorIsPlayer)) {
@@ -1600,22 +1705,24 @@ bool ClientBridge::initialize() {
                   reinterpret_cast<void *>(probe));
 
   if (!g_hooksInstalled.load(std::memory_order_acquire)) {
-    if (pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(normalTick),
-                         reinterpret_cast<pl::memory::FuncPtr>(&normalTickDetour),
-                         reinterpret_cast<pl::memory::FuncPtr *>(
-                             &g_normalTickOriginal)) != 0) {
-      aimbot::diagLog(kTag,
-                          "normalTick hook failed");
-      return false;
-    }
-    if (pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(clientUpdate),
-                         reinterpret_cast<pl::memory::FuncPtr>(
-                             &clientUpdateDetour),
-                         reinterpret_cast<pl::memory::FuncPtr *>(
-                             &g_clientUpdateOriginal)) != 0) {
-      aimbot::diagLog(kTag,
-                          "ClientInstance::update hook failed");
-      return false;
+    if (!g_movementHooksInstalled.load(std::memory_order_acquire)) {
+      if (pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(normalTick),
+                           reinterpret_cast<pl::memory::FuncPtr>(
+                               &normalTickDetour),
+                           reinterpret_cast<pl::memory::FuncPtr *>(
+                               &g_normalTickOriginal)) != 0) {
+        aimbot::diagLog(kTag, "normalTick hook failed");
+        return false;
+      }
+      if (pl::memory::hook(
+              reinterpret_cast<pl::memory::FuncPtr>(clientUpdate),
+              reinterpret_cast<pl::memory::FuncPtr>(&clientUpdateDetour),
+              reinterpret_cast<pl::memory::FuncPtr *>(
+                  &g_clientUpdateOriginal)) != 0) {
+        aimbot::diagLog(kTag, "ClientInstance::update hook failed");
+        return false;
+      }
+      g_movementHooksInstalled.store(true, std::memory_order_release);
     }
     // Хук обработчика атак: надёжно достаёт настоящий GameMode (attackListDetour).
     const MapsInfo maps = readMaps();
@@ -1642,33 +1749,7 @@ bool ClientBridge::initialize() {
     } else {
       aimbot::diagLog(kTag, "attack list hook: maps libStart=0");
     }
-    // TriggerBot critical window: strip sprint bits from PlayerAuthInput
-    // right before serialisation. Prologue-verified so a version bump simply
-    // disables the feature instead of hijacking a different function.
-    if (maps.libStart != 0) {
-      const uintptr_t authWrite =
-          maps.libStart + offsets::kPlayerAuthInputWriteFileOffset;
-      // 1.26.60.4 arm64: stp x29,x30; stp x28,?; stp x22,x21; stp x20,x19.
-      static const unsigned char kPrologue[16] = {
-          0xfd, 0x7b, 0xbc, 0xa9, 0xfc, 0x5f, 0x01, 0xa9,
-          0xf6, 0x57, 0x02, 0xa9, 0xf4, 0x4f, 0x03, 0xa9};
-      if (std::memcmp(reinterpret_cast<const void *>(authWrite), kPrologue,
-                      sizeof(kPrologue)) == 0) {
-        if (pl::memory::hook(
-                reinterpret_cast<pl::memory::FuncPtr>(authWrite),
-                reinterpret_cast<pl::memory::FuncPtr>(
-                    &playerAuthInputWriteDetour),
-                reinterpret_cast<pl::memory::FuncPtr *>(
-                    &g_playerAuthWriteOriginal)) != 0) {
-          aimbot::diagLog(kTag, "auth input hook failed @0x%zx", authWrite);
-        } else {
-          aimbot::diagLog(kTag, "auth input hooked @0x%zx", authWrite);
-        }
-      } else {
-        aimbot::diagLog(kTag,
-                        "auth input prologue mismatch @0x%zx", authWrite);
-      }
-    }
+    ensureAuthInputHook();
     // Хук реализации удара 0x1009cba4: ловит настоящий GameMode на любом
     // ударе (в т.ч. обычном ударе игрока), не полагаясь на 0xce2c78c.
     if (maps.libStart != 0) {
@@ -1693,6 +1774,7 @@ bool ClientBridge::initialize() {
     g_hooksInstalled.store(true, std::memory_order_release);
   }
 
+  g_aimReady.store(true, std::memory_order_release);
   g_initialized.store(true, std::memory_order_release);
   aimbot::diagLog(kTag,
                       "bridge initialized: tick=%p update=%p delta=%p",
@@ -1704,6 +1786,7 @@ bool ClientBridge::initialize() {
 
 void ClientBridge::shutdown() {
   g_initialized.store(false, std::memory_order_release);
+  g_aimReady.store(false, std::memory_order_release);
   g_localPlayer.store(nullptr, std::memory_order_release);
   g_clientInstance.store(nullptr, std::memory_order_release);
 }

@@ -411,6 +411,14 @@ private:
   void updateTrigger(void *player, const Settings &settings,
                      const ViewAngles &view, const Vec3 &eye, float dt);
   void updateKillaura(void *player, const Settings &settings, float dt);
+  // Commit bookkeeping for the real PlayerAuthInput rotation. Called from the
+  // packet-write hook for every mode, not only killaura.
+  void recordAuthCommit(float yaw, float pitch, bool synthetic);
+  // Manual click coordination: the local player's swing state is the only
+  // attack signal available without touching ClientBridge.
+  bool readLocalSwing(bool &active, int32_t &ticks) const;
+  void updateManualAttackState(void *player, int64_t now);
+  bool manualAttackHold(int64_t now) const;
   bool kaV2TargetValid(void *actor, const Vec3 &eye,
                        const Settings &settings, Aabb *outBox) const;
   void kaUpdateCritState(void *player, const Settings &settings, int64_t now);
@@ -488,6 +496,18 @@ private:
   int64_t m_triggerLastSeenMs = 0;
   int64_t m_triggerJumpUntilMs = 0;
   int64_t m_lastSwitchMs = 0;
+  // Manual click coordination. A manual swing must not overlap a module
+  // attack, and the aim controller must stop moving the camera for a short
+  // window so the rotation the server already has stays the rotation of the
+  // hit (no "attack while turning" and no duplicate transaction).
+  bool m_swingWasActive = false;
+  int32_t m_swingLastTicks = 0;
+  int64_t m_lastModuleAttackMs = 0;
+  int64_t m_manualAttackMs = 0;
+  int64_t m_manualHoldUntilMs = 0;
+  // Per-attack micro-delay after the auth-input commit so hits do not always
+  // land on the first frame following a packet.
+  int m_authFireDelayMs = 0;
 
   bool m_hasLocal = false;
 
@@ -729,6 +749,11 @@ private:
   std::atomic<float> m_kaPrevSentYaw{0.0f};
   std::atomic<float> m_kaPrevSentPitch{0.0f};
   std::atomic<int64_t> m_kaPrevSentAt{0};
+  // Monotonic id of the last rotation actually written into an outgoing
+  // PlayerAuthInput. Unlike m_networkYaw (a locally computed copy), this
+  // proves the server has the rotation an attack is built on.
+  std::atomic<uint64_t> m_authCommitSeq{0};
+  std::atomic<bool> m_authCommitSynthetic{false};
   // ---- Human PvP behavior layer ----
   float m_humEnergy = 1.0f;
   float m_humWarmup = 0.0f;

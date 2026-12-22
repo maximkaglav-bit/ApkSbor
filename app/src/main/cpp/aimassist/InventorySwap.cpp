@@ -126,6 +126,7 @@ constexpr uintptr_t kLoopbackSendToServer = 0xcc89550;
 constexpr uintptr_t kRequestDataVtable = 0x13d21B78;
 constexpr uintptr_t kItemStackRequestCtor = 0xC644DF0;
 constexpr size_t kItemStackRequestSize = 0x50;
+constexpr size_t kPacketSwapActionSize = 0x68;
 constexpr uintptr_t kItemStackItem = 0x08;
 constexpr uintptr_t kItemStackAux = 0x20;
 constexpr uintptr_t kItemStackCount = 0x22;
@@ -317,9 +318,11 @@ void inventoryRequestSlot(int slot, uint8_t &container, uint8_t &requestSlot) {
 // userscript sends a combined index but ProtoHax translates it to the same
 // two containers before serializing.
 void combinedSlotInfo(int slot, uint8_t &container, uint8_t &requestSlot) {
-  container = slot < 9 ? kContainerHotbar : kContainerInventory;
-  // The direct ItemStackRequest path (and the userscript) sends the combined
-  // player-inventory index, not the container-relative one.
+  // A CombinedHotbarAndInventory slot carries the full 0..35 player index.
+  // Splitting it into containers 28/29 requires subtracting 9 for the main
+  // inventory, so sending the combined index with those containers selected
+  // the wrong slot (and got rejected for slots >= 9).
+  container = 12;
   requestSlot = static_cast<uint8_t>(slot);
 }
 
@@ -1902,10 +1905,8 @@ bool submitPendingRequestLocked() {
             task.request);
     return false;
   }
-  const uintptr_t makeSwap = g_session.base + kMakeSwapAction;
   const uintptr_t dataVtable = g_session.base + kRequestDataVtable;
-  if (!aimbot::mem::isGameAddress(reinterpret_cast<void *>(makeSwap)) ||
-      !aimbot::mem::isGameAddress(reinterpret_cast<void *>(dataVtable)) ||
+  if (!aimbot::mem::isGameAddress(reinterpret_cast<void *>(dataVtable)) ||
       !aimbot::mem::isGameAddress(reinterpret_cast<void *>(
           g_session.base + kItemStackRequestCtor))) {
     diagLog(kTag, "submit: request symbols outside libminecraftpe");
@@ -1913,47 +1914,35 @@ bool submitPendingRequestLocked() {
   }
 
   auto *data = static_cast<unsigned char *>(std::malloc(0x48));
-  auto *actionPtrs = static_cast<unsigned char *>(std::malloc(sizeof(void *)));
-  if (!data || !actionPtrs) {
+  auto *actionCore =
+      static_cast<unsigned char *>(std::malloc(kPacketSwapActionSize));
+  if (!data || !actionCore) {
     std::free(data);
-    std::free(actionPtrs);
+    std::free(actionCore);
     diagLog(kTag, "submit: request buffer allocation failed");
     return false;
   }
   std::memset(data, 0, 0x48);
-  std::memset(actionPtrs, 0, sizeof(void *));
+  std::memset(actionCore, 0, kPacketSwapActionSize);
 
-  void *action = nullptr;
-  reinterpret_cast<MakeSwapActionFn>(makeSwap)(&action, &src, &dst);
-  if (!action) {
-    std::free(data);
-    std::free(actionPtrs);
-    diagLog(kTag, "submit: action allocation failed");
-    return false;
-  }
-  uintptr_t actionVtable = 0;
-  if (!readPointer(reinterpret_cast<uintptr_t>(action), actionVtable) ||
-      !aimbot::mem::isGameAddress(reinterpret_cast<void *>(actionVtable))) {
-    std::free(data);
-    std::free(actionPtrs);
-    diagLog(kTag, "submit: invalid swap action=%p vtable=%p", action,
-            reinterpret_cast<void *>(actionVtable));
-    return false;
-  }
+  // The packet data element is the wire representation, not the intermediate
+  // MakeSwapAction object. Native flush converts each action into a 0x68-byte
+  // variant element: +0x08 source slot, +0x30 destination slot, +0x60 tag 2.
+  std::memcpy(actionCore + 0x08, &src, sizeof(src));
+  std::memcpy(actionCore + 0x30, &dst, sizeof(dst));
+  *reinterpret_cast<int32_t *>(actionCore + 0x60) = 2;
 
-  // Native ItemStackRequestData layout (verified against the native builder):
-  // vptr +0x00, request id +0x08, -1 +0x28, vector<Action*> at +0x30..+0x40.
-  // The vector element is the action pointer itself, so +0x30 points to an
-  // 8-byte slot holding the action. The action already carries its own type
-  // tag and net ids from MakeSwapAction; do not overwrite action[0x58].
+  // Wire ItemStackRequestData (0x48 bytes): vptr +0x00, request id +0x08,
+  // vector<action variant> at +0x10, vector<string> at +0x28 (empty here),
+  // and -1 at +0x40. The old intermediate layout (+0x28 action vector) was
+  // being read by the serializer as a malformed string vector.
   std::memcpy(data, &dataVtable, sizeof(dataVtable));
   *reinterpret_cast<int32_t *>(data + 0x08) = task.request;
-  *reinterpret_cast<int32_t *>(data + 0x28) = -1;
-  std::memcpy(actionPtrs, &action, sizeof(action));
-  auto *ptrEnd = actionPtrs + sizeof(void *);
-  std::memcpy(data + 0x30, &actionPtrs, sizeof(actionPtrs));
-  std::memcpy(data + 0x38, &ptrEnd, sizeof(ptrEnd));
-  std::memcpy(data + 0x40, &ptrEnd, sizeof(ptrEnd));
+  auto *actionEnd = actionCore + kPacketSwapActionSize;
+  std::memcpy(data + 0x10, &actionCore, sizeof(actionCore));
+  std::memcpy(data + 0x18, &actionEnd, sizeof(actionEnd));
+  std::memcpy(data + 0x20, &actionEnd, sizeof(actionEnd));
+  *reinterpret_cast<int32_t *>(data + 0x40) = -1;
 
   void *packet = createRawPacket(g_session.base, kItemStackRequestCtor,
                                  kItemStackRequestSize);
@@ -1975,22 +1964,27 @@ bool submitPendingRequestLocked() {
   std::memcpy(bytes + 0x40, &payloadEnd, sizeof(payloadEnd));
   *reinterpret_cast<int32_t *>(bytes + 0x48) = 5;
 
+  // Mark the request in flight before sending. A local/loopback server can
+  // answer inside sendToServer, and an unclaimed ItemStackResponse would then
+  // be forwarded to the native manager that never issued the request.
+  task.submitted = true;
+  task.submittedAt = nowMs();
   const bool sent = sendToServer(g_session.sender, packet);
   if (!sent) {
+    task.submitted = false;
+    task.submittedAt = 0;
     diagLog(kTag, "submit: raw send failed req=%d sender=%p", task.request,
             g_session.sender);
     return false;
   }
-  // The loopback send may serialize and destroy the packet asynchronously.
-  // Hand ownership over instead of freeing packet/data/action here.
-  task.submitted = true;
-  task.submittedAt = nowMs();
+  // The loopback send may retain the packet asynchronously. Hand ownership
+  // over instead of freeing packet/data/actionCore here.
   diagLog(kTag,
           "submit raw: req=%d data=%p action=%p first=%u/%u id=%d "
           "second=%u/%u id=%d sent=1",
-          task.request, static_cast<void *>(data), action, firstContainer,
-          task.firstRequestSlot, firstId, secondContainer,
-          task.secondRequestSlot, secondId);
+          task.request, static_cast<void *>(data),
+          static_cast<void *>(actionCore), firstContainer, task.firstRequestSlot,
+          firstId, secondContainer, task.secondRequestSlot, secondId);
   return true;
 }
 

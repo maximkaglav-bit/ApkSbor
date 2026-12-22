@@ -18,13 +18,25 @@ final class MovementNative {
         return libraryLoaded;
     }
 
+    private static void ensureBridge() {
+        // ClientBridge owns the shared ClientInstance::update,
+        // LocalPlayer::normalTick and PlayerAuthInput::write hooks that drive
+        // movementNativePreTick/PostTick/AuthInput. AimAssistMod.initializeAsync
+        // is the existing entry point that installs those hooks.
+        AimAssistMod.initializeAsync(null);
+    }
+
     static synchronized boolean initialize() {
-        if (initialized) return true;
+        if (initialized) {
+            ensureBridge();
+            return true;
+        }
         long now = System.currentTimeMillis();
         if (now - lastInitAttempt < 2000) return false;
         lastInitAttempt = now;
         if (!loadLibrary()) return false;
         initialized = nativeInit();
+        if (initialized) ensureBridge();
         return initialized;
     }
 

@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 
@@ -81,6 +82,7 @@ constexpr float kStepMaxDeltaPerTick = 0.25f;
 constexpr float kStepLookahead = 0.55f;
 constexpr float kBlockFlyJumpVelocity = 0.50f;
 constexpr float kBlockFlyStepHeight = 1.0f;
+constexpr float kBlockFlyHorizontalSpeed = 0.32f;
 constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
 
 using NormalTickFn = void (*)(void *);
@@ -193,6 +195,7 @@ bool readPointer(uintptr_t address, uintptr_t &out) {
 }
 
 bool isMinecraftAddress(uintptr_t address);
+bool isMinecraftLibraryAddress(uintptr_t address);
 
 bool isFiniteVec3(const float *value) {
   return std::isfinite(value[0]) && std::isfinite(value[1]) &&
@@ -296,11 +299,15 @@ double steadyMs() {
 using IsSolidBlockingBlockFn = bool (*)(void *, int32_t, int32_t, int32_t);
 
 bool solidBlockPrologue(uintptr_t candidate) {
-  if (!candidate || !isMinecraftAddress(candidate)) return false;
-  uint32_t prologue[4]{};
+  if (!candidate || !isMinecraftLibraryAddress(candidate)) return false;
+  uint32_t prologue[13]{};
   return safeRead(candidate, prologue, sizeof(prologue)) &&
          prologue[0] == 0xD10103FFu && prologue[1] == 0xA9027BFDu &&
-         prologue[2] == 0xF9001BF3u;
+         prologue[2] == 0xF9001BF3u &&
+         // BlockSource::isSolidBlockingBlock(int,int,int) tail-loads the
+         // BlockSource pointer and calls its Block getter. This pair
+         // distinguishes slot 55 from the similarly-shaped slot 13 wrapper.
+         prologue[11] == 0xF9400908u && prologue[12] == 0xD63F0100u;
 }
 
 uintptr_t resolveSolidBlockFn(void *region) {
@@ -315,7 +322,8 @@ uintptr_t resolveSolidBlockFn(void *region) {
 
   if (region) {
     uintptr_t vtable = 0;
-    if (readPointer(reinterpret_cast<uintptr_t>(region), vtable)) {
+    if (readPointer(reinterpret_cast<uintptr_t>(region), vtable) &&
+        isMinecraftLibraryAddress(vtable)) {
       for (size_t slot = 0; slot < 96; ++slot) {
         uintptr_t candidate = 0;
         if (!safeRead(vtable + slot * sizeof(uintptr_t), &candidate,
@@ -328,6 +336,14 @@ uintptr_t resolveSolidBlockFn(void *region) {
         }
       }
     }
+  }
+  // 1.26.x: slot 54 is the BlockPos overload thunk, slot 55 is the int
+  // overload. Try the known slot before doing a full RTTI scan.
+  const uintptr_t known = pl::memory::resolveVtableFunction(
+      "11BlockSource", 55, kMinecraftLibrary);
+  if (solidBlockPrologue(known)) {
+    g_isSolidBlockingBlock.store(known, std::memory_order_release);
+    return known;
   }
   for (size_t slot = 0; slot < 96; ++slot) {
     const uintptr_t candidate = pl::memory::resolveVtableFunction(
@@ -347,6 +363,10 @@ bool blockSolidAt(void *actor, int32_t x, int32_t y, int32_t z) {
   if (!readPointer(reinterpret_cast<uintptr_t>(actor) + kPlayerDimension,
                    dimension) ||
       !readPointer(dimension + kDimensionBlockSource, region)) {
+    return false;
+  }
+  uintptr_t vtable = 0;
+  if (!readPointer(region, vtable) || !isMinecraftLibraryAddress(vtable)) {
     return false;
   }
   const uintptr_t fn =
@@ -478,6 +498,7 @@ bool g_prevValid = false;
 float g_lastDirX = 0.0f;
 float g_lastDirZ = 0.0f;
 bool g_lastDirValid = false;
+double g_lastDirMs = 0.0;
 
 float g_stepNextLiftMs = 0.0f;
 int g_stepBlockedTicks = 0;
@@ -588,10 +609,6 @@ bool applyBlockFlyPost(void *actor, const float pos[3], const float prev[3],
                        const float velocity[3], const PlayerControl &control,
                        bool hasDir, float dirX, float dirZ, float dirMag,
                        float outPos[3], float outVel[3]) {
-  (void)hasDir;
-  (void)dirX;
-  (void)dirZ;
-  (void)dirMag;
   if (!g_blockFlyEnabled.load(std::memory_order_relaxed)) {
     resetBlockFlyState();
     return false;
@@ -668,7 +685,8 @@ bool applyBlockFlyPost(void *actor, const float pos[3], const float prev[3],
       const int32_t nextFeetY =
           static_cast<int32_t>(std::floor(next + 0.001f));
       if (next > -64.0f &&
-          !blockSolidAt(actor, columnX, nextFeetY, columnZ)) {
+          !blockSolidAt(actor, columnX, nextFeetY, columnZ) &&
+          !blockSolidAt(actor, columnX, nextFeetY + 1, columnZ)) {
         g_blockFlySurfaceY = next;
         outPos[1] = next;
         outVel[1] = 0.0f;
@@ -693,6 +711,22 @@ bool applyBlockFlyPost(void *actor, const float pos[3], const float prev[3],
   if (!g_blockFlyHopping && pos[1] < g_blockFlySurfaceY - 0.001f) {
     outPos[1] = g_blockFlySurfaceY;
     outVel[1] = 0.0f;
+    changed = true;
+  }
+
+  // Horizontal flight control: drive the engine's own velocity so normal
+  // movement/collision still applies. No outPos X/Z overwrite.
+  float desiredVx = 0.0f;
+  float desiredVz = 0.0f;
+  if (hasDir && dirMag > 0.01f) {
+    const float magnitude = std::min(1.0f, dirMag);
+    desiredVx = dirX * kBlockFlyHorizontalSpeed * magnitude;
+    desiredVz = dirZ * kBlockFlyHorizontalSpeed * magnitude;
+  }
+  if (std::fabs(outVel[0] - desiredVx) > 1e-4f ||
+      std::fabs(outVel[2] - desiredVz) > 1e-4f) {
+    outVel[0] = desiredVx;
+    outVel[2] = desiredVz;
     changed = true;
   }
   return changed;
@@ -790,7 +824,8 @@ bool applyStepPost(void *actor, const float pos[3], const float prev[3],
 
   if (hasDir && dirMag >= 0.05f) addCandidate(dirX, dirZ);
   addCandidate(velocity[0], velocity[2]);
-  if (candidateCount == 0 && g_lastDirValid) {
+  if (candidateCount == 0 && g_lastDirValid &&
+      now - g_lastDirMs <= 250.0) {
     addCandidate(g_lastDirX, g_lastDirZ);
   }
 
@@ -851,7 +886,8 @@ void applyPostTick(void *actor) {
       hasDir = true;
     }
   }
-  if (!hasDir && g_lastDirValid && packetInputActive()) {
+  if (!hasDir && g_lastDirValid && packetInputActive() &&
+      steadyMs() - g_lastDirMs <= 250.0) {
     dirX = g_lastDirX;
     dirZ = g_lastDirZ;
     dirMag = 1.0f;
@@ -861,7 +897,8 @@ void applyPostTick(void *actor) {
     g_lastDirX = dirX;
     g_lastDirZ = dirZ;
     g_lastDirValid = true;
-  } else {
+    g_lastDirMs = steadyMs();
+  } else if (g_lastDirValid && steadyMs() - g_lastDirMs > 1000.0) {
     g_lastDirValid = false;
   }
 
@@ -955,6 +992,34 @@ bool isMinecraftAddress(uintptr_t address) {
   Dl_info info{};
   if (dladdr(reinterpret_cast<void *>(address), &info) == 0) return true;
   return info.dli_fname == nullptr ||
+         std::strstr(info.dli_fname, kMinecraftLibrary) != nullptr;
+}
+
+bool isMinecraftLibraryAddress(uintptr_t address) {
+  if (address < 0x1000) return false;
+  static std::once_flag once;
+  static uintptr_t rangeStart = 0;
+  static uintptr_t rangeEnd = 0;
+  std::call_once(once, [] {
+    FILE *maps = std::fopen("/proc/self/maps", "r");
+    if (!maps) return;
+    char line[512];
+    while (std::fgets(line, sizeof(line), maps)) {
+      if (!std::strstr(line, kMinecraftLibrary)) continue;
+      uintptr_t a = 0;
+      uintptr_t b = 0;
+      if (std::sscanf(line, "%zx-%zx", &a, &b) != 2) continue;
+      if (rangeStart == 0 || a < rangeStart) rangeStart = a;
+      if (b > rangeEnd) rangeEnd = b;
+    }
+    std::fclose(maps);
+  });
+  if (rangeEnd > rangeStart) {
+    return address >= rangeStart && address < rangeEnd;
+  }
+  Dl_info info{};
+  if (dladdr(reinterpret_cast<void *>(address), &info) == 0) return false;
+  return info.dli_fname != nullptr &&
          std::strstr(info.dli_fname, kMinecraftLibrary) != nullptr;
 }
 

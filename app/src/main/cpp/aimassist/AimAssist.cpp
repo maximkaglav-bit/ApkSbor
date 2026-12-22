@@ -16,6 +16,7 @@
 #include <random>
 
 #include "GameEcs.hpp"
+#include "Memory.hpp"
 #include "Offsets.hpp"
 #include "CombatState.hpp"
 
@@ -92,6 +93,35 @@ bool rayIntersectsAabb(const Vec3 &origin, const Vec3 &dir, const Aabb &box,
 
   hitT = tMin;
   return tMin <= maxT;
+}
+
+// Full entry/exit interval of a ray against an AABB. Used to pick an attack
+// point that stays exactly on the committed auth-input ray instead of being
+// nudged sideways into the box (which desyncs hit position from the rotation
+// the server actually received).
+bool rayBoxInterval(const Vec3 &origin, const Vec3 &dir, const Aabb &box,
+                    float &tIn, float &tOut) {
+  tIn = -1.0e30f;
+  tOut = 1.0e30f;
+  const float o[3] = {origin.x, origin.y, origin.z};
+  const float d[3] = {dir.x, dir.y, dir.z};
+  const float lo[3] = {box.min.x, box.min.y, box.min.z};
+  const float hi[3] = {box.max.x, box.max.y, box.max.z};
+
+  for (int axis = 0; axis < 3; ++axis) {
+    if (std::fabs(d[axis]) < 1e-6f) {
+      if (o[axis] < lo[axis] || o[axis] > hi[axis]) return false;
+      continue;
+    }
+    const float inv = 1.0f / d[axis];
+    float t1 = (lo[axis] - o[axis]) * inv;
+    float t2 = (hi[axis] - o[axis]) * inv;
+    if (t1 > t2) std::swap(t1, t2);
+    if (t1 > tIn) tIn = t1;
+    if (t2 < tOut) tOut = t2;
+    if (tIn > tOut) return false;
+  }
+  return tOut > 0.0f;
 }
 
 
@@ -741,6 +771,8 @@ void AimAssist::updateVisual(float dt) {
     return;
   }
 
+  updateManualAttackState(player, nowMs());
+
   ViewAngles current{};
   if (!m_bridge.getViewAngles(player, current)) {
     m_onTarget.store(false, std::memory_order_release);
@@ -986,6 +1018,14 @@ void AimAssist::updateVisual(float dt) {
       m_fastAimTurnApplied = false;
       return;
     }
+    if (manualAttackHold(aimNow)) {
+      // The user just clicked: keep the camera on the hit rotation so the
+      // next auth input matches it instead of continuing to lead the server.
+      m_fastAimTurnApplied = false;
+      m_velYaw = 0.0f;
+      m_velPitch = 0.0f;
+      return;
+    }
     m_targetLockMs = aimNow;
     m_fastAimTurnApplied = false;
     stabilizeFastAimAngles(dt);
@@ -1119,6 +1159,15 @@ void AimAssist::updateVisual(float dt) {
       m_flickTicksLeft =
           std::max(m_flickTicksLeft, settings.flickTickBudget);
     }
+  }
+
+  if (manualAttackHold(aimNow)) {
+    // A fresh manual swing is in flight. Freeze the camera on the rotation
+    // used for that hit (no tremor step, no correction) for a short window
+    // so the auth input the server gets next still matches the hit ray.
+    m_velYaw = 0.0f;
+    m_velPitch = 0.0f;
+    return;
   }
 
   const float beforeYaw = m_localYaw.load(std::memory_order_relaxed);
@@ -1748,6 +1797,14 @@ void AimAssist::kaHumanReset() {
   m_kaPrevSentYaw.store(0.0f, std::memory_order_relaxed);
   m_kaPrevSentPitch.store(0.0f, std::memory_order_relaxed);
   m_kaPrevSentAt.store(0, std::memory_order_relaxed);
+  m_authCommitSeq.store(0, std::memory_order_relaxed);
+  m_authCommitSynthetic.store(false, std::memory_order_relaxed);
+  m_swingWasActive = false;
+  m_swingLastTicks = 0;
+  m_lastModuleAttackMs = 0;
+  m_manualAttackMs = 0;
+  m_manualHoldUntilMs = 0;
+  m_authFireDelayMs = 0;
 }
 
 void AimAssist::kaHlStartSaccade(float errYaw, float errPitch,
@@ -2681,7 +2738,9 @@ void AimAssist::prepareKillauraTick(void *player) {
   // jump which is exactly what a server-side rotation check flags. A large gap
   // now means the engine accepted the user's view, so we adopt it and let the
   // smooth controller re-aim instead of snapping the camera back.
-  if (kv.target) {
+  // A manual click already owns this tick's view: never nudge the camera
+  // after the hit, or the auth input/attack rotation pair drifts apart.
+  if (kv.target && !manualAttackHold(nowMs())) {
     ViewAngles current{};
     if (m_bridge.getViewAngles(player, current) &&
         std::isfinite(current.yaw) && std::isfinite(current.pitch)) {
@@ -2855,6 +2914,22 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
   if (!player) return;
   const int64_t now = nowMs();
   auto &kv = m_kv;
+  if (manualAttackHold(now)) {
+    // Manual swing in flight: do not keep steering the camera through the
+    // click. Sync local angles to the real camera and let the committed
+    // rotation stay the rotation of the hit.
+    kv.yawVel = 0.0f;
+    kv.pitchVel = 0.0f;
+    ViewAngles holdView{};
+    if (m_bridge.getViewAngles(player, holdView) &&
+        std::isfinite(holdView.yaw) && std::isfinite(holdView.pitch)) {
+      m_localYaw.store(normalizeYaw(holdView.yaw),
+                       std::memory_order_relaxed);
+      m_localPitch.store(clampf(holdView.pitch, -89.9f, 89.9f),
+                         std::memory_order_relaxed);
+    }
+    return;
+  }
   const float frameDt = clampf(dt > 0.0002f ? dt : 0.016f, 0.0005f, 0.05f);
 
   if (!kv.init) {
@@ -3277,10 +3352,96 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
   kv.prevViewPitch = cur.pitch;
 }
 
+void AimAssist::recordAuthCommit(float yaw, float pitch, bool synthetic) {
+  m_kaPrevSentYaw.store(m_kaSentYaw.load(std::memory_order_relaxed),
+                        std::memory_order_relaxed);
+  m_kaPrevSentPitch.store(m_kaSentPitch.load(std::memory_order_relaxed),
+                          std::memory_order_relaxed);
+  m_kaPrevSentAt.store(m_kaSentAt.load(std::memory_order_relaxed),
+                       std::memory_order_relaxed);
+  m_kaSentYaw.store(yaw, std::memory_order_relaxed);
+  m_kaSentPitch.store(pitch, std::memory_order_relaxed);
+  const int64_t now = nowMs();
+  m_kaSentAt.store(now, std::memory_order_relaxed);
+  m_kaLastPacketMs = now;
+  m_authCommitSynthetic.store(synthetic, std::memory_order_relaxed);
+  m_authCommitSeq.fetch_add(1, std::memory_order_acq_rel);
+}
+
+bool AimAssist::readLocalSwing(bool &active, int32_t &ticks) const {
+  active = false;
+  ticks = 0;
+  void *player = m_bridge.getLocalPlayer();
+  if (!player) return false;
+  const uintptr_t p = reinterpret_cast<uintptr_t>(player);
+  uint16_t state = 0;
+  if (!mem::read(p + offsets::kPlayerSwingState, state)) return false;
+  mem::read(p + offsets::kPlayerSwingTicks, ticks);
+  active = (state & 0x100u) != 0;
+  return true;
+}
+
+void AimAssist::updateManualAttackState(void *player, int64_t now) {
+  (void)player;
+  bool active = false;
+  int32_t ticks = 0;
+  if (!readLocalSwing(active, ticks)) {
+    m_swingWasActive = false;
+    return;
+  }
+  // A swing started by the module (killaura/triggerbot) is tagged here; any
+  // other rising edge is the user's own click.
+  const bool ours =
+      m_lastModuleAttackMs != 0 && now - m_lastModuleAttackMs <= 80;
+  if (active && !m_swingWasActive && !ours) {
+    m_manualAttackMs = now;
+    m_manualHoldUntilMs = now + randomInt(90, 165);
+    m_authFireDelayMs = 0;
+    // Cancel a queued module hit and keep the trigger/killaura off the manual
+    // swing's damage-immunity window: two attack transactions around one
+    // click are the classic "double hit / attack rate" anticheat marker.
+    m_triggerSinceActor = nullptr;
+    m_triggerSinceMs = 0;
+    // Bedrock grants 500 ms of hurt immunity after the manual hit. Do not
+    // spend a module transaction inside it (wasted duplicate packet).
+    const int64_t resume = now + randomInt(330, 480);
+    if (m_nextAttackAtMs < resume) m_nextAttackAtMs = resume;
+    if (m_kv.nextAttackAt < resume) m_kv.nextAttackAt = resume;
+    m_kv.dwellSince = 0;
+    static uint64_t s_manualLog = 0;
+    if ((++s_manualLog % 4) == 1) {
+      aimbot::diagLog(kTag,
+                      "manual swing detected; holding aim/attack %lldms "
+                      "(lastModule=%lldms)",
+                      static_cast<long long>(m_manualHoldUntilMs - now),
+                      static_cast<long long>(m_lastModuleAttackMs != 0
+                                                 ? now - m_lastModuleAttackMs
+                                                 : -1));
+    }
+  }
+  m_swingWasActive = active;
+  m_swingLastTicks = ticks;
+}
+
+bool AimAssist::manualAttackHold(int64_t now) const {
+  return m_manualHoldUntilMs != 0 && now < m_manualHoldUntilMs;
+}
+
 bool AimAssist::handleKillauraPacket(void *packet) {
   if (!packet) return false;
   const Settings settings = getSettings();
   if (!settings.killaura || !m_enabled.load(std::memory_order_acquire)) {
+    // Killaura is not rewriting the packet, but the packet still carries the
+    // rotation the server will actually receive. Record it as the committed
+    // view so the triggerbot/aim-assist attack gate uses wire data instead of
+    // the locally computed m_networkYaw sample.
+    auto *rot = reinterpret_cast<float *>(
+        static_cast<char *>(packet) + offsets::kPlayerAuthInputRot);
+    const float py = rot[1];
+    const float pp = rot[0];
+    if (std::isfinite(py) && std::isfinite(pp)) {
+      recordAuthCommit(normalizeYaw(py), clampf(pp, -89.9f, 89.9f), false);
+    }
     return false;
   }
 
@@ -3344,16 +3505,7 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   camera[1] = -std::sin(pitchRad);
   camera[2] = std::cos(yawRad) * cosPitch;
 
-  m_kaPrevSentYaw.store(m_kaSentYaw.load(std::memory_order_relaxed),
-                        std::memory_order_relaxed);
-  m_kaPrevSentPitch.store(m_kaSentPitch.load(std::memory_order_relaxed),
-                          std::memory_order_relaxed);
-  m_kaPrevSentAt.store(m_kaSentAt.load(std::memory_order_relaxed),
-                       std::memory_order_relaxed);
-  m_kaSentYaw.store(yaw, std::memory_order_relaxed);
-  m_kaSentPitch.store(pitch, std::memory_order_relaxed);
-  m_kaSentAt.store(nowMs(), std::memory_order_relaxed);
-  m_kaLastPacketMs = nowMs();
+  recordAuthCommit(yaw, pitch, true);
   return true;
 }
 
@@ -3364,6 +3516,16 @@ void AimAssist::processKillauraAttack() {
   }
   auto &kv = m_kv;
   const int64_t now = nowMs();
+
+  // Never add a module transaction while the user is mid-swing or while an
+  // external attack is in flight, and never fire two module hits close
+  // together (killaura + triggerbot both enabled).
+  if (manualAttackHold(now)) return;
+  if (m_externalAttack.load(std::memory_order_acquire) ||
+      m_externalTapInFlight.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (m_lastModuleAttackMs != 0 && now - m_lastModuleAttackMs < 55) return;
 
   void *player = m_bridge.getLocalPlayer();
   if (!player) return;
@@ -3415,14 +3577,24 @@ void AimAssist::processKillauraAttack() {
   const float sentYaw = m_kaSentYaw.load(std::memory_order_relaxed);
   const float sentPitch = m_kaSentPitch.load(std::memory_order_relaxed);
   const int64_t sentAt = m_kaSentAt.load(std::memory_order_relaxed);
-  if (sentAt == 0 || now - sentAt > 180 || !std::isfinite(sentYaw) ||
-      !std::isfinite(sentPitch)) {
+  const uint64_t authSeq =
+      m_authCommitSeq.load(std::memory_order_acquire);
+  if (authSeq == 0 || sentAt == 0 || now - sentAt > 85 ||
+      !std::isfinite(sentYaw) || !std::isfinite(sentPitch)) {
     return;
   }
   const float tIn = kaRayAabb(eye, sentYaw, sentPitch, box, 0.0f);
   if (tIn >= 1.0e8f) return;
   if (kaRayAabb(eye, cur.yaw, cur.pitch, box, 0.0f) >= 1.0e8f) return;
   if (kaWallBeforeHit(player, eye, sentYaw, sentPitch, box, 0.02f)) return;
+  // The visible camera and the already-written PlayerAuthInput rotation must
+  // agree. If the camera is still leading the committed packet, the hit would
+  // be built on a view the server has not acknowledged yet.
+  const float driftYaw = shortestDelta(sentYaw, cur.yaw);
+  const float driftPitch = cur.pitch - sentPitch;
+  const float drift =
+      std::sqrt(driftYaw * driftYaw + driftPitch * driftPitch);
+  if (drift > 2.0f) return;
 
   const bool critMode = settings.onlyCrit;
   if (critMode) {
@@ -3470,6 +3642,7 @@ void AimAssist::processKillauraAttack() {
     kv.missForceAfter = 26 + randomInt(0, 24);
     if (critMode) kv.critDoneInAir = true;
     m_bridge.swingHand();
+    m_lastModuleAttackMs = now;
     kv.dwellSince = 0;
     scheduleNext();
     return;
@@ -3516,6 +3689,7 @@ void AimAssist::processKillauraAttack() {
     kv.nextAttackAt = now + randomInt(90, 180);
     return;
   }
+  m_lastModuleAttackMs = now;
   ++kv.hitsSinceMiss;
   if (critMode && aimbot::diagLogActive()) {
     aimbot::diagLog(kTag, "ka crit hit dist=%.2f fall=%.2f",
@@ -3537,6 +3711,7 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
     return;
   }
 
+  const int64_t now = monotonicMs();
   const Vec3 dir = directionFromAngles(view);
   // В anti-cheat профиле не выходим за ванильный reach (3 блока от глаз).
   const float reach =
@@ -3629,8 +3804,6 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
     }
   }
 
-  const int64_t now = monotonicMs();
-
   static uint64_t s_triggerLog = 0;
   if ((++s_triggerLog % 180) == 1) {
     const bool onGround = player && gameecs::hasOnGround(player);
@@ -3674,6 +3847,16 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
   }
   m_triggerLastSeenMs = now;
 
+  // Coordinate with the user's own attack instead of stacking a second
+  // transaction on top of it; also never fire two module hits inside the
+  // damage-immunity overlap.
+  if (manualAttackHold(now)) return;
+  if (m_externalAttack.load(std::memory_order_acquire) ||
+      m_externalTapInFlight.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (m_lastModuleAttackMs != 0 && now - m_lastModuleAttackMs < 55) return;
+
   if (settings.triggerAutoJump) {
     if (now < m_triggerJumpUntilMs) {
       gameecs::setMoveJumping(player, true);
@@ -3712,6 +3895,7 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
   if (m_triggerSinceActor != bestActor) {
     m_triggerSinceActor = bestActor;
     m_triggerSinceMs = now;
+    m_authFireDelayMs = 0;
     // Реакция на новую цель — со случайным разбросом, а не константа.
     m_triggerDelayForTargetMs = settings.triggerDelayMs;
     const int jitter = std::max(0, settings.triggerDelayJitterMs);
@@ -3783,88 +3967,94 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
     }
   }
 
-  Vec3 hitPoint{};
-  hitPoint.x = eye.x + dir.x * bestDistance;
-  hitPoint.y = eye.y + dir.y * bestDistance;
-  hitPoint.z = eye.z + dir.z * bestDistance;
-  if (settings.randomAimPoint) {
-    hitPoint = randomHitPoint(bestActor, hitPoint);
+  // ------------------------------------------------------------------
+  // Gate the hit on the rotation that is actually on the wire.
+  // m_kaSentYaw/Pitch/At is written by the real PlayerAuthInput packet-write
+  // hook (handleKillauraPacket, now for every mode). m_networkYaw is only a
+  // locally computed copy written at tick end and is not proof the server
+  // received that angle.
+  // ------------------------------------------------------------------
+  const uint64_t authSeq =
+      m_authCommitSeq.load(std::memory_order_acquire);
+  const float authYaw = m_kaSentYaw.load(std::memory_order_relaxed);
+  const float authPitch = m_kaSentPitch.load(std::memory_order_relaxed);
+  const int64_t authAt = m_kaSentAt.load(std::memory_order_relaxed);
+  if (authSeq == 0 || authAt == 0 || now < authAt ||
+      !std::isfinite(authYaw) || !std::isfinite(authPitch)) {
+    m_nextAttackAtMs = now + 15;
+    return;
   }
-
-  // Pull the attack point a few centimetres inside the hitbox. A ray that
-  // only clips the side of the client AABB otherwise lands outside the
-  // server's slightly different (interpolated) box and the hit is dropped.
-  {
-    Aabb box{};
-    if (m_bridge.getActorBounds(bestActor, box)) {
-      const float mx = std::min(0.09f, (box.max.x - box.min.x) * 0.30f);
-      const float my = std::min(0.09f, (box.max.y - box.min.y) * 0.20f);
-      const float mz = std::min(0.09f, (box.max.z - box.min.z) * 0.30f);
-      hitPoint.x = clampf(hitPoint.x, box.min.x + mx, box.max.x - mx);
-      hitPoint.y = clampf(hitPoint.y, box.min.y + my, box.max.y - my);
-      hitPoint.z = clampf(hitPoint.z, box.min.z + mz, box.max.z - mz);
+  if (m_authFireDelayMs <= 0) m_authFireDelayMs = randomInt(2, 22);
+  const int64_t authAge = now - authAt;
+  // Fire shortly after the packet was written; never on a stale sample and
+  // never after the next tick's rotation could have replaced it.
+  if (authAge < m_authFireDelayMs || authAge > 72) {
+    if (authAge > 72) m_nextAttackAtMs = now + 8;
+    return;
+  }
+  // Camera and committed rotation must agree: the hit must not be evaluated
+  // against a view the server has not acknowledged yet.
+  const float driftYaw = shortestDelta(authYaw, view.yaw);
+  const float driftPitch = view.pitch - authPitch;
+  const float camDrift =
+      std::sqrt(driftYaw * driftYaw + driftPitch * driftPitch);
+  if (camDrift > 1.5f) {
+    m_nextAttackAtMs = now + 15;
+    return;
+  }
+  if (settings.serverViewGuard) {
+    const float guardTolerance =
+        settings.onlyCrit
+            ? std::max(settings.serverViewToleranceDeg, 3.0f)
+            : std::max(settings.serverViewToleranceDeg, 1.5f);
+    if (camDrift > guardTolerance) {
+      m_serverViewSinceMs = 0;
+      m_nextAttackAtMs = now + 20;
+      return;
     }
   }
 
+  // Attack point must lie ON the committed auth ray and inside the REAL
+  // hitbox. Picking the padded entry and clamping sideways moved the point
+  // off the rotation the server stored, which the attack check reads as a hit
+  // from a different view. A random depth along the ray keeps it human while
+  // staying exactly on-ray.
+  Aabb realBox{};
+  if (!m_bridge.getActorBounds(bestActor, realBox)) {
+    m_nextAttackAtMs = now + 25;
+    return;
+  }
+  ViewAngles committed{};
+  committed.pitch = authPitch;
+  committed.yaw = authYaw;
+  const Vec3 authDir = directionFromAngles(committed);
+  float tIn = 0.0f;
+  float tOut = 0.0f;
+  if (!rayBoxInterval(eye, authDir, realBox, tIn, tOut) || tOut <= 0.0f) {
+    m_nextAttackAtMs = now + 20;
+    return;
+  }
+  const float enterT = std::max(tIn, 0.0f);
+  const float depth = tOut - enterT;
+  if (depth <= 0.0f) {
+    m_nextAttackAtMs = now + 20;
+    return;
+  }
+  const float margin = std::min(0.03f, depth * 0.22f);
+  const float span = std::max(0.0f, depth - 2.0f * margin);
+  const float tHit =
+      settings.randomAimPoint
+          ? enterT + margin + randomFloat(0.0f, span)
+          : enterT + margin + span * 0.5f;
+  Vec3 hitPoint{eye.x + authDir.x * tHit, eye.y + authDir.y * tHit,
+                eye.z + authDir.z * tHit};
+
   // Never send an attack through a wall: the server rejects it (and
-  // anti-cheat treats it as a reach/through-wall hit). The ray test only
-  // knows actor boxes, not blocks.
-  // Never attack through a wall, даже если пользователь выключил
-  // visibleCheck. Это и сетевой reject, и прямой reach/through-wall маркер.
+  // anti-cheat treats it as a reach/through-wall hit). Check the exact point
+  // that is sent, on the committed ray.
   if (!m_bridge.hasLineOfSight(player, eye, hitPoint)) {
     m_nextAttackAtMs = now + randomInt(45, 110);
     return;
-  }
-
-  // Главная сетевая проверка: бьём только если ротация, которую сервер
-  // уже получил на последнем тике 20 Гц, тоже смотрит на точку удара.
-  // Иначе Java-античит (Polar/GhostAC) сравнивает удар со старой
-  // ротацией и видит «удар смотря в сторону».
-  if (settings.serverViewGuard && m_haveTickSample) {
-    const int64_t netAgeMs = now - m_lastNetTickMs;
-    if (netAgeMs >= 0 && netAgeMs <= 150) {
-      ViewAngles netView{};
-      netView.pitch = m_networkPitch.load(std::memory_order_relaxed);
-      netView.yaw = m_networkYaw.load(std::memory_order_relaxed);
-      const Vec3 netDir = directionFromAngles(netView);
-      const float hx = hitPoint.x - eye.x;
-      const float hy = hitPoint.y - eye.y;
-      const float hz = hitPoint.z - eye.z;
-      const float hlen = std::sqrt(hx * hx + hy * hy + hz * hz);
-      float netAngle = 180.0f;
-      if (hlen > 1e-4f) {
-        const float dot = clampf(
-            (netDir.x * hx + netDir.y * hy + netDir.z * hz) / hlen, -1.0f,
-            1.0f);
-        netAngle = std::acos(dot) * kRadToDeg;
-      }
-      float guardTolerance = settings.serverViewToleranceDeg;
-      if (settings.onlyCrit) {
-        // Vertical movement widens the error between the last 20 Hz auth
-        // rotation and the hit point; crits are impossible without it.
-        guardTolerance = std::max(guardTolerance, 18.0f);
-      } else {
-        // The old 4 deg cap blocked most attacks while the camera tracked a
-        // strafing player: the network sample is up to 50 ms old. 8 deg is
-        // still tight enough that the hit looks aligned server-side.
-        guardTolerance = std::max(guardTolerance, 8.0f);
-      }
-      if (netAngle > guardTolerance) {
-        m_serverViewSinceMs = 0;
-        m_nextAttackAtMs = now + 30;
-        static uint64_t s_guardLog = 0;
-        if ((++s_guardLog % 200) == 1) {
-          aimbot::diagLog(
-              kTag,
-              "trigger guard: server view off by %.2f deg (tol %.1f), "
-              "age=%lldms",
-              static_cast<double>(netAngle),
-              static_cast<double>(guardTolerance),
-              static_cast<long long>(netAgeMs));
-        }
-        return;
-      }
-    }
   }
 
   // Only crit: удар только в падении после прыжка. На земле/в подъёме
@@ -3873,26 +4063,14 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
     return;
   }
 
-  // The server validates the hit against the rotation/state in the latest
-  // PlayerAuthInput. Fire shortly AFTER a 20 Hz tick (0-45 ms) so that the
-  // sample is fresh: this is what makes the server-view guard pass during
-  // real PvP flicks instead of dropping the hit.
-  if (m_haveTickSample) {
-    const int64_t tickAge = now - m_lastNetTickMs;
-    if (tickAge < 0 || tickAge > 45) {
-      m_nextAttackAtMs = now + 5;
-      return;
-    }
-  }
-
   {
     static uint64_t s_fireLog = 0;
     const uint64_t n = ++s_fireLog;
     if (n <= 5 || (n % 50) == 0) {
       aimbot::diagLog(kTag,
                       "trigger fire #%llu actor=%p dist=%.2f gm=%p "
-                      "camAng=%.1f vv=%.2f ground=%d fallMs=%lld tickAge=%lld "
-                      "onlyCrit=%d",
+                      "camAng=%.1f vv=%.2f ground=%d fallMs=%lld authAge=%lld "
+                      "drift=%.2f onlyCrit=%d",
                       static_cast<unsigned long long>(n), bestActor,
                       static_cast<double>(bestDistance),
                       m_bridge.getGameMode(),
@@ -3902,9 +4080,8 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
                       m_fallingSinceMs != 0
                           ? static_cast<long long>(now - m_fallingSinceMs)
                           : -1LL,
-                      m_haveTickSample
-                          ? static_cast<long long>(now - m_lastNetTickMs)
-                          : -1LL,
+                      static_cast<long long>(authAge),
+                      static_cast<double>(camDrift),
                       settings.onlyCrit ? 1 : 0);
     }
   }
@@ -3936,6 +4113,8 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
   // но не может блокировать удар.
   bool attacked = m_bridge.attackActor(bestActor, hitPoint);
   if (attacked) {
+    m_lastModuleAttackMs = now;
+    m_authFireDelayMs = 0;
     if (m_externalAttack.load(std::memory_order_acquire) &&
         !m_externalTapInFlight.load(std::memory_order_acquire)) {
       m_externalTapAtMs.store(now, std::memory_order_relaxed);
