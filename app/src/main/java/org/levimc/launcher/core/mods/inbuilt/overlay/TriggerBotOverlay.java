@@ -17,7 +17,6 @@ import org.levimc.launcher.core.mods.inbuilt.nativemod.EspMod;
 import org.levimc.launcher.core.versions.GameVersion;
 import org.levimc.launcher.preloader.PreloaderInput;
 
-import java.util.Random;
 
 public class TriggerBotOverlay extends BaseOverlayButton {
     private static final String TAG = "TriggerBot";
@@ -25,29 +24,13 @@ public class TriggerBotOverlay extends BaseOverlayButton {
     private static boolean versionLogged = false;
 
     private final Handler triggerHandler = new Handler(Looper.getMainLooper());
-    private final Random random = new Random();
     private boolean isActive = false;
     private boolean wantActive = false;
     private boolean initPending = false;
     private boolean nativeTriggerEnabled = false;
-    private long targetSince = 0L;
-    private long nextAttackAt = 0L;
-    private long lastGateLogAt = 0L;
 
-    // v9 TriggerBot cadence comes only from CPS 1..20 in native code.
+    // v13 TriggerBot cadence comes only from CPS 1..20 in native code.
     private boolean onlyCrit = false;
-
-    // Native trigger решает, когда бить (цель/LOS/тайминг). Финальный удар
-    // выполняется настоящим touch/кликом, чтобы сервер видел input игрока.
-    // Synthetic taps are intentionally disabled. Mixing a synthetic pointer
-    // with live joystick/jump pointers left controls stuck; attacks already go
-    // through native GameMode::attack.
-    private final Runnable attackTapRunnable = new Runnable() {
-        @Override
-        public void run() {
-            AimAssistMod.setExternalAttack(false);
-        }
-    };
 
     private final Runnable triggerRunnable = new Runnable() {
         @Override
@@ -110,7 +93,7 @@ public class TriggerBotOverlay extends BaseOverlayButton {
         onlyCrit = manager.isTriggerBotOnlyCrit()
                 || (manager.isAimAssistKillaura() && manager.isKillauraOnlyCrit());
 
-        // v9: only CPS 1..20 drives attack spacing; delay/interval/jitter/
+        // v13: only CPS 1..20 drives attack spacing; delay/interval/jitter/
         // reach/tolerance/skip controls are intentionally not sent.
         AimAssistMod.setTriggerCps(manager.getTriggerBotCpsMin(), manager.getTriggerBotCpsMax());
         AimAssistMod.setTriggerRandomize(manager.isTriggerBotRandomize());
@@ -185,18 +168,12 @@ public class TriggerBotOverlay extends BaseOverlayButton {
         // и без видимых нажатий). Java-цикл только разрешает/запрещает его по
         // состоянию экрана (геймплей vs меню/пауза).
         triggerHandler.removeCallbacks(triggerRunnable);
-        triggerHandler.removeCallbacks(attackTapRunnable);
-        targetSince = 0L;
-        nextAttackAt = 0L;
         triggerHandler.post(triggerRunnable);
     }
 
     private void stopLoop() {
         triggerHandler.removeCallbacks(triggerRunnable);
-        triggerHandler.removeCallbacks(attackTapRunnable);
         AimAssistMod.setExternalAttack(false);
-        targetSince = 0L;
-        nextAttackAt = 0L;
     }
 
     private void updateButtonState(boolean active) {

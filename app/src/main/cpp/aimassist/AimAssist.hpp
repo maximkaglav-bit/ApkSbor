@@ -394,6 +394,15 @@ private:
     float leadSec = 0.0f;
   };
 
+  struct TriggerHitSample {
+    Vec3 point{};
+    Vec3 norm{};
+    float yawOffDeg = 0.0f;
+    float pitchOffDeg = 0.0f;
+    float clearance = 0.0f;
+    int sector = -1;
+  };
+
   AimAssist() = default;
 
   bool isActive(const Settings &settings) const;
@@ -455,6 +464,22 @@ private:
   // Kept only for a short window so each attack uses a new location and the
   // distribution does not settle into a reusable pattern.
   Vec3 kaGenerateHitPoint(void *actor, const Aabb &box, bool perHit);
+  // v13 TriggerBot: dedicated per-process RNG so standalone TriggerBot is
+  // random even when the AimAssist module was never enabled. Game thread only.
+  void triggerSeedRng();
+  float triggerRandomFloat(float lo, float hi);
+  int triggerRandomInt(int lo, int hi);
+  void triggerResetTransient();
+  void triggerReleaseJump(void *player);
+  void triggerResetHistory();
+  TriggerHitSample triggerSampleHitPoint(const Aabb &box, const Vec3 &eye,
+                                         const ViewAngles &view,
+                                         float baseEnter, float baseExit,
+                                         bool randomize);
+  void triggerCommitHitPoint(const TriggerHitSample &sample);
+  bool triggerAuthViewValid(const Aabb &box, const Vec3 &eye,
+                            const ViewAngles &view, int64_t now) const;
+  double triggerNextIntervalMs(const Settings &settings);
   void kaReset();
   // Humanized visible (packetless) killaura rotation: steers the real view
   // toward the humanized aim point with a delayed, acceleration-limited
@@ -517,6 +542,20 @@ private:
   // reaction timer alive across a one-frame miss.
   int64_t m_triggerLastSeenMs = 0;
   int64_t m_triggerJumpUntilMs = 0;
+  // v13 TriggerBot hit placement, reaction and rhythm state. Owned by the
+  // game thread and reset when the local player/world changes.
+  bool m_triggerRngReady = false;
+  std::mt19937_64 m_triggerRng;
+  void *m_triggerHistoryPlayer = nullptr;
+  std::deque<Vec3> m_triggerRecentHitPoints;
+  int m_triggerOffsetSector = -1;
+  float m_triggerLastYawOff = 0.0f;
+  float m_triggerLastPitchOff = 0.0f;
+  int64_t m_triggerReactionUntilMs = 0;
+  int64_t m_triggerLastAttackAtMs = 0;
+  float m_triggerCpsBias = 0.0f;
+  float m_triggerJitterScale = 1.0f;
+  float m_triggerReactionScale = 1.0f;
   int64_t m_lastSwitchMs = 0;
   // v7 click rhythm / miss / hit-point history.
   int m_clickBurstLeft = 0;
