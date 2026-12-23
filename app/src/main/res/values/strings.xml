@@ -656,8 +656,8 @@
     <string name="inbuilt_mod_fly_desc">Hover, glide and move freely through the air</string>
     <string name="inbuilt_mod_step">Step</string>
     <string name="inbuilt_mod_step_desc">Climb blocks and ledges without jumping</string>
-    <string name="inbuilt_mod_blockfly">BlockFly</string>
-    <string name="inbuilt_mod_blockfly_desc">Places blocks under and behind you while moving</string>
+    <string name="inbuilt_mod_inventory_move">Inventory Move</string>
+    <string name="inbuilt_mod_inventory_move_desc">Move with an on-screen joystick while inventories and menus are open</string>
     <string name="mod_config_speed_multiplier">Speed increase (% of base)</string>
     <string name="mod_config_speed_mode">Where to accelerate</string>
     <string name="mod_config_speed_mode_air">Air</string>
@@ -668,7 +668,7 @@
     <string name="speed_mod_unavailable">Speed module is unavailable for this game version</string>
     <string name="fly_mod_unavailable">Fly module is unavailable for this game version</string>
     <string name="step_mod_unavailable">Step module is unavailable for this game version</string>
-    <string name="blockfly_mod_unavailable">BlockFly module is unavailable for this game version</string>
+    <string name="inventory_move_mod_unavailable">Inventory Move module is unavailable for this game version</string>
     <string name="mod_config_fly_mode">Flight mode</string>
     <string name="mod_config_fly_mode_hover">Hover</string>
     <string name="mod_config_fly_mode_glide">Glide</string>
@@ -676,8 +676,6 @@
     <string name="mod_config_fly_vertical_speed">Vertical speed (blocks/tick)</string>
     <string name="mod_config_fly_glide_speed">Glide descent speed</string>
     <string name="mod_config_step_height">Step height (blocks)</string>
-    <string name="mod_config_blockfly_delay">Placement delay (ticks)</string>
-    <string name="mod_config_blockfly_behind">Also place behind</string>
     <string name="inbuilt_mod_killaura">Killaura</string>
     <string name="inbuilt_mod_killaura_desc">360 auto-attack aura with rotation/crit bypasses</string>
     <string name="mod_config_killaura_range">Range</string>

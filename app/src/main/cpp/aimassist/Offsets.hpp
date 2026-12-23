@@ -173,6 +173,10 @@ inline constexpr uintptr_t kPlayerSwingTicks = 0x408;
 inline constexpr uintptr_t kPlayerSwingState = 0x434;
 inline constexpr uintptr_t kPlayerSwingTimePrev = 0x450;
 inline constexpr uintptr_t kPlayerSwingFnFileOffset = 0xfa887f0;
+// ActorSwingSource::Attack. Значения enum подтверждены протоколом Bedrock:
+// None=0, Build=1, Mine=2, Interact=3, Attack=4, UseItem=5, ThrowItem=6,
+// DropItem=7, Event=8.
+inline constexpr int kActorSwingSourceAttack = 4;
 
 // Если известны flags / team — заполни. 0 = фича отключена.
 inline constexpr uintptr_t kActorFlags = 0;
@@ -214,16 +218,20 @@ inline constexpr uintptr_t kGameModeOwner = 0x8;
 inline constexpr uintptr_t kGameModeAux = 0xC0;
 // GameMode+0xC8 — bool-флаг (0 — клиент/разрешить, 1 — сервер/проверить global).
 inline constexpr uintptr_t kGameModeBool = 0xC8;
-// Слот 16 vtable GameMode (историческая догадка; на деле attack не в vtable).
+// Слот 16 vtable GameMode (SurvivalMode): подтверждено по vtable 0x13d228f8
+// (typeinfo "12SurvivalMode"), слот ведёт на публичную обёртку attack
+// 0x100a11c8, которая ставит actionType=1 (Attack) и tail-call в реализацию.
 inline constexpr size_t kGameModeAttackSlot = 16;
 // Файловый оффсет публичной обёртки GameMode::attack в 1.26.60.4: читает
 // [this+0xC8], проверяет global 0x141d7040, затем w2=1 и tail-call в 4-арг
 // реализацию 0x1009cba4(this, actor, actionType=1, Vec3 const&).
 inline constexpr uintptr_t kSurvivalModeAttackFileOffset = 0x100a11c8;
-// 4-арг реализация атаки. Именно её напрямую зовёт игровой обработчик
-// 0xce2c894: 0x1009cba4(GameMode, actor, actionType=0, Vec3 const&). Повторяем
-// этот вызов — без флаговой проверки обёртки.
+// 4-арг реализация атаки. actionType=0 — Interact (этот путь зовёт
+// обработчик взаимодействия 0xce2c894), actionType=1 — Attack. Реальный удар
+// идёт через слот vtable; прямой вызов реализации оставлен только фолбэком.
 inline constexpr uintptr_t kGameModeAttackImplFileOffset = 0x1009cba4;
+inline constexpr int kGameModeActionInteract = 0;
+inline constexpr int kGameModeActionAttack = 1;
 // Обработчик списка атак (0xce2c78c). Каждый тик получает WeakPtr на
 // настоящий ClientInstance и зовёт getGameMode(lock(a2)). Хук ловит этот
 // ClientInstance и кэширует реальный GameMode.

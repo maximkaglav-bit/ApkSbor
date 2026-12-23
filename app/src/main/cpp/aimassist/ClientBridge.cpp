@@ -2273,88 +2273,63 @@ bool ClientBridge::attackActor(void *actor, const Vec3 &hitPoint) {
                     static_cast<unsigned>(flag));
   }
 
-  // 0x1009cba4(this, actor, actionType, Vec3 const&) — реализация удара:
-  // собирает и отправляет ItemUseOnActorInventoryTransaction. actionType=0 —
-  // путь обработчика списка атак 0xce2c78c -> 0xce2c894 (GameMode::attack),
-  // который бьёт по актёру и наносит урон. Обёртку 0x100a11c8 (=1) не берём:
-  // у неё флаговый гейт (глобал 0x141d7040) и, судя по логу, это путь
-  // взаимодействия, а не урона.
-  const uintptr_t attackFn = gameBase + offsets::kGameModeAttackImplFileOffset;
-  if (logThis) {
-    aimbot::diagLog(
-        kTag,
-        "attack #%d gm=%p fn_off=0x%zx actor=%p "
-        "hit=(%.2f,%.2f,%.2f)",
-        logIndex, gameMode,
-        static_cast<size_t>(offsets::kGameModeAttackImplFileOffset), actor,
-        static_cast<double>(hitPoint.x), static_cast<double>(hitPoint.y),
-        static_cast<double>(hitPoint.z));
+  // Реальный удар — виртуальный слот 16 (SurvivalMode::attack). Обёртка
+  // 0x100a11c8 выставляет actionType=1 (Attack) и tail-call в реализацию
+  // 0x1009cba4. Прямой вызов реализации с actionType=0 отправляет Interact,
+  // поэтому он используется только как фолбэк при невалидном слоте.
+  uintptr_t slotFn = 0;
+  const bool haveSlot =
+      safeRead(vtable + offsets::kGameModeAttackSlot * sizeof(uintptr_t),
+               slotFn) &&
+      slotFn != 0 &&
+      mem::isGameAddress(reinterpret_cast<const void *>(slotFn));
+  using VirtualAttackFn = int (*)(void *, void *, const Vec3 *);
+  using ImplAttackFn = int (*)(void *, void *, int, const Vec3 *);
+  int attackResult = 0;
+  if (haveSlot) {
+    if (logThis) {
+      aimbot::diagLog(
+          kTag,
+          "attack #%d gm=%p vt=%p slot%zu=%p actor=%p "
+          "hit=(%.2f,%.2f,%.2f)",
+          logIndex, gameMode, reinterpret_cast<void *>(vtable),
+          offsets::kGameModeAttackSlot,
+          reinterpret_cast<void *>(slotFn), actor,
+          static_cast<double>(hitPoint.x), static_cast<double>(hitPoint.y),
+          static_cast<double>(hitPoint.z));
+    }
+    attackResult = reinterpret_cast<VirtualAttackFn>(slotFn)(
+        gameMode, actor, &hitPoint);
+  } else {
+    const uintptr_t attackFn =
+        gameBase + offsets::kGameModeAttackImplFileOffset;
+    if (logThis) {
+      aimbot::diagLog(
+          kTag,
+          "attack #%d gm=%p fallback impl=0x%zx action=%d actor=%p "
+          "hit=(%.2f,%.2f,%.2f)",
+          logIndex, gameMode,
+          static_cast<size_t>(offsets::kGameModeAttackImplFileOffset),
+          offsets::kGameModeActionAttack, actor,
+          static_cast<double>(hitPoint.x), static_cast<double>(hitPoint.y),
+          static_cast<double>(hitPoint.z));
+    }
+    attackResult = reinterpret_cast<ImplAttackFn>(attackFn)(
+        gameMode, actor, offsets::kGameModeActionAttack, &hitPoint);
   }
-
-  using AttackFn = void (*)(void *, void *, int, const Vec3 *);
-  reinterpret_cast<AttackFn>(attackFn)(gameMode, actor, 0, &hitPoint);
-
-  // Анимация взмаха руки. Прямой вызов 0x1009cba4 не запускает взмах, поэтому
-  // зовём штатную функцию старта взмаха 0xfa887f0(player, 0, source) — её же
-  // вызывает LocalPlayer::normalTick (0xaf60da8). Она пишет counter=-1 и
-  // +0x434=0x100|source, дальше движок сам анимирует 6 тиков.
-  void *swingPlayer = g_localPlayer.load(std::memory_order_relaxed);
-  uintptr_t swingVtable = 0;
-  if (swingPlayer &&
-      safeRead(reinterpret_cast<uintptr_t>(swingPlayer), swingVtable) &&
-      mem::isGameAddress(reinterpret_cast<const void *>(swingVtable))) {
-    const uintptr_t p = reinterpret_cast<uintptr_t>(swingPlayer);
-    int32_t counterBefore = 0;
-    uint16_t stateBefore = 0;
-    safeRead(p + offsets::kPlayerSwingTicks, counterBefore);
-    safeRead(p + offsets::kPlayerSwingState, stateBefore);
-
-    constexpr int kAttackSwingSource = 2;
-    using SwingFn = int (*)(void *, int, int);
-    const uintptr_t swingFn =
-        gameBase + offsets::kPlayerSwingFnFileOffset;
-
-    int32_t counterAfter = 0;
-    uint16_t stateAfter = 0;
-    int started =
-        reinterpret_cast<SwingFn>(swingFn)(swingPlayer, 0, 0);
-    safeRead(p + offsets::kPlayerSwingTicks, counterAfter);
-    safeRead(p + offsets::kPlayerSwingState, stateAfter);
-
-    if (started <= 0 || (stateAfter & 0x100u) == 0) {
-      started =
-          reinterpret_cast<SwingFn>(swingFn)(swingPlayer, 0, kAttackSwingSource);
-      safeRead(p + offsets::kPlayerSwingTicks, counterAfter);
-      safeRead(p + offsets::kPlayerSwingState, stateAfter);
-    }
-
-    // Some client builds reject the native start call (wrong source arg or a
-    // gated handler). Seed the swing state directly so the module still
-    // animates instead of silently doing nothing.
-    if (started <= 0 || (stateAfter & 0x100u) == 0) {
-      safeWrite(p + offsets::kPlayerSwingTicks, static_cast<int32_t>(-1));
-      safeWrite(p + offsets::kPlayerSwingState,
-                static_cast<uint16_t>(0x100u | kAttackSwingSource));
-      safeWrite(p + offsets::kPlayerSwingTime, 0.0f);
-      safeWrite(p + offsets::kPlayerSwingTimePrev, 0.0f);
-      safeRead(p + offsets::kPlayerSwingTicks, counterAfter);
-      safeRead(p + offsets::kPlayerSwingState, stateAfter);
-    }
-
-    g_lastSwingTick.store(g_tickCount.load(std::memory_order_relaxed),
-                          std::memory_order_relaxed);
-    const int n = g_swingTriggers.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (n <= 8) {
+  if (attackResult == 0) {
+    if (logThis) {
       aimbot::diagLog(kTag,
-                      "swing trigger #%d player=%p started=%d counter %d->%d "
-                      "state 0x%x->0x%x",
-                      n, swingPlayer, started ? 1 : 0,
-                      static_cast<int>(counterBefore),
-                      static_cast<int>(counterAfter),
-                      static_cast<unsigned>(stateBefore),
-                      static_cast<unsigned>(stateAfter));
+                      "attack #%d rejected gm=%p slot=%p actor=%p",
+                      logIndex, gameMode, reinterpret_cast<void *>(slotFn),
+                      actor);
     }
+    return false;
   }
+
+  // Прямой вызов реализации не стартует взмах, поэтому запускаем штатный
+  // старт взмаха с источником Attack (ActorSwingSource::Attack = 4).
+  swingHand();
   return true;
 }
 
@@ -2370,31 +2345,34 @@ bool ClientBridge::swingHand() {
       reinterpret_cast<const void *>(swingVtable));
   if (gameBase == 0) return false;
   const uintptr_t p = reinterpret_cast<uintptr_t>(swingPlayer);
-  constexpr int kAttackSwingSource = 2;
   using SwingFn = int (*)(void *, int, int);
   const uintptr_t swingFn = gameBase + offsets::kPlayerSwingFnFileOffset;
+  int32_t counterBefore = 0;
+  uint16_t stateBefore = 0;
+  safeRead(p + offsets::kPlayerSwingTicks, counterBefore);
+  safeRead(p + offsets::kPlayerSwingState, stateBefore);
+  int started = reinterpret_cast<SwingFn>(swingFn)(
+      swingPlayer, 0, offsets::kActorSwingSourceAttack);
   int32_t counterAfter = 0;
   uint16_t stateAfter = 0;
-  int started = reinterpret_cast<SwingFn>(swingFn)(swingPlayer, 0, 0);
   safeRead(p + offsets::kPlayerSwingTicks, counterAfter);
   safeRead(p + offsets::kPlayerSwingState, stateAfter);
-  if (started <= 0 || (stateAfter & 0x100u) == 0) {
-    started = reinterpret_cast<SwingFn>(swingFn)(swingPlayer, 0,
-                                                 kAttackSwingSource);
-    safeRead(p + offsets::kPlayerSwingTicks, counterAfter);
-    safeRead(p + offsets::kPlayerSwingState, stateAfter);
-  }
-  if (started <= 0 || (stateAfter & 0x100u) == 0) {
-    safeWrite(p + offsets::kPlayerSwingTicks, static_cast<int32_t>(-1));
-    safeWrite(p + offsets::kPlayerSwingState,
-              static_cast<uint16_t>(0x100u | kAttackSwingSource));
-    safeWrite(p + offsets::kPlayerSwingTime, 0.0f);
-    safeWrite(p + offsets::kPlayerSwingTimePrev, 0.0f);
-  }
+  const bool active = (stateAfter & 0x100u) != 0;
   g_lastSwingTick.store(g_tickCount.load(std::memory_order_relaxed),
                         std::memory_order_relaxed);
-  g_swingTriggers.fetch_add(1, std::memory_order_relaxed);
-  return true;
+  const int n = g_swingTriggers.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n <= 8) {
+    aimbot::diagLog(kTag,
+                    "swing #%d player=%p started=%d source=%d "
+                    "counter %d->%d state 0x%x->0x%x active=%d",
+                    n, swingPlayer, started ? 1 : 0,
+                    offsets::kActorSwingSourceAttack,
+                    static_cast<int>(counterBefore),
+                    static_cast<int>(counterAfter),
+                    static_cast<unsigned>(stateBefore),
+                    static_cast<unsigned>(stateAfter), active ? 1 : 0);
+  }
+  return started > 0 || active;
 }
 
 uint32_t ClientBridge::getActorCategories(void *actor) const {

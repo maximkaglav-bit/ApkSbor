@@ -60,9 +60,9 @@ final class MovementNative {
     static native void nativeSetStepEnabled(boolean enabled);
     static native boolean nativeIsStepEnabled();
     static native void nativeSetStepHeight(float height);
-    static native void nativeSetBlockFlyEnabled(boolean enabled);
-    static native boolean nativeIsBlockFlyEnabled();
-    static native void nativeSetBlockFlyDelay(int ticks);
-    static native void nativeSetBlockFlyBehind(boolean enabled);
+    static native void nativeSetInventoryMoveEnabled(boolean enabled);
+    static native boolean nativeIsInventoryMoveEnabled();
+    static native void nativeSetInventoryMoveInput(float right, float forward);
+    static native void nativeSetInventoryMoveMenuOpen(boolean open);
     static native void nativeSetDebug(boolean enabled);
 }

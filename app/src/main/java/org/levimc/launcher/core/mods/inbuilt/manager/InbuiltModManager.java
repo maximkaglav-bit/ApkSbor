@@ -19,8 +19,6 @@ public class InbuiltModManager {
     private static final String KEY_FLY_VERTICAL = "fly_vertical_speed";
     private static final String KEY_FLY_GLIDE = "fly_glide_speed";
     private static final String KEY_STEP_HEIGHT = "step_height";
-    private static final String KEY_BLOCK_FLY_DELAY = "blockfly_delay";
-    private static final String KEY_BLOCK_FLY_BEHIND = "blockfly_behind";
     private static final String KEY_SPEED_MODE = "speed_mode";
     private static final String KEY_SPEED_AUTO_SPRINT = "speed_auto_sprint";
     private static final String KEY_SPEED_DEBUG = "speed_debug";
@@ -163,8 +161,6 @@ public class InbuiltModManager {
     private static final float DEFAULT_FLY_VERTICAL = 0.25f;
     private static final float DEFAULT_FLY_GLIDE = 0.06f;
     private static final float DEFAULT_STEP_HEIGHT = 1.0f;
-    private static final int DEFAULT_BLOCK_FLY_DELAY = 3;
-    private static final boolean DEFAULT_BLOCK_FLY_BEHIND = true;
     private static final int DEFAULT_SPEED_MODE = 0;
     private static final boolean DEFAULT_SPEED_AUTO_SPRINT = true;
     private static final boolean DEFAULT_SPEED_DEBUG = false;
@@ -221,10 +217,10 @@ public class InbuiltModManager {
     private static final boolean DEFAULT_TRIGGER_BOT_TARGET_PLAYERS = true;
     private static final boolean DEFAULT_TRIGGER_BOT_TARGET_MOBS = true;
     private static final boolean DEFAULT_TRIGGER_BOT_HUMANIZATION = true;
-    private static final int DEFAULT_TRIGGER_BOT_INTERVAL = 500;
+    private static final int DEFAULT_TRIGGER_BOT_INTERVAL = 520;
     private static final int DEFAULT_TRIGGER_BOT_INTERVAL_JITTER = 50;
-    private static final int DEFAULT_TRIGGER_BOT_CPS_MIN = 8;
-    private static final int DEFAULT_TRIGGER_BOT_CPS_MAX = 12;
+    private static final int DEFAULT_TRIGGER_BOT_CPS_MIN = 1;
+    private static final int DEFAULT_TRIGGER_BOT_CPS_MAX = 2;
     private static final boolean DEFAULT_TRIGGER_BOT_RANDOMIZE = true;
     private static final boolean DEFAULT_TRIGGER_BOT_AUTO_JUMP = false;
     private static final int DEFAULT_TRIGGER_BOT_SKIP_CHANCE = 0;
@@ -266,7 +262,7 @@ public class InbuiltModManager {
         SharedPreferences.Editor editor = prefs.edit();
         for (String modId : new String[]{
                 ModIds.AUTO_SPRINT, ModIds.SPEED, ModIds.FLY, ModIds.STEP,
-                ModIds.BLOCK_FLY, ModIds.AIM_ASSIST, ModIds.ESP,
+                ModIds.INVENTORY_MOVE, ModIds.AIM_ASSIST, ModIds.ESP,
                 ModIds.FULLBRIGHT, ModIds.TRIGGER_BOT, ModIds.SWING,
                 ModIds.NAME_TAGS, ModIds.TARGET_ESP, ModIds.FRIEND}) {
             editor.putBoolean(KEY_INBUILT_MOD_ENABLED_PREFIX + modId, false);
@@ -280,7 +276,7 @@ public class InbuiltModManager {
         SharedPreferences.Editor editor = prefs.edit();
         for (String modId : new String[]{
                 ModIds.AUTO_SPRINT, ModIds.SPEED, ModIds.FLY, ModIds.STEP,
-                ModIds.BLOCK_FLY, ModIds.AIM_ASSIST, ModIds.ESP,
+                ModIds.INVENTORY_MOVE, ModIds.AIM_ASSIST, ModIds.ESP,
                 ModIds.FULLBRIGHT, ModIds.TRIGGER_BOT, ModIds.SWING,
                 ModIds.NAME_TAGS, ModIds.TARGET_ESP, ModIds.FRIEND}) {
             editor.putBoolean(KEY_OVERLAY_SHORTCUT_PREFIX + modId, false);
@@ -423,23 +419,6 @@ public class InbuiltModManager {
 
     public void setStepHeight(float height) {
         prefs.edit().putFloat(KEY_STEP_HEIGHT, clampF(height, 0.6f, 10.0f)).apply();
-    }
-
-    public int getBlockFlyDelay() {
-        return Math.max(1, Math.min(10,
-                prefs.getInt(KEY_BLOCK_FLY_DELAY, DEFAULT_BLOCK_FLY_DELAY)));
-    }
-
-    public void setBlockFlyDelay(int ticks) {
-        prefs.edit().putInt(KEY_BLOCK_FLY_DELAY, Math.max(1, Math.min(10, ticks))).apply();
-    }
-
-    public boolean isBlockFlyBehind() {
-        return prefs.getBoolean(KEY_BLOCK_FLY_BEHIND, DEFAULT_BLOCK_FLY_BEHIND);
-    }
-
-    public void setBlockFlyBehind(boolean enabled) {
-        prefs.edit().putBoolean(KEY_BLOCK_FLY_BEHIND, enabled).apply();
     }
 
     public boolean isSpeedAutoSprint() {
@@ -1292,13 +1271,13 @@ public class InbuiltModManager {
     }
 
     public int getTriggerBotInterval() {
-        return Math.max(100, Math.min(1200,
+        return Math.max(520, Math.min(1200,
                 prefs.getInt(KEY_TRIGGER_BOT_INTERVAL, DEFAULT_TRIGGER_BOT_INTERVAL)));
     }
 
     public void setTriggerBotInterval(int intervalMs) {
         prefs.edit().putInt(KEY_TRIGGER_BOT_INTERVAL,
-                Math.max(100, Math.min(1200, intervalMs))).apply();
+                Math.max(520, Math.min(1200, intervalMs))).apply();
     }
 
     public int getTriggerBotIntervalJitter() {
@@ -1312,23 +1291,23 @@ public class InbuiltModManager {
     }
 
     public int getTriggerBotCpsMin() {
-        return Math.max(1, Math.min(20,
+        return Math.max(1, Math.min(2,
                 prefs.getInt(KEY_TRIGGER_BOT_CPS_MIN, DEFAULT_TRIGGER_BOT_CPS_MIN)));
     }
 
     public void setTriggerBotCpsMin(int cps) {
         prefs.edit().putInt(KEY_TRIGGER_BOT_CPS_MIN,
-                Math.max(1, Math.min(20, cps))).apply();
+                Math.max(1, Math.min(2, cps))).apply();
     }
 
     public int getTriggerBotCpsMax() {
-        return Math.max(getTriggerBotCpsMin(), Math.min(20,
+        return Math.max(getTriggerBotCpsMin(), Math.min(2,
                 prefs.getInt(KEY_TRIGGER_BOT_CPS_MAX, DEFAULT_TRIGGER_BOT_CPS_MAX)));
     }
 
     public void setTriggerBotCpsMax(int cps) {
         prefs.edit().putInt(KEY_TRIGGER_BOT_CPS_MAX,
-                Math.max(1, Math.min(20, cps))).apply();
+                Math.max(1, Math.min(2, cps))).apply();
     }
 
     public boolean isTriggerBotRandomize() {
@@ -1371,7 +1350,6 @@ public class InbuiltModManager {
         if (ModIds.SPEED.equals(modId)) return KeyEvent.KEYCODE_V;
         if (ModIds.FLY.equals(modId)) return KeyEvent.KEYCODE_H;
         if (ModIds.STEP.equals(modId)) return KeyEvent.KEYCODE_J;
-        if (ModIds.BLOCK_FLY.equals(modId)) return KeyEvent.KEYCODE_K;
         if (ModIds.AIM_ASSIST.equals(modId)) return KeyEvent.KEYCODE_B;
         if (ModIds.TRIGGER_BOT.equals(modId)) return KeyEvent.KEYCODE_G;
         if (ModIds.ESP.equals(modId)) return KeyEvent.KEYCODE_N;
@@ -1411,12 +1389,14 @@ public class InbuiltModManager {
 
     public int getOverlayButtonSize(String modId) {
         String key = KEY_OVERLAY_BUTTON_SIZE_PREFIX + modId;
-        if (prefs.contains(key)) return prefs.getInt(key, DEFAULT_OVERLAY_BUTTON_SIZE);
+        int defaultSize = ModIds.INVENTORY_MOVE.equals(modId)
+                ? 100 : DEFAULT_OVERLAY_BUTTON_SIZE;
+        if (prefs.contains(key)) return prefs.getInt(key, defaultSize);
         String sharedId = sharedOverlaySettingsId(modId);
         if (sharedId != null && !sharedId.equals(modId)) {
-            return prefs.getInt(KEY_OVERLAY_BUTTON_SIZE_PREFIX + sharedId, DEFAULT_OVERLAY_BUTTON_SIZE);
+            return prefs.getInt(KEY_OVERLAY_BUTTON_SIZE_PREFIX + sharedId, defaultSize);
         }
-        return DEFAULT_OVERLAY_BUTTON_SIZE;
+        return defaultSize;
     }
 
     public void setOverlayButtonSize(String modId, int sizeDp) {

@@ -663,8 +663,8 @@
     <string name="inbuilt_mod_fly_desc">Зависание, планирование и свободное движение в воздухе</string>
     <string name="inbuilt_mod_step">Шаг</string>
     <string name="inbuilt_mod_step_desc">Подъём на блоки и уступы без прыжка</string>
-    <string name="inbuilt_mod_blockfly">BlockFly</string>
-    <string name="inbuilt_mod_blockfly_desc">Ставит блоки под собой и позади при движении</string>
+    <string name="inbuilt_mod_inventory_move">Inventory Move</string>
+    <string name="inbuilt_mod_inventory_move_desc">Движение экранным джойстиком при открытых инвентарях и меню</string>
     <string name="mod_config_speed_multiplier">Прибавка скорости (% к базовой)</string>
     <string name="mod_config_speed_mode">Где ускорять</string>
     <string name="mod_config_speed_mode_air">В воздухе</string>
@@ -675,7 +675,7 @@
     <string name="speed_mod_unavailable">Модуль Speed недоступен для этой версии игры</string>
     <string name="fly_mod_unavailable">Модуль Fly недоступен для этой версии игры</string>
     <string name="step_mod_unavailable">Модуль Step недоступен для этой версии игры</string>
-    <string name="blockfly_mod_unavailable">Модуль BlockFly недоступен для этой версии игры</string>
+    <string name="inventory_move_mod_unavailable">Модуль Inventory Move недоступен для этой версии игры</string>
     <string name="mod_config_fly_mode">Режим полёта</string>
     <string name="mod_config_fly_mode_hover">Зависание</string>
     <string name="mod_config_fly_mode_glide">Планирование</string>
@@ -683,8 +683,6 @@
     <string name="mod_config_fly_vertical_speed">Вертикальная скорость (блоков/тик)</string>
     <string name="mod_config_fly_glide_speed">Скорость снижения при планировании</string>
     <string name="mod_config_step_height">Высота шага (блоки)</string>
-    <string name="mod_config_blockfly_delay">Задержка установки (тики)</string>
-    <string name="mod_config_blockfly_behind">Также ставить позади</string>
     <string name="inbuilt_mod_aim_assist">Аим-ассист</string>
     <string name="inbuilt_mod_aim_assist_desc">Плавная наводка камеры на игроков</string>
     <string name="inbuilt_mod_esp">ESP (Хитбоксы)</string>

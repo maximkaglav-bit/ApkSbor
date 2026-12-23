@@ -1477,7 +1477,7 @@ public class ModMenuOverlay {
             case "speed":
             case "fly":
             case "step":
-            case "blockfly":
+            case "inventory_move":
             case "zoom":
             case "snaplook":
             case "gyro":

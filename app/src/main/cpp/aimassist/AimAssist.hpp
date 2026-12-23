@@ -102,11 +102,11 @@ struct Settings {
   bool triggerBot = false;
   int triggerDelayMs = 25;
   // Пауза между ударами триггера (мс). Реакция берётся из triggerDelayMs.
-  int triggerIntervalMs = 500;
-  // TriggerBot CPS (1..20). When randomization is on, a fresh CPS in the
-  // configured range is chosen for every hit; otherwise cpsMin is used.
-  int triggerCpsMin = 8;
-  int triggerCpsMax = 12;
+  int triggerIntervalMs = 520;
+  // TriggerBot CPS (1..2: Bedrock's 500 ms hurt immunity allows at most 2
+  // registered hits per second). Randomization picks a fresh value per hit.
+  int triggerCpsMin = 1;
+  int triggerCpsMax = 2;
   bool triggerRandomize = true;
   bool triggerAutoJump = false;
 
@@ -534,6 +534,79 @@ private:
   float m_faWantFatigue = 1.0f;
   float m_faFatigue = 1.0f;
   int64_t m_faNextFatigueAt = 0;
+  // v8 session profile: distribution shapes, cut points and probabilities
+  // are drawn per enable, not only scales, so two sessions differ in shape.
+  float m_sessReactBase = 112.0f;
+  float m_sessReactSigma = 0.30f;
+  float m_sessReactMixProb = 0.12f;
+  float m_sessReactEccCoef = 17.0f;
+  float m_sessAuthW1 = 0.60f;
+  float m_sessAuthW2 = 0.87f;
+  int m_sessAuthT1Lo = 1, m_sessAuthT1Hi = 10;
+  int m_sessAuthT2Lo = 11, m_sessAuthT2Hi = 24;
+  int m_sessAuthT3Lo = 25, m_sessAuthT3Hi = 44;
+  int m_sessAuthMaxAge = 72;
+  float m_sessDriftTol = 1.5f;
+  float m_sessClickDouble = 0.09f;
+  float m_sessClickExtra = 0.08f;
+  float m_sessBurstLenLo = 2.0f, m_sessBurstLenHi = 6.0f;
+  float m_sessBurstPauseLo = 150.0f, m_sessBurstPauseHi = 520.0f;
+  float m_sessRestProb = 0.16f;
+  float m_sessBlinkProb = 0.42f;
+  float m_sessSlipProbBig = 0.10f;
+  float m_sessSlipTau = 0.24f;
+  float m_sessGainNoiseSig = 0.05f;
+  float m_sessPlacementAmp = 0.70f;
+  float m_sessPlacementPitchMix = 0.24f;
+  float m_sessApproachCurve = 0.05f;
+  float m_sessSaccadeProb = 0.62f;
+  float m_sessSaccadeShape = 0.34f;
+  float m_sessOvershootProb = 0.36f;
+  float m_sessOvershootLo = 0.02f;
+  float m_sessOvershootHi = 0.075f;
+  float m_sessFrameCapRate = 470.0f;
+  float m_sessFrameCapBonus = 4.0f;
+  float m_sessDzEnterLo = 0.12f;
+  float m_sessDzEnterHi = 0.30f;
+  float m_sessMissBase = 0.021f;
+  float m_sessNearTieProb = 0.18f;
+  float m_sessSwitchGateMs = 30.0f;
+  float m_sessJerkTauLo = 0.010f;
+  float m_sessJerkTauHi = 0.024f;
+  float m_sessSpeedJitter = 0.08f;
+  float m_sessDzExitLo = 0.65f;
+  float m_sessDzExitHi = 1.65f;
+  float m_sessDzEnterClampHi = 0.75f;
+  float m_sessPlaceBase = 0.55f;
+  float m_sessFatigueStart = 1.04f;
+  float m_sessFatigueHalfSec = 420.0f;
+  float m_sessGainNoiseTauLo = 0.035f;
+  float m_sessGainNoiseTauHi = 0.090f;
+  float m_sessSaccPeakCap = 980.0f;
+  float m_sessSaccT0 = 0.034f;
+  float m_sessSaccTPerDeg = 0.0019f;
+  float m_sessRestLoMs = 70.0f;
+  float m_sessRestHiMs = 240.0f;
+  float m_sessDropDurLoMs = 45.0f;
+  float m_sessDropDurHiMs = 130.0f;
+  float m_sessInattProb = 0.025f;
+  float m_sessNearTieBand = 1.35f;
+  float m_sessReactionFloor = 52.0f;
+  float m_sessReactionCeil = 380.0f;
+  float m_sessAuthTail = 1.0f;
+  float m_sessSaccOvershoot = 0.045f;
+  float m_sessSaccHypo = 0.965f;
+  float m_sessSaccArc = 0.055f;
+  float m_sessMicroProb = 0.35f;
+  float m_sessPauseGapLo = 900.0f;
+  float m_sessPauseGapHi = 3400.0f;
+  float m_sessPauseDropProb = 0.18f;
+  float m_sessInattLoMs = 260.0f;
+  float m_sessInattHiMs = 620.0f;
+  float m_sessClickRhythmZ = 1.0f;
+  int64_t m_sessMouseGridDriftAt = 0;
+  float m_sessTickCapDeg = 34.0f;
+  float m_sessEngGridScale = 1.0f;
   // Manual click coordination. A manual swing must not overlap a module
   // attack, and the aim controller must stop moving the camera for a short
   // window so the rotation the server already has stays the rotation of the
@@ -981,6 +1054,26 @@ private:
   int64_t m_faNextBlinkAt = 0, m_faBlinkUntil = 0;
   float m_faBlinkYaw = 0.0f, m_faBlinkPitch = 0.0f;
   float m_faBlinkWantYaw = 0.0f, m_faBlinkWantPitch = 0.0f;
+  // v8 fast motor: per-engagement tempo, open-loop primary saccade (skewed
+  // velocity profile + lateral arc), decaying approach arc, and a fast
+  // correlated gain-noise term so acceleration is not a deterministic curve.
+  float m_faSessionSec = 0.0f;
+  float m_faEngTempo = 1.0f;
+  float m_faFrameCapRate = 470.0f;
+  float m_faFrameCapBonus = 4.0f;
+  float m_faSaccadePeakCap = 980.0f;
+  float m_faGainNoise = 1.0f;
+  float m_faGainNoiseTau = 0.06f;
+  float m_faGainNoiseSig = 0.05f;
+  float m_faArcAngle = 0.0f;
+  float m_faTickCapScale = 0.92f;
+  bool m_faSaccadeActive = false;
+  float m_faSaccadeElapsedMs = 0.0f;
+  float m_faSaccadeDurMs = 80.0f;
+  float m_faSaccadeAmp = 0.0f;
+  float m_faSaccadeDirYaw = 0.0f, m_faSaccadeDirPitch = 0.0f;
+  float m_faSaccadeCurve = 0.0f;
+  float m_faSaccadeCdf[33]{};
 
   // ---- Killaura v2: natural visible aim, click and crit model ----
   struct KaV2State {

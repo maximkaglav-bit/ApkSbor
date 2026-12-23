@@ -8,7 +8,7 @@ public final class ModIds {
     public static final String SPEED = "speed";
     public static final String FLY = "fly";
     public static final String STEP = "step";
-    public static final String BLOCK_FLY = "blockfly";
+    public static final String INVENTORY_MOVE = "inventory_move";
     public static final String AIM_ASSIST = "aim_assist";
     public static final String KILLAURA = "killaura";
     public static final String ESP = "esp";

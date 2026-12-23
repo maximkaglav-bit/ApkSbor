@@ -442,13 +442,14 @@ void AimAssist::setTriggerDelay(int delayMs) {
 
 void AimAssist::setTriggerInterval(int intervalMs) {
   std::lock_guard<std::mutex> lock(m_settingsMutex);
-  m_settings.triggerIntervalMs = std::max(150, std::min(2000, intervalMs));
+  // Bedrock's 500 ms hurt-immunity window: anything faster is a wasted packet.
+  m_settings.triggerIntervalMs = std::max(520, std::min(2000, intervalMs));
 }
 
 void AimAssist::setTriggerCps(int minCps, int maxCps) {
   std::lock_guard<std::mutex> lock(m_settingsMutex);
-  const int lo = std::max(1, std::min(20, minCps));
-  const int hi = std::max(lo, std::min(20, maxCps));
+  const int lo = std::max(1, std::min(2, minCps));
+  const int hi = std::max(lo, std::min(2, maxCps));
   m_settings.triggerCpsMin = lo;
   m_settings.triggerCpsMax = hi;
 }
@@ -985,34 +986,50 @@ void AimAssist::updateVisual(float dt) {
   if (settings.fastAim) {
     if (m_lastAimActor != m_target.actor) {
       m_lastAimActor = m_target.actor;
-      // Human reaction: log-normal (right-skewed tail toward 300-400 ms,
-      // occasional attention lapse) scaled by the per-session profile, not a
-      // bounded uniform that never exceeds its support.
+      // Human reaction (v8): session-shaped log-normal with a per-session
+      // fast anticipatory component, eccentricity coefficient and lapse
+      // probability. Median ~85-150 ms rather than the v7 ~140-200 ms.
+      const float dy0 = shortestDelta(current.yaw, m_target.yaw);
+      const float dp0 = m_target.pitch - current.pitch;
+      const float ecc0 = std::sqrt(dy0 * dy0 + dp0 * dp0);
       float reactionF = 0.0f;
       if (settings.antiCheatMode) {
-        const float dy0 = shortestDelta(current.yaw, m_target.yaw);
-        const float dp0 = m_target.pitch - current.pitch;
-        const float ecc0 = std::sqrt(dy0 * dy0 + dp0 * dp0);
         const float med =
-            (138.0f + 17.0f * std::log2(1.0f + ecc0 / 7.0f)) *
+            (m_sessReactBase +
+             m_sessReactEccCoef * std::log2(1.0f + ecc0 / 7.0f)) *
             m_sessReactionScale;
-        reactionF = drawReactionMs(med, 0.30f, 85.0f, 420.0f);
-        if (randomFloat(0.0f, 1.0f) < 0.06f) {
-          reactionF += randomInt(70, 190);
+        if (randomFloat(0.0f, 1.0f) < m_sessReactMixProb) {
+          reactionF = drawReactionMs(med * randomFloat(0.48f, 0.76f),
+                                     m_sessReactSigma * 0.8f,
+                                     m_sessReactionFloor * 0.85f,
+                                     m_sessReactionCeil * 0.70f);
+        } else {
+          reactionF = drawReactionMs(med, m_sessReactSigma,
+                                     m_sessReactionFloor, m_sessReactionCeil);
         }
-        reactionF = clampf(reactionF, 85.0f, 600.0f);
+        if (randomFloat(0.0f, 1.0f) < 0.05f) {
+          reactionF += static_cast<float>(randomInt(55, 170));
+        }
+        if (randomFloat(0.0f, 1.0f) < m_sessInattProb) {
+          reactionF += randomFloat(m_sessInattLoMs, m_sessInattHiMs);
+        }
+        reactionF = clampf(reactionF, m_sessReactionFloor * 0.85f, 720.0f);
       } else {
         reactionF = static_cast<float>(randomInt(0, 25));
       }
       m_aimEngageAtMs = aimNow + static_cast<int64_t>(reactionF);
-      m_fastTimeScale = randomFloat(0.85f, 1.12f);
-      m_fastSpeedScale = randomFloat(0.9f, 1.1f);
-      m_fastStealthScale = randomFloat(0.65f, 1.35f);
+      m_fastTimeScale = randomFloat(0.72f, 1.16f);
+      m_fastSpeedScale = clampf(
+          randomFloat(0.90f, 1.30f) * (1.0f + m_sessSpeedJitter * gaussRandom()),
+          0.76f, 1.48f);
+      m_fastStealthScale = randomFloat(0.70f, 1.30f);
       m_nextFastPauseMs =
           aimNow +
           static_cast<int64_t>(
-              (settings.antiCheatMode ? randomInt(1100, 2600) : 60000) /
-              clampf(m_sessPauseScale, 0.7f, 1.5f));
+              (settings.antiCheatMode
+                   ? randomFloat(m_sessPauseGapLo, m_sessPauseGapHi)
+                   : 60000.0f) /
+              clampf(m_sessPauseScale, 0.6f, 1.6f));
       m_fastPauseIsDrop = false;
       m_fastPauseUntilMs = 0;
       resetHumanProfile();
@@ -1499,11 +1516,14 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
       const Target &c = candidates[i];
       if (c.actor == chosen.actor) continue;
       const bool close =
-          anglePrio ? (c.angle <= chosen.angle * 1.35f + 1.5f)
-                    : (c.distance <= chosen.distance + 1.8f);
+          anglePrio
+              ? (c.angle <= chosen.angle * m_sessNearTieBand +
+                                0.6f + 2.0f * (m_sessNearTieBand - 1.18f))
+              : (c.distance <= chosen.distance +
+                                  0.6f + 3.0f * (m_sessNearTieBand - 1.18f));
       if (close && poolCount < 4) pool[poolCount++] = c;
     }
-    if (poolCount > 0 && randomFloat(0.0f, 1.0f) < 0.16f) {
+    if (poolCount > 0 && randomFloat(0.0f, 1.0f) < m_sessNearTieProb) {
       chosen = pool[randomInt(0, poolCount - 1)];
     }
   }
@@ -1955,7 +1975,6 @@ void AimAssist::kaHumanStep(float dt, const Settings &settings, void *player,
   }
 
   constexpr float kTau = 6.2831853f;
-  const float ts = static_cast<float>(now) * 0.001f;
 
   if (target != m_kaHlActor) {
     m_kaHlActor = target;
@@ -2005,14 +2024,15 @@ void AimAssist::kaHumanStep(float dt, const Settings &settings, void *player,
 
     // Fresh motor profile for every engagement; a fixed profile for a whole
     // session is a fingerprint.
-    m_kaHlD0 = randomFloat(0.019f, 0.026f);
-    m_kaHlKD = randomFloat(0.0020f, 0.0027f);
-    m_kaHlPeakCap = randomFloat(500.0f, 760.0f);
-    m_kaHlPursuitGain = randomFloat(0.68f, 0.93f);
+    m_kaHlD0 = randomFloat(0.016f, 0.024f);
+    m_kaHlKD = randomFloat(0.0017f, 0.0024f);
+    m_kaHlPeakCap = clampf(randomFloat(640.0f, 920.0f) * m_sessSpeedScale,
+                           540.0f, 1040.0f);
+    m_kaHlPursuitGain = randomFloat(0.76f, 1.02f);
     m_kaHlPredLead = randomFloat(0.04f, 0.14f);
-    m_kaHlLatencyS = randomFloat(0.045f, 0.090f);
+    m_kaHlLatencyS = randomFloat(0.038f, 0.078f);
     m_kaHlCatchThresh = randomFloat(2.4f, 4.6f);
-    m_kaHlSettleThresh = randomFloat(0.9f, 1.8f);
+    m_kaHlSettleThresh = randomFloat(0.8f, 1.6f);
     m_kaHlOvershootProb = randomFloat(0.10f, 0.30f);
     m_kaHlOvershootAmp = randomFloat(0.04f, 0.11f);
     m_kaHlArcScale = randomFloat(-1.0f, 1.2f);
@@ -2026,17 +2046,22 @@ void AimAssist::kaHumanStep(float dt, const Settings &settings, void *player,
     const float dy = shortestDelta(cur.yaw, targetYaw);
     const float dp = targetPitch - cur.pitch;
     const float ecc = std::sqrt(dy * dy + dp * dp);
-    float rt = 255.0f + 88.0f * std::log2(1.0f + ecc / 6.0f) +
-               randomFloat(-35.0f, 110.0f);
-    rt = clampf(rt, 255.0f, 690.0f);
+    float rt = drawReactionMs(
+        (m_sessReactBase * 1.15f + m_sessReactEccCoef * 0.8f *
+                                       std::log2(1.0f + ecc / 6.0f)) *
+            m_sessReactionScale,
+        m_sessReactSigma, m_sessReactionFloor, m_sessReactionCeil);
+    if (randomFloat(0.0f, 1.0f) < m_sessInattProb) {
+      rt += randomFloat(m_sessInattLoMs, m_sessInattHiMs);
+    }
     const float warm = clampf(m_humWarmup, 0.0f, 1.0f);
     const float eng = clampf(m_humEnergy, 0.6f, 1.0f);
     const float strs = clampf(m_humStress, 0.0f, 1.0f);
     const float rtMod =
-        clampf(1.22f - 0.38f * warm + 0.25f * (1.0f - eng) -
-                   0.20f * strs + randomFloat(-0.08f, 0.10f),
-               0.62f, 1.62f);
-    rt *= rtMod;
+        clampf(1.28f - 0.42f * warm + 0.22f * (1.0f - eng) -
+                   0.18f * strs + randomFloat(-0.08f, 0.10f),
+               0.60f, 1.55f);
+    rt = clampf(rt * rtMod, m_sessReactionFloor * 0.85f, 650.0f);
     m_kaHlReactUntil = now + static_cast<int64_t>(rt);
     return;
   }
@@ -2263,8 +2288,8 @@ void AimAssist::kaHumanStep(float dt, const Settings &settings, void *player,
           }
         }
         m_kaHlState = 2;
-        m_kaHlStateUntil = now + randomInt(60, 210);
-        m_kaHlMicroLeft = randomInt(0, 3);
+        m_kaHlStateUntil = now + randomInt(40, 150);
+        m_kaHlMicroLeft = randomInt(0, 2);
       }
     } else if (m_kaHlState == 2) {
       // Post-saccadic glissade plus corrective micro-saccades.
@@ -2297,7 +2322,7 @@ void AimAssist::kaHumanStep(float dt, const Settings &settings, void *player,
           gainNow * revScale * m_kaHlTgtVelPitch + errPitch * 1.0f;
       const float vmag = std::sqrt(desiredYawVel * desiredYawVel +
                                    desiredPitchVel * desiredPitchVel);
-      const float pmax = 135.0f * fatigueGain;
+      const float pmax = 165.0f * fatigueGain * clampf(m_sessSpeedScale, 0.85f, 1.25f);
       if (vmag > pmax) {
         desiredYawVel *= pmax / vmag;
         desiredPitchVel *= pmax / vmag;
@@ -2318,7 +2343,7 @@ void AimAssist::kaHumanStep(float dt, const Settings &settings, void *player,
             m_kaHlCatchThresh * (0.80f + 0.70f * speedFactor) *
             (1.0f + 0.22f * stressNow) * (1.18f - 0.18f * energyNow);
         if (now >= m_humNextFixAt) {
-          m_humNextFixAt = now + randomInt(240, 900);
+          m_humNextFixAt = now + randomInt(170, 700);
           if (tSpeed < 70.0f && errMag > 0.30f) {
             // Fixation drift correction: small frequent micro-saccades while
             // the target stands still.
@@ -2328,16 +2353,16 @@ void AimAssist::kaHumanStep(float dt, const Settings &settings, void *player,
           } else if (now >= m_kaHlNextPauseAt &&
                      randomFloat(0.0f, 1.0f) < 0.55f) {
             m_kaHlState = 4;
-            m_kaHlPauseUntil = now + randomInt(45, 120);
-            m_kaHlNextPauseAt = now + randomInt(1600, 5200);
+            m_kaHlPauseUntil = now + randomInt(32, 88);
+            m_kaHlNextPauseAt = now + randomInt(1800, 5600);
           }
         } else if (errMag > dynThresh) {
           kaHlStartSaccade(errYaw, errPitch, randomFloat(0.85f, 1.0f), true);
         } else if (now >= m_kaHlNextPauseAt &&
-                   randomFloat(0.0f, 1.0f) < 0.55f) {
+                   randomFloat(0.0f, 1.0f) < 0.50f) {
           m_kaHlState = 4;
-          m_kaHlPauseUntil = now + randomInt(45, 120);
-          m_kaHlNextPauseAt = now + randomInt(1600, 5200);
+          m_kaHlPauseUntil = now + randomInt(32, 88);
+          m_kaHlNextPauseAt = now + randomInt(1800, 5600);
         }
       }
     } else if (m_kaHlState == 4) {
@@ -2375,20 +2400,19 @@ void AimAssist::kaHumanStep(float dt, const Settings &settings, void *player,
   stepYaw = clampf(stepYaw, -capYaw, capYaw);
   stepPitch = clampf(stepPitch, -capPitch, capPitch);
 
-  m_humTremPhY += dt * m_humTremHzY * kTau;
-  m_humTremPhP += dt * m_humTremHzP * kTau;
+  // v8: the 7.5-12 Hz sine tremor (amplitude-modulated by two more sines)
+  // is gone. A few narrow spectral lines are the easiest feature for a
+  // frequency-domain model to learn. Residual hand tremor is the broadband
+  // OU velocity already integrated in m_kaHlTremYaw/Pitch, scaled by stress
+  // and energy like before.
   const float tremAmpY = m_humTremAmpY *
                          (0.75f + 0.45f * stressNow +
                           0.50f * (1.0f - energyNow));
   const float tremAmpP = m_humTremAmpP *
                          (0.75f + 0.45f * stressNow +
                           0.50f * (1.0f - energyNow));
-  const float tremorYaw =
-      m_kaHlTremYaw + tremAmpY * std::sin(m_humTremPhY) *
-                          (0.8f + 0.2f * std::sin(ts * 0.43f * kTau + 0.7f));
-  const float tremorPitch =
-      m_kaHlTremPitch + tremAmpP * std::sin(m_humTremPhP) *
-                            (0.8f + 0.2f * std::sin(ts * 0.31f * kTau + 2.3f));
+  const float tremorYaw = m_kaHlTremYaw * (0.6f + tremAmpY * 6.0f);
+  const float tremorPitch = m_kaHlTremPitch * (0.6f + tremAmpP * 6.0f);
 
   const float frameNoiseYaw = randomFloat(-0.04f, 0.04f);
   const float frameNoisePitch = randomFloat(-0.035f, 0.035f);
@@ -3207,14 +3231,18 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
         randomInt(50, 92) / clampf(m_sessSpeedScale, 0.8f, 1.2f));
     // Visuomotor reaction time before the hand starts moving: session-scaled
     // log-normal with a rare attention lapse (v7).
-    int reaction = static_cast<int>(
-        drawReactionMs(165.0f * m_sessReactionScale, 0.30f, 95.0f, 420.0f));
+    int reaction = static_cast<int>(drawReactionMs(
+        m_sessReactBase * 1.05f * m_sessReactionScale, m_sessReactSigma,
+        m_sessReactionFloor, m_sessReactionCeil));
     if (settings.killauraReactionMs > 0.0f) {
       reaction =
           static_cast<int>(settings.killauraReactionMs) + randomInt(-25, 55);
     }
-    if (randomFloat(0.0f, 1.0f) < 0.12f) reaction += randomInt(60, 170);
-    kv.reactUntil = now + std::max(90, reaction);
+    if (randomFloat(0.0f, 1.0f) < 0.08f) reaction += randomInt(45, 140);
+    if (randomFloat(0.0f, 1.0f) < m_sessInattProb) {
+      reaction += static_cast<int>(randomFloat(m_sessInattLoMs, m_sessInattHiMs));
+    }
+    kv.reactUntil = now + std::max(static_cast<int>(m_sessReactionFloor * 0.85f), reaction);
   }
 
   // Slow motor profile variation: never a fixed loop gain for a session.
@@ -3516,9 +3544,10 @@ void AimAssist::updateManualAttackState(void *player, int64_t now) {
     // click are the classic "double hit / attack rate" anticheat marker.
     m_triggerSinceActor = nullptr;
     m_triggerSinceMs = 0;
-    // Bedrock grants 500 ms of hurt immunity after the manual hit. Do not
-    // spend a module transaction inside it (wasted duplicate packet).
-    const int64_t resume = now + randomInt(330, 480);
+    // Bedrock grants 500 ms of hurt immunity after the manual hit. A hit
+    // inside that window is discarded by the server, so leave a margin over
+    // the 10-tick window before the module may attack again.
+    const int64_t resume = now + randomInt(520, 620);
     if (m_nextAttackAtMs < resume) m_nextAttackAtMs = resume;
     if (m_kv.nextAttackAt < resume) m_kv.nextAttackAt = resume;
     m_kv.dwellSince = 0;
@@ -4015,23 +4044,6 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
   // Атака выполняется прямо здесь, на игровом потоке: тот же путь, что у
   // внутренних читов (Killaura/Aura) — GameMode::attack, без инъекции
   // касаний и без участия UI-потока.
-  if (settings.onlyCrit) {
-    // Keep the server-side sprint state clear for the whole fall, not just
-    // on the attack frame: the attack packet is processed before the next
-    // auth input, so the previous ticks must already be non-sprinting.
-    // This starts at the beginning of the descent, before the crit settle
-    // window, so the server has a non-sprint tick by the time we attack.
-    const float critGate = -std::max(0.10f, settings.critMinFallSpeed);
-    const bool descending =
-        player && m_vertVel <= critGate;
-    if (descending) {
-      if (m_fallingSinceMs == 0) m_fallingSinceMs = now;
-      combatstate::suppressSprint(150);
-      gameecs::setMoveSprinting(player, false);
-      gameecs::setSprintingFlag(player, false);
-    }
-  }
-
   if (m_triggerSinceActor != bestActor) {
     m_triggerSinceActor = bestActor;
     m_triggerSinceMs = now;
@@ -4051,18 +4063,25 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
     // sum of uniforms; the right tail and the rare "attention lapse" are what
     // make first-click latency look human over a long session.
     if (settings.antiCheatMode && !settings.killaura) {
+      // v8: faster and session-shaped. Median ~70-130 ms (was ~118 ms),
+      // mild right tail, rare inattention spike from the session profile.
       if (settings.onlyCrit) {
-        const int floorMs = static_cast<int>(
-            drawReactionMs(52.0f * m_sessReactionScale, 0.28f, 32.0f, 150.0f));
+        const int floorMs = static_cast<int>(drawReactionMs(
+            m_sessReactionFloor * 0.86f * m_sessReactionScale, 0.24f,
+            m_sessReactionFloor * 0.7f, 150.0f));
         m_triggerDelayForTargetMs =
             std::max(m_triggerDelayForTargetMs, floorMs);
       } else {
-        float react =
-            drawReactionMs(118.0f * m_sessReactionScale, 0.30f, 85.0f, 380.0f);
-        if (randomFloat(0.0f, 1.0f) < 0.16f) {
-          react += static_cast<float>(randomInt(70, 230));
+        float react = drawReactionMs(
+            m_sessReactBase * 0.92f * m_sessReactionScale, m_sessReactSigma,
+            m_sessReactionFloor, m_sessReactionCeil);
+        if (randomFloat(0.0f, 1.0f) < 0.10f) {
+          react += static_cast<float>(randomInt(45, 160));
         }
-        react = clampf(react, 85.0f, 430.0f);
+        if (randomFloat(0.0f, 1.0f) < m_sessInattProb) {
+          react += randomFloat(m_sessInattLoMs, m_sessInattHiMs);
+        }
+        react = clampf(react, m_sessReactionFloor, 560.0f);
         m_triggerDelayForTargetMs =
             std::max(m_triggerDelayForTargetMs, static_cast<int>(react));
       }
@@ -4102,12 +4121,13 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
   // process is not uniform i.i.d. noise.
   if (!settings.onlyCrit) {
     if (settings.humanize && m_lastSwitchMs != 0 &&
-        now - m_lastSwitchMs < 35) {
+        now - m_lastSwitchMs < m_sessSwitchGateMs) {
       return;
     }
     float missChance =
         std::max(settings.attackMissChance,
-                 settings.antiCheatMode ? 0.021f * m_sessMissScale : 0.0f);
+                 settings.antiCheatMode ? m_sessMissBase * m_sessMissScale
+                                        : 0.0f);
     if (m_lastMissSkipAt != 0 && now - m_lastMissSkipAt < 1500) {
       missChance = std::min(0.35f, missChance * 1.8f);
     }
@@ -4138,9 +4158,10 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
   if (m_authFireDelayMs <= 0) m_authFireDelayMs = drawAuthFireDelay();
   const int64_t authAge = now - authAt;
   // Fire shortly after the packet was written; never on a stale sample and
-  // never after the next tick's rotation could have replaced it.
-  if (authAge < m_authFireDelayMs || authAge > 72) {
-    if (authAge > 72) m_nextAttackAtMs = now + 8;
+  // never after the next tick's rotation could have replaced it. The window
+  // length is session-drawn (58-84 ms) so firing phase is not a constant.
+  if (authAge < m_authFireDelayMs || authAge > m_sessAuthMaxAge) {
+    if (authAge > m_sessAuthMaxAge) m_nextAttackAtMs = now + 8;
     return;
   }
   // Camera and committed rotation must agree: the hit must not be evaluated
@@ -4149,7 +4170,7 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
   const float driftPitch = view.pitch - authPitch;
   const float camDrift =
       std::sqrt(driftYaw * driftYaw + driftPitch * driftPitch);
-  if (camDrift > 1.5f) {
+  if (camDrift > m_sessDriftTol) {
     m_nextAttackAtMs = now + 15;
     return;
   }
@@ -4252,18 +4273,6 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
                       settings.onlyCrit ? 1 : 0);
     }
   }
-  // Only criticals need the server-side sprint state cleared. Doing it on
-  // every attack silently cancelled the player's sprint and made running
-  // fights feel like the trigger stopped working; normal sprint hits are
-  // valid vanilla behavior.
-  if (settings.onlyCrit) {
-    combatstate::suppressSprint(120);
-    if (player) {
-      gameecs::setMoveSprinting(player, false);
-      gameecs::setSprintingFlag(player, false);
-    }
-  }
-
   // Сервер проверяет reach по hit point, а не по центру AABB.
   if (settings.antiCheatMode) {
     const float hx = hitPoint.x - eye.x;
@@ -4280,6 +4289,7 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
   // но не может блокировать удар.
   bool attacked = m_bridge.attackActor(bestActor, hitPoint);
   if (attacked) {
+    // GameMode вернул успех: реальный удар ушёл, взмах уже запущен внутри.
     m_lastModuleAttackMs = now;
     m_authFireDelayMs = 0;
     if (m_externalAttack.load(std::memory_order_acquire) &&
@@ -4292,22 +4302,30 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
     Esp::instance().markTargetEspHit(bestActor);
     // Анимация взмаха применяется только к удару TriggerBot.
     m_bridge.armSwing();
-    // Bedrock gives the victim a 10-tick (500 ms) damage-immunity window.
-    // Attacking every 220 ms (the old default) meant every second packet was
-    // discarded and crit windows were wasted. Never schedule inside the
-    // window; a tiny positive jitter avoids a perfectly periodic packet.
-    const int cpsLo = std::max(1, std::min(20, settings.triggerCpsMin));
-    const int cpsHi = std::max(cpsLo, std::min(20, settings.triggerCpsMax));
+    // Bedrock grants the victim 10 ticks (500 ms) of hurt immunity. Any hit
+    // sent inside that window is discarded by the server, so the effective
+    // rate is capped at 2 CPS and the interval never drops below 520 ms.
+    const int cpsLo = std::max(1, std::min(2, settings.triggerCpsMin));
+    const int cpsHi = std::max(cpsLo, std::min(2, settings.triggerCpsMax));
     float cps = settings.triggerRandomize
                     ? randomFloat(static_cast<float>(cpsLo),
                                   static_cast<float>(cpsHi))
                     : static_cast<float>(cpsLo);
     if (settings.triggerRandomize && settings.antiCheatMode) {
-      // Session-level CPS character plus per-hit variation; not a fixed
-      // uniform band across every launch.
-      cps = clampf(cps + m_sessCpsBias * randomFloat(0.5f, 1.0f), 4.0f, 16.0f);
+      // Variations only slow the cadence in anti-cheat mode; never speed it
+      // below the hurt-immunity floor.
+      cps = clampf(cps * randomFloat(0.8f, 1.0f), 1.0f, 2.0f);
     }
-    const float baseInterval = 1000.0f / std::max(1.0f, cps);
+    const float cpsInterval = 1000.0f / std::max(1.0f, cps);
+    const float configuredInterval =
+        clampf(static_cast<float>(settings.triggerIntervalMs), 150.0f,
+               2000.0f);
+    constexpr int64_t kHurtImmunityMs = 500;
+    constexpr int64_t kHurtImmunityGuardMs = 20;
+    const int64_t minInterval = kHurtImmunityMs + kHurtImmunityGuardMs;
+    float baseInterval = std::max(cpsInterval, configuredInterval);
+    baseInterval =
+        std::max(baseInterval, static_cast<float>(minInterval));
     int64_t next = now + static_cast<int64_t>(baseInterval);
     if (settings.triggerRandomize) {
       // Humanize only when randomization is enabled; otherwise the selected
@@ -4324,28 +4342,31 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
                                                          maxJitter * 2)));
       next += jitter;
       if (settings.antiCheatMode) {
-        // v7 human click rhythm: bursts of clicks separated by short pauses
-        // (not a continuous fixed CPS stream), occasional double-click pairs
-        // and occasional longer hesitation.
+        // v7 human rhythm: pauses slow the cadence, never shorten the
+        // interval below the immunity floor (no double-click pairs).
         bool burstPause = false;
         if (m_clickBurstLeft <= 0) {
-          m_clickBurstLeft = randomInt(2, 6);
+          m_clickBurstLeft = randomInt(
+              static_cast<int>(m_sessBurstLenLo),
+              static_cast<int>(std::max(m_sessBurstLenLo + 1.0f,
+                                        m_sessBurstLenHi)));
           if (randomFloat(0.0f, 1.0f) < m_sessBurstiness) burstPause = true;
         } else {
           --m_clickBurstLeft;
         }
         if (burstPause) {
-          next = now + randomInt(150, 520);
-        } else if (randomFloat(0.0f, 1.0f) < 0.09f) {
-          // double-click pair (still >= 55 ms apart after the clamp below)
-          next = now + randomInt(55, 82);
+          next = now +
+                 static_cast<int64_t>(randomFloat(m_sessBurstPauseLo,
+                                                  m_sessBurstPauseHi));
         }
-        if (randomFloat(0.0f, 1.0f) < 0.08f) next += randomInt(70, 220);
+        if (randomFloat(0.0f, 1.0f) < m_sessClickExtra) {
+          next += randomInt(55, 190);
+        }
       } else if (randomFloat(0.0f, 1.0f) < 0.10f) {
         next += randomInt(80, 240);
       }
     }
-    m_nextAttackAtMs = std::max(now + 50, next);
+    m_nextAttackAtMs = std::max(now + minInterval, next);
   } else {
     // GameMode ещё не готов (меню/загрузка) — не долбим каждый кадр.
     m_nextAttackAtMs = now + 100;
@@ -4456,37 +4477,38 @@ void AimAssist::updateFastAimStealth(const Settings &settings, float dt) {
   }
 
   const int64_t now = nowMs();
-  const float pauseScale = clampf(m_sessPauseScale, 0.7f, 1.5f);
+  const float pauseScale = clampf(m_sessPauseScale, 0.6f, 1.6f);
   if (m_nextFastPauseMs == 0) {
-    m_nextFastPauseMs = now + static_cast<int64_t>(randomInt(900, 2200) / pauseScale);
-  }
-  // Короткая потеря точности — естественная микрокоррекция человека. Она
-  // не выключает доводку, а замедляет её, поэтому скорость трекинга
-  // непостоянна; иногда паузы идут сериями, как у живой руки.
-  if (now >= m_nextFastPauseMs && now >= m_fastPauseUntilMs) {
-    const float dropProb = clampf(0.12f + 0.14f * (pauseScale - 0.65f), 0.12f, 0.30f);
-    m_fastPauseIsDrop = randomFloat(0.0f, 1.0f) < dropProb;
-    const float durScale = clampf(pauseScale, 0.8f, 1.35f);
-    m_fastPauseUntilMs =
+    m_nextFastPauseMs =
         now + static_cast<int64_t>(
-                  (m_fastPauseIsDrop ? randomInt(70, 200)
-                                     : randomInt(45, 120)) *
-                  durScale);
-    const bool clustered = randomFloat(0.0f, 1.0f) < 0.24f;
+                  randomFloat(m_sessPauseGapLo, m_sessPauseGapHi) / pauseScale);
+  }
+  // Short tracking drop or micro-hesitation. v8: probability, duration range
+  // and gap range are session-drawn and shorter than v7 (45-130 ms drops,
+  // 35-90 ms hesitations) so the aim does not feel sluggish.
+  if (now >= m_nextFastPauseMs && now >= m_fastPauseUntilMs) {
+    m_fastPauseIsDrop = randomFloat(0.0f, 1.0f) < m_sessPauseDropProb;
+    const float durScale = clampf(pauseScale, 0.7f, 1.4f);
+    const float durLo = m_fastPauseIsDrop ? m_sessDropDurLoMs : 32.0f;
+    const float durHi =
+        m_fastPauseIsDrop ? m_sessDropDurHiMs : durLo + randomFloat(30.0f, 60.0f);
+    m_fastPauseUntilMs =
+        now + static_cast<int64_t>(randomFloat(durLo, durHi) * durScale);
+    const bool clustered = randomFloat(0.0f, 1.0f) < 0.22f;
     m_nextFastPauseMs =
         m_fastPauseUntilMs +
-        static_cast<int64_t>((clustered ? randomInt(280, 900)
-                                        : randomInt(1400, 4600)) /
-                             pauseScale);
+        static_cast<int64_t>(
+            (clustered ? randomFloat(240.0f, 780.0f)
+                       : randomFloat(m_sessPauseGapLo, m_sessPauseGapHi)) /
+            pauseScale);
   }
   float target = 1.0f;
   if (now < m_faBlinkUntil) {
-    target = 0.14f;
+    target = 0.22f;
   } else if (now < m_fastPauseUntilMs) {
-    target = m_fastPauseIsDrop ? 0.0f : 0.16f;
+    target = m_fastPauseIsDrop ? 0.38f : 0.46f;
   }
-  const float alpha =
-      1.0f - std::exp(-clampf(dt, 0.0f, 0.05f) * 7.0f);
+  const float alpha = 1.0f - std::exp(-clampf(dt, 0.0f, 0.05f) * 9.0f);
   m_fastStealthScale += (target - m_fastStealthScale) * alpha;
 }
 
@@ -4525,6 +4547,7 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
     const float curYaw = m_localYaw.load(std::memory_order_relaxed);
     const float curPitch = m_localPitch.load(std::memory_order_relaxed);
     const float fastDt = clampf(dt, 0.001f, 0.05f);
+    const bool ac = settings.antiCheatMode;
     const float strengthScale =
         clampf(settings.strength / 100.0f, 0.15f, 1.0f);
     const float timeMs =
@@ -4537,103 +4560,143 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
     const float errMag =
         std::sqrt(errYaw * errYaw + errPitch * errPitch);
 
-    const float speedCeiling = settings.antiCheatMode ? 700.0f : 4000.0f;
+    // v8: faster envelope. The anti-cheat ceiling is a hard cap on sustained
+    // angular speed (~980 deg/s = 17.5 deg per 20 Hz tick, below the old
+    // 36 deg/tick rotation-check limit); the stealth scale now multiplies
+    // down to 0.35 during a tracking drop instead of being floored at 260.
+    const float fatigue = clampf(m_faFatigue, 0.78f, 1.14f);
+    const float speedCeiling = ac ? 980.0f : 4000.0f;
+    const float speedFloor = ac ? 110.0f : 260.0f;
+    const float speedScale = clampf(
+        m_fastSpeedScale * m_faEngTempo * m_sessSpeedScale, 0.55f, 1.85f);
     const float maxSpeed =
-        clampf(settings.fastAimMaxSpeed * strengthScale * m_fastSpeedScale *
-                   m_motorScale * m_fastStealthScale * m_sessSpeedScale *
-                   clampf(m_faFatigue, 0.88f, 1.08f),
-               260.0f, speedCeiling);
+        clampf(settings.fastAimMaxSpeed * strengthScale * speedScale *
+                   m_motorScale * m_fastStealthScale * fatigue *
+                   clampf(m_faGainMod, 0.55f, 1.35f),
+               speedFloor, speedCeiling);
 
-    // Hard ceiling on how much the view may move in ONE rendered frame.
-    // Exponential smoothing alone still produces a large first step when the
-    // game runs at 15-30 FPS, which read as mini teleports. A degree-based
-    // cap keeps motion continuous at any frame rate; the ceiling is higher
-    // for large corrections so a PvP flick still snaps in ~100-200 ms.
-    // PC-cheat feel: a fast flick that still interpolates every frame. The
-    // cap grows with dt so the angular speed stays similar at any FPS, but it
-    // never exceeds ~10-12 deg/frame - the range where a 30-60 FPS camera
-    // reads as motion, not as a teleport. Large errors get a small bonus and
-    // the exponential tail settles the last degrees smoothly.
+    // Per-frame cap (deg): grows with dt so the angular speed is roughly
+    // frame-rate independent, and with error so a big flick is not slower
+    // than a small one. Session/engagement drawn, hard-limited at 16 deg.
     const float frameCap =
-        clampf(300.0f * fastDt, 6.0f, 13.0f) +
-        3.5f * clampf((errMag - 10.0f) / 50.0f, 0.0f, 1.0f);
+        clampf(m_faFrameCapRate * fastDt, 4.5f, 16.0f) +
+        m_faFrameCapBonus * clampf((errMag - 8.0f) / 42.0f, 0.0f, 1.0f);
 
-    float stepYaw;
-    float stepPitch;
+    float stepYaw = 0.0f;
+    float stepPitch = 0.0f;
+    bool residualOverride = false;
     if (settings.legit) {
-      // Smooth approach instead of the old rate-limited variant that moved
-      // stepLen = errMag for every error below maxSpeed * dt. That consumed
-      // the whole remaining error in a single frame, which read as a camera
-      // teleport whenever the crosshair was outside the hitbox.
-      //
-      // ~50 ms time constant: the exponential tail settles quickly, while
-      // the per-frame cap above keeps the initial flick continuous.
-      const float tauMs =
-          clampf(std::max(settings.fastAimTimeMs * 1.5f, 45.0f) *
-                     m_fastTimeScale / std::max(0.5f, m_sessSpeedScale),
-                 38.0f, 140.0f);
-      const float smoothAlpha =
-          1.0f - std::exp(-fastDt * 1000.0f / tauMs);
-      const float distanceEase =
-          0.70f + 0.30f * clampf(errMag / 6.0f, 0.0f, 1.0f);
-      float stepLen = errMag * smoothAlpha * distanceEase;
-
-      // Feed-forward of the target's own angular velocity so strafing targets
-      // are not trailed. It must not use a sample from a different actor:
-      // a target switch would inject a huge fake velocity and snap the view.
-      if (m_haveTargetSample) {
-        const float targetRate =
-            (std::fabs(shortestDelta(m_lastTargetYaw, targetYaw)) +
-             std::fabs(targetPitch - m_lastTargetPitch)) /
-            std::max(fastDt, 1e-3f);
-        m_catchupRate += (targetRate - m_catchupRate) *
-                         (1.0f - std::exp(-fastDt / 0.12f));
-        // В anti-cheat профиле не предсказываем движение цели: идеальная
-        // компенсация страйфа — один из главных признаков aimbot для ML.
-        const float feedForward =
-            settings.antiCheatMode
-                ? 0.06f * clampf(m_faGainMod, 0.5f, 1.25f)
-                : 0.35f;
-        stepLen += clampf(m_catchupRate, 0.0f, 600.0f) * fastDt *
-                   feedForward;
-      } else {
-        m_catchupRate = 0.0f;
-      }
-      // Slow hand-gain drift (under-aim / catch-up stretches) and rare rests.
-      stepLen *= clampf(m_faGainMod * m_faFatigue, 0.50f, 1.35f);
-      if (settings.antiCheatMode && m_faResting) {
-        stepLen = 0.0f;
-      }
-      stepLen = std::min(stepLen, maxSpeed * fastDt);
-      stepLen = std::min(stepLen, frameCap);
-      // Jerk limit: the per-frame step ramps toward its target instead of
-      // starting/stopping instantly. This is what makes the flick read as a
-      // continuous mouse motion rather than a series of snap frames.
-      const float velAlpha =
-          1.0f - std::exp(-fastDt / std::max(0.008f, m_faJerkTau));
-      m_smoothStep += (stepLen - m_smoothStep) * velAlpha;
-      m_smoothStep = std::min(m_smoothStep, frameCap);
-      stepLen = std::min(m_smoothStep, errMag);
-      // Deadzone with hysteresis: stop chasing the last tenth of a degree,
-      // and do NOT resume until the error clearly exceeds it again. Without
-      // the latch, head bob / 20 Hz box steps push the error in and out of a
-      // fixed deadzone, which is exactly the visible crosshair tremor.
-      // v7: thresholds are re-rolled per engagement/session (and the whole
-      // latch is skipped during rest) so the residual error distribution is
-      // not a constant 0.30..0.90 degree band.
-      const float dzEnter =
-          settings.antiCheatMode ? m_faDzEnter : 0.12f;
-      const float dzExit =
-          settings.antiCheatMode ? m_faDzExit : 0.45f;
-      if (m_deadzoneHit ? errMag > dzExit : errMag < dzEnter) {
-        m_deadzoneHit = !m_deadzoneHit;
-      }
-      if (m_deadzoneHit) {
+      if (ac && m_faSaccadeActive) {
+        // ---- Open-loop primary saccade (v8) -----------------------------
+        // Ballistic acquisition: a pre-planned displacement with a skewed
+        // velocity profile (fast rise, slower tail — unlike the symmetric
+        // exponential of a closed-loop servo), a lateral arc, and a duration
+        // proportional to distance. No feedback is applied inside a frame;
+        // the remaining error is corrected by the closed loop afterwards.
+        const float prevU = clampf(
+            m_faSaccadeElapsedMs / std::max(1.0f, m_faSaccadeDurMs), 0.0f,
+            1.0f);
+        m_faSaccadeElapsedMs += fastDt * 1000.0f;
+        const float u = clampf(
+            m_faSaccadeElapsedMs / std::max(1.0f, m_faSaccadeDurMs), 0.0f,
+            1.0f);
+        auto cdfAt = [&](float t) {
+          const float f = clampf(t, 0.0f, 1.0f) * 32.0f;
+          const int i = static_cast<int>(f);
+          if (i >= 32) return m_faSaccadeCdf[32];
+          const float frac = f - static_cast<float>(i);
+          return m_faSaccadeCdf[i] +
+                 (m_faSaccadeCdf[i + 1] - m_faSaccadeCdf[i]) * frac;
+        };
+        const float fracDisp = cdfAt(u) - cdfAt(prevU);
+        const float dispLen = m_faSaccadeAmp * fracDisp;
+        // Velocity direction rotated by the arc angle (radians) at mid-flight.
+        const float arc =
+            m_faSaccadeCurve * std::sin(3.14159265f * (prevU + u) * 0.5f);
+        const float ca = std::cos(arc);
+        const float sa = std::sin(arc);
+        const float vy = m_faSaccadeDirYaw * ca - m_faSaccadeDirPitch * sa;
+        const float vp = m_faSaccadeDirYaw * sa + m_faSaccadeDirPitch * ca;
+        stepYaw = vy * dispLen;
+        stepPitch = vp * dispLen;
+        const float sacFrameCap = std::min(17.0f, frameCap * 1.28f);
+        const float sacPeakCap = m_faSaccadePeakCap * fastDt;
+        const float sacMaxStep = std::min(
+            std::min(maxSpeed * fastDt * 1.6f, sacPeakCap), sacFrameCap);
+        const float sm = std::sqrt(stepYaw * stepYaw + stepPitch * stepPitch);
+        if (sm > sacMaxStep && sm > 1e-6f) {
+          const float k = sacMaxStep / sm;
+          stepYaw *= k;
+          stepPitch *= k;
+        }
         m_smoothStep = 0.0f;
-        stepLen = 0.0f;
+        m_deadzoneHit = false;
+        if (u >= 1.0f) {
+          m_faSaccadeActive = false;
+          // Sometimes the primary lands short/sideways and the hand does a
+          // short corrective micro-saccade instead of a smooth pull-in.
+          if (errMag > 1.2f && randomFloat(0.0f, 1.0f) < m_sessMicroProb) {
+            m_faArcAngle = m_sessSaccArc * randomFloat(-1.0f, 1.0f) * 0.6f;
+          }
+        }
+      } else {
+        // ---- Closed-loop corrective phase --------------------------------
+        // Faster than v7 (smaller tau, higher per-frame cap) so the settle
+        // after the saccade is crisp, while gain noise + per-engagement
+        // tempo keep the curve from being a fixed exponential.
+        const float tauMs =
+            clampf(std::max(settings.fastAimTimeMs * 0.95f, 30.0f) *
+                       m_fastTimeScale / std::max(0.5f, m_sessSpeedScale) /
+                       std::max(0.75f, m_faEngTempo),
+                   20.0f, 110.0f);
+        const float smoothAlpha =
+            1.0f - std::exp(-fastDt * 1000.0f / tauMs);
+        const float distanceEase =
+            1.0f - m_sessApproachCurve * std::exp(-errMag / 7.0f);
+        float stepLen = errMag * smoothAlpha * distanceEase;
+
+        if (m_haveTargetSample) {
+          const float targetRate =
+              (std::fabs(shortestDelta(m_lastTargetYaw, targetYaw)) +
+               std::fabs(targetPitch - m_lastTargetPitch)) /
+              std::max(fastDt, 1e-3f);
+          m_catchupRate += (targetRate - m_catchupRate) *
+                           (1.0f - std::exp(-fastDt / 0.10f));
+          // No predictive lead in anti-cheat: perfect strafe compensation is
+          // an aimbot marker. A small reactive term only.
+          const float feedForward =
+              ac ? 0.07f * clampf(m_faGainMod, 0.5f, 1.35f) : 0.35f;
+          stepLen += clampf(m_catchupRate, 0.0f, 600.0f) * fastDt *
+                     feedForward;
+        } else {
+          m_catchupRate = 0.0f;
+        }
+        stepLen *= clampf(m_faGainMod * fatigue * m_faGainNoise, 0.45f, 1.55f);
+        if (ac && m_faResting) {
+          stepLen = 0.0f;
+          m_smoothStep *= std::exp(-fastDt / 0.03f);
+        }
+        stepLen = std::min(stepLen, maxSpeed * fastDt);
+        stepLen = std::min(stepLen, frameCap);
+        const float velAlpha =
+            1.0f - std::exp(-fastDt / std::max(0.006f, m_faJerkTau));
+        m_smoothStep += (stepLen - m_smoothStep) * velAlpha;
+        m_smoothStep = std::min(m_smoothStep, frameCap);
+        stepLen = std::min(m_smoothStep, errMag);
+
+        const float dzEnter = ac ? m_faDzEnter : 0.10f;
+        const float dzExit = ac ? m_faDzExit : 0.42f;
+        if (m_deadzoneHit ? errMag > dzExit : errMag < dzEnter) {
+          m_deadzoneHit = !m_deadzoneHit;
+        }
+        if (m_deadzoneHit) {
+          m_smoothStep = 0.0f;
+          stepLen = 0.0f;
+        }
+        stepYaw = errMag > 1e-6f ? errYaw * (stepLen / errMag) : errYaw;
+        stepPitch = errMag > 1e-6f ? errPitch * (stepLen / errMag) : errPitch;
+        residualOverride = true;
       }
-      stepYaw = errMag > 1e-6f ? errYaw * (stepLen / errMag) : errYaw;
-      stepPitch = errMag > 1e-6f ? errPitch * (stepLen / errMag) : errPitch;
     } else {
       stepYaw = errYaw * alpha;
       stepPitch = errPitch * alpha;
@@ -4645,22 +4708,29 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
         stepYaw *= scale;
         stepPitch *= scale;
       }
+      residualOverride = true;
     }
     m_lastTargetYaw = targetYaw;
     m_lastTargetPitch = targetPitch;
     m_haveTargetSample = true;
-    if (errMag < 0.01f) {
-      const float residual = settings.antiCheatMode ? 0.65f : 1.0f;
+    if (residualOverride && errMag < 0.01f) {
+      // Sub-centidegree remainder: this cannot be seen as a tremor, it only
+      // prevents a permanent 0.01 deg offset the deadzone would otherwise
+      // leave; keep most of it (0.65) so resting error is not exactly zero.
+      const float residual = ac ? 0.65f : 1.0f;
       stepYaw = errYaw * residual;
       stepPitch = errPitch * residual;
     }
 
-    // Ограничение именно на серверный тик 20 Гц. Обычное сопровождение
-    // сюда не упирается, а длинные снапы Polar/ML видят как rotation-check.
-    if (settings.antiCheatMode) {
-      const float tickCap =
-          clampf(settings.maxTickDeltaDeg, 12.0f,
-                 settings.antiCheatMode ? 36.0f : 60.0f);
+    // 20 Hz rotation budget: a single PlayerAuthInput never carries a
+    // rotation larger than a jittered human flick. Saccade frames get the
+    // full allowed budget; steady tracking is capped lower.
+    if (ac) {
+      float tickCap =
+          clampf(m_sessTickCapDeg * m_faTickCapScale, 14.0f, 34.0f);
+      if (m_faSaccadeActive) {
+        tickCap = std::max(tickCap, 27.0f);
+      }
       float ny = m_tickAccumYaw + stepYaw;
       float np = m_tickAccumPitch + stepPitch;
       const float mag = std::sqrt(ny * ny + np * np);
@@ -4791,29 +4861,137 @@ float AimAssist::drawReactionMs(float medianMs, float sigma, float minMs,
 }
 
 int AimAssist::drawAuthFireDelay() {
-  // Post-auth-input fire phase: heavily weighted to the first frames after a
-  // packet, but with a long tail so hits do not always land at the same tick
-  // phase.
+  // Post-auth-input fire phase. The bucket weights and cut points are drawn
+  // per session (v8): a long session shows the same firing-phase shape every
+  // hit, so the shape itself has to vary between sessions.
   const float r = randomFloat(0.0f, 1.0f);
-  if (r < 0.60f) return randomInt(1, 11);
-  if (r < 0.87f) return randomInt(12, 26);
-  return randomInt(27, 46);
+  int d;
+  if (r < m_sessAuthW1) {
+    d = randomInt(m_sessAuthT1Lo, std::max(m_sessAuthT1Lo, m_sessAuthT1Hi));
+  } else if (r < m_sessAuthW2) {
+    d = randomInt(m_sessAuthT2Lo, std::max(m_sessAuthT2Lo, m_sessAuthT2Hi));
+  } else {
+    d = randomInt(m_sessAuthT3Lo, std::max(m_sessAuthT3Lo, m_sessAuthT3Hi));
+  }
+  // A wider, right-skewed tail for occasional late clicks.
+  if (randomFloat(0.0f, 1.0f) < 0.08f * m_sessAuthTail) {
+    d += randomInt(6, 22);
+  }
+  return std::max(1, std::min(m_sessAuthMaxAge - 2, d));
 }
 
 void AimAssist::resetSessionProfile() {
-  m_sessErrorScale = randomFloat(0.72f, 1.42f);
-  m_sessSwayScale = randomFloat(0.65f, 1.50f);
-  m_sessSpeedScale = randomFloat(0.84f, 1.16f);
-  m_sessReactionScale = randomFloat(0.82f, 1.28f);
-  m_sessMissScale = randomFloat(0.55f, 1.85f);
-  m_sessPauseScale = randomFloat(0.65f, 1.50f);
-  m_sessBurstiness = randomFloat(0.25f, 0.75f);
-  m_sessCpsBias = randomFloat(-1.2f, 1.2f);
-  m_sessSwitchScale = randomFloat(0.80f, 1.35f);
-  m_sessMouseStep = randomFloat(0.055f, 0.115f);
-  m_faWantFatigue = randomFloat(0.93f, 1.05f);
+  // v8: the session is one random draw of a correlated player profile
+  // (arousal axis drives speed/reaction, separate axes drive error, sway,
+  // pause cadence), and the *shape* parameters of every distribution below
+  // are re-drawn per enable. Bounded uniforms over a fixed support would
+  // give flat histograms with hard cutoffs that a long-session model can
+  // learn; logs of a normal give skewed, tailed support instead.
+  auto lscale = [&](float mu, float sigma, float lo, float hi) {
+    return clampf(mu * std::exp(sigma * gaussRandom()), lo, hi);
+  };
+  const float zArousal = gaussRandom();
+  const float zErr = gaussRandom();
+  const float zSway = gaussRandom();
+  m_sessSpeedScale = lscale(1.0f + 0.07f * zArousal, 0.075f, 0.86f, 1.24f);
+  m_sessReactionScale =
+      lscale(1.0f - 0.07f * zArousal, 0.075f, 0.76f, 1.26f);
+  m_sessErrorScale = lscale(1.0f + 0.05f * zArousal + 0.10f * zErr, 0.14f,
+                            0.68f, 1.58f);
+  m_sessSwayScale = lscale(1.0f + 0.15f * zSway, 0.20f, 0.60f, 1.70f);
+  m_sessMissScale = lscale(1.0f, 0.24f, 0.48f, 2.05f);
+  m_sessPauseScale = lscale(1.0f - 0.08f * zArousal, 0.19f, 0.60f, 1.62f);
+  m_sessBurstiness = clampf(0.50f + 0.19f * gaussRandom(), 0.18f, 0.82f);
+  m_sessCpsBias = clampf(1.0f * gaussRandom(), -1.6f, 1.6f);
+  m_sessSwitchScale = lscale(1.0f, 0.16f, 0.74f, 1.48f);
+  {
+    // Mouse count grid from a plausible sensitivity (log-normal), not a
+    // uniform band.
+    const float sens = lscale(0.42f, 0.22f, 0.18f, 0.80f);
+    const float f = 0.6f * sens + 0.2f;
+    m_sessMouseStep = std::max(0.038f, 8.0f * f * f * f * 0.15f);
+    m_sessMouseGridDriftAt = 0;
+  }
+  m_sessReactBase = clampf(84.0f * std::exp(0.17f * gaussRandom()), 62.0f,
+                           154.0f);
+  m_sessReactSigma = randomFloat(0.22f, 0.40f);
+  m_sessReactMixProb = randomFloat(0.05f, 0.20f);
+  m_sessReactEccCoef = randomFloat(6.0f, 24.0f);
+  m_sessReactionFloor = randomFloat(44.0f, 68.0f);
+  m_sessReactionCeil = randomFloat(300.0f, 430.0f);
+  m_sessAuthW1 = randomFloat(0.34f, 0.68f);
+  m_sessAuthW2 = clampf(m_sessAuthW1 + randomFloat(0.12f, 0.36f), 0.5f, 0.93f);
+  m_sessAuthT1Lo = randomInt(1, 4);
+  m_sessAuthT1Hi = m_sessAuthT1Lo + randomInt(4, 13);
+  m_sessAuthT2Lo = m_sessAuthT1Hi + 1;
+  m_sessAuthT2Hi = m_sessAuthT2Lo + randomInt(5, 17);
+  m_sessAuthT3Lo = m_sessAuthT2Hi + 1;
+  m_sessAuthT3Hi = m_sessAuthT3Lo + randomInt(8, 26);
+  m_sessAuthMaxAge = randomInt(58, 84);
+  m_sessAuthTail = randomFloat(0.55f, 1.55f);
+  m_sessDriftTol = randomFloat(1.25f, 2.05f);
+  m_sessClickDouble = randomFloat(0.04f, 0.16f);
+  m_sessClickExtra = randomFloat(0.04f, 0.14f);
+  m_sessBurstLenLo = static_cast<float>(randomInt(2, 3));
+  m_sessBurstLenHi = m_sessBurstLenLo + static_cast<float>(randomInt(2, 5));
+  m_sessBurstPauseLo = randomFloat(110.0f, 260.0f);
+  m_sessBurstPauseHi = m_sessBurstPauseLo + randomFloat(200.0f, 460.0f);
+  m_sessRestProb = randomFloat(0.07f, 0.22f);
+  m_sessBlinkProb = randomFloat(0.26f, 0.56f);
+  m_sessSlipProbBig = randomFloat(0.05f, 0.16f);
+  m_sessSlipTau = randomFloat(0.17f, 0.38f);
+  m_sessGainNoiseSig = randomFloat(0.024f, 0.085f);
+  m_sessGainNoiseTauLo = randomFloat(0.032f, 0.052f);
+  m_sessGainNoiseTauHi = m_sessGainNoiseTauLo + randomFloat(0.02f, 0.05f);
+  m_sessPlacementAmp = randomFloat(0.42f, 0.95f);
+  m_sessPlaceBase = randomFloat(0.40f, 0.70f);
+  m_sessPlacementPitchMix = randomFloat(0.12f, 0.40f);
+  m_sessApproachCurve = randomFloat(0.015f, 0.11f);
+  m_sessSaccadeProb = randomFloat(0.35f, 0.85f);
+  m_sessSaccadeShape = randomFloat(0.20f, 0.46f);
+  m_sessSaccT0 = randomFloat(0.026f, 0.046f);
+  m_sessSaccTPerDeg = randomFloat(0.0013f, 0.0024f);
+  m_sessSaccOvershoot = randomFloat(0.025f, 0.075f);
+  m_sessSaccHypo = randomFloat(0.935f, 0.985f);
+  m_sessSaccArc = randomFloat(0.025f, 0.095f);
+  m_sessOvershootProb = randomFloat(0.22f, 0.55f);
+  m_sessOvershootLo = randomFloat(0.010f, 0.030f);
+  m_sessOvershootHi = m_sessOvershootLo + randomFloat(0.025f, 0.085f);
+  m_sessMicroProb = randomFloat(0.20f, 0.52f);
+  m_sessFrameCapRate = randomFloat(390.0f, 590.0f);
+  m_sessFrameCapBonus = randomFloat(2.6f, 6.4f);
+  m_sessDzEnterLo = randomFloat(0.075f, 0.16f);
+  m_sessDzEnterHi = m_sessDzEnterLo + randomFloat(0.07f, 0.20f);
+  m_sessDzEnterClampHi = randomFloat(0.62f, 0.95f);
+  m_sessDzExitLo = randomFloat(0.50f, 0.70f);
+  m_sessDzExitHi = m_sessDzExitLo + randomFloat(0.22f, 0.62f);
+  m_sessJerkTauLo = randomFloat(0.008f, 0.015f);
+  m_sessJerkTauHi = m_sessJerkTauLo + randomFloat(0.006f, 0.018f);
+  m_sessMissBase = randomFloat(0.012f, 0.032f);
+  m_sessNearTieProb = randomFloat(0.10f, 0.28f);
+  m_sessNearTieBand = randomFloat(1.18f, 1.55f);
+  m_sessSwitchGateMs = randomFloat(22.0f, 46.0f);
+  m_sessSpeedJitter = randomFloat(0.05f, 0.12f);
+  m_sessFatigueStart = randomFloat(0.99f, 1.09f);
+  m_sessFatigueHalfSec = randomFloat(240.0f, 1100.0f);
+  m_sessRestLoMs = randomFloat(60.0f, 120.0f);
+  m_sessRestHiMs = m_sessRestLoMs + randomFloat(80.0f, 180.0f);
+  m_sessDropDurLoMs = randomFloat(36.0f, 70.0f);
+  m_sessDropDurHiMs = m_sessDropDurLoMs + randomFloat(45.0f, 95.0f);
+  m_sessPauseGapLo = randomFloat(750.0f, 1500.0f);
+  m_sessPauseGapHi = m_sessPauseGapLo + randomFloat(1600.0f, 3200.0f);
+  m_sessPauseDropProb = randomFloat(0.10f, 0.28f);
+  m_sessInattProb = randomFloat(0.012f, 0.04f);
+  m_sessInattLoMs = randomFloat(220.0f, 340.0f);
+  m_sessInattHiMs = m_sessInattLoMs + randomFloat(160.0f, 360.0f);
+  m_sessTickCapDeg = randomFloat(26.0f, 38.0f);
+  m_faTickCapScale = randomFloat(0.78f, 1.0f);
+  m_faWantFatigue = m_sessFatigueStart;
   m_faFatigue = m_faWantFatigue;
   m_faNextFatigueAt = 0;
+  m_faSessionSec = 0.0f;
+  m_faSaccadeActive = false;
+  m_faGainNoise = 1.0f;
   m_clickBurstLeft = 0;
   m_hesitateActor = nullptr;
   m_switchHesitateUntil = 0;
@@ -4845,67 +5023,93 @@ void AimAssist::initFastAimHand(const Settings &settings, int64_t now,
                                 int64_t engageAtMs, float curYaw,
                                 float curPitch, float targetYaw,
                                 float targetPitch) {
+  // v8: every engagement draws its own tempo and distribution parameters
+  // from the per-session shapes, so no two fights run at the same speed,
+  // deadzone, overshoot or saccade profile.
   const float placeAmp =
-      (settings.antiCheatMode
-           ? std::max(settings.restOffsetDeg, 0.55f)
-           : settings.restOffsetDeg) *
-      m_sessErrorScale;
+      (settings.antiCheatMode ? m_sessPlaceBase : settings.restOffsetDeg) *
+      m_sessPlacementAmp * m_sessErrorScale;
   m_faBiasYaw = randomFloat(-1.0f, 1.0f) * placeAmp;
   m_faBiasPitch = randomFloat(-0.7f, 0.7f) * placeAmp;
   m_faWantBiasYaw = m_faBiasYaw;
   m_faWantBiasPitch = m_faBiasPitch;
-  m_faBiasTau = randomFloat(0.75f, 1.65f);
-  m_faNextBiasAt = now + randomInt(900, 2800);
+  m_faBiasTau = randomFloat(0.70f, 1.75f);
+  m_faNextBiasAt = now + randomInt(850, 2900);
 
   const float noiseScale =
       clampf(0.75f + 3.0f * settings.trackingNoiseDeg, 0.5f, 2.5f);
-  m_faWanderTau = randomFloat(0.45f, 1.9f);
-  m_faPostureTau = randomFloat(4.5f, 11.5f);
-  m_faJitTau = randomFloat(0.08f, 0.22f);
-  m_faWanderSigma = randomFloat(0.16f, 0.34f) * m_sessSwayScale * noiseScale;
-  m_faPostureSigma = randomFloat(0.22f, 0.55f) * m_sessSwayScale * noiseScale;
-  m_faJitSigma = randomFloat(0.015f, 0.04f) * m_sessSwayScale * noiseScale;
+  m_faWanderTau = randomFloat(0.42f, 1.95f);
+  m_faPostureTau = randomFloat(4.2f, 11.8f);
+  m_faJitTau = randomFloat(0.07f, 0.23f);
+  m_faWanderSigma = randomFloat(0.14f, 0.36f) * m_sessSwayScale * noiseScale;
+  m_faPostureSigma = randomFloat(0.20f, 0.58f) * m_sessSwayScale * noiseScale;
+  m_faJitSigma = randomFloat(0.012f, 0.040f) * m_sessSwayScale * noiseScale;
   m_faWanderYaw = m_faWanderPitch = 0.0f;
   m_faPostureYaw = m_faPosturePitch = 0.0f;
   m_faJitYaw = m_faJitPitch = 0.0f;
-  m_faNextRetuneAt = now + randomInt(3500, 9000);
+  m_faNextRetuneAt = now + randomInt(2300, 6600);
 
   m_faSlipYaw = m_faSlipPitch = 0.0f;
-  m_faNextSlipAt = now + randomInt(1200, 4200);
+  m_faNextSlipAt = now + randomInt(1100, 3900);
+  m_sessSlipTau = clampf(m_sessSlipTau * randomFloat(0.8f, 1.25f), 0.12f,
+                         0.48f);
 
-  m_faGainMod = randomFloat(0.88f, 1.08f);
-  m_faWantGainMod = randomFloat(0.86f, 1.12f);
-  m_faNextGainAt = now + randomInt(700, 2300);
+  m_faGainMod = randomFloat(0.92f, 1.12f);
+  m_faWantGainMod = randomFloat(0.88f, 1.18f);
+  m_faNextGainAt = now + randomInt(600, 2100);
+  m_faGainNoise = 1.0f;
+  m_faGainNoiseTau =
+      randomFloat(m_sessGainNoiseTauLo, std::max(m_sessGainNoiseTauLo + 0.01f,
+                                                 m_sessGainNoiseTauHi));
+  m_faGainNoiseSig = m_sessGainNoiseSig * randomFloat(0.75f, 1.3f);
 
-  m_faDzEnter = clampf(randomFloat(0.22f, 0.52f) * m_sessErrorScale, 0.18f,
-                       0.75f);
-  m_faDzExit = clampf(
-      m_faDzEnter + randomFloat(0.40f, 0.90f) * m_sessErrorScale, 0.65f, 1.65f);
-  m_faJerkTau = randomFloat(0.014f, 0.032f);
+  // Deadzone: session-drawn band, then per-engagement jitter inside it.
+  // Lower than v7 so the crosshair settles closer to the target.
+  m_faDzEnter = clampf(
+      randomFloat(m_sessDzEnterLo, m_sessDzEnterHi) * m_sessErrorScale,
+      0.06f, m_sessDzEnterClampHi);
+  m_faDzExit = clampf(m_faDzEnter + randomFloat(m_sessDzExitLo, m_sessDzExitHi) *
+                                         m_sessErrorScale,
+                      0.40f, 1.55f);
+  m_faJerkTau =
+      randomFloat(m_sessJerkTauLo, std::max(m_sessJerkTauLo + 0.004f,
+                                            m_sessJerkTauHi));
   m_faMouseResidYaw = m_faMouseResidPitch = 0.0f;
+
+  // Engagement tempo: a slightly faster/slower fight, not a constant.
+  m_faEngTempo = clampf(randomFloat(0.88f, 1.24f), 0.82f, 1.32f);
+  m_faFrameCapRate = m_sessFrameCapRate * randomFloat(0.85f, 1.18f);
+  m_faFrameCapBonus = m_sessFrameCapBonus * randomFloat(0.8f, 1.25f);
+  m_faSaccadePeakCap = m_sessSaccPeakCap * randomFloat(0.82f, 1.18f);
+  m_faArcAngle =
+      m_sessSaccArc * randomFloat(-1.0f, 1.0f) * randomFloat(0.6f, 1.4f);
 
   m_faRestUntil = 0;
   m_faResting = false;
   m_faNextRestAt = now + static_cast<int64_t>(
-                             randomInt(1600, 5000) /
-                             clampf(m_sessPauseScale, 0.7f, 1.5f));
+                             randomInt(1300, 4300) /
+                             clampf(m_sessPauseScale, 0.6f, 1.6f));
   m_faBlinkUntil = 0;
   m_faBlinkYaw = m_faBlinkPitch = 0.0f;
   m_faBlinkWantYaw = m_faBlinkWantPitch = 0.0f;
   m_faNextBlinkAt = now + static_cast<int64_t>(
-                              randomInt(2000, 5600) /
-                              clampf(m_sessPauseScale, 0.7f, 1.5f));
+                              randomInt(1700, 5200) /
+                              clampf(m_sessPauseScale, 0.6f, 1.6f));
 
-  // Acquisition overshoot: a fraction of engagements overshoot the target
-  // along the flick direction and settle back instead of stopping dead on it.
   m_faOverYaw = m_faOverPitch = 0.0f;
   m_faOverUntil = 0;
+  m_faSaccadeActive = false;
+  m_faSaccadeElapsedMs = 0.0f;
+  m_faSaccadeAmp = 0.0f;
+  m_faSaccadeDirYaw = m_faSaccadeDirPitch = 0.0f;
+
   const float dy0 = shortestDelta(curYaw, targetYaw);
   const float dp0 = targetPitch - curPitch;
   const float err0 = std::sqrt(dy0 * dy0 + dp0 * dp0);
-  if (err0 > 1.5f && randomFloat(0.0f, 1.0f) < 0.42f) {
+  if (err0 > 1.5f && randomFloat(0.0f, 1.0f) < m_sessOvershootProb * 0.55f) {
     const float overMag =
-        clampf(err0 * randomFloat(0.025f, 0.085f), 0.30f, 2.20f) *
+        clampf(err0 * randomFloat(m_sessOvershootLo, m_sessOvershootHi), 0.18f,
+               2.60f) *
         m_sessSwayScale;
     const float twist = randomFloat(-0.35f, 0.35f);
     const float ca = std::cos(twist);
@@ -4914,8 +5118,50 @@ void AimAssist::initFastAimHand(const Settings &settings, int64_t now,
     const float up = dp0 / err0;
     m_faOverYaw = (uy * ca - up * sa) * overMag;
     m_faOverPitch = (uy * sa + up * ca) * overMag * 0.8f;
-    m_faOverUntil = engageAtMs + randomInt(110, 270);
-    m_faOverTau = randomFloat(0.10f, 0.25f);
+    m_faOverUntil = engageAtMs + randomInt(55, 165);
+    m_faOverTau = randomFloat(0.07f, 0.20f);
+  }
+
+  // Open-loop primary saccade (v8): a human's first big acquisition is a
+  // ballistic movement whose direction/duration are fixed before motion
+  // starts, with a skewed velocity profile and a slight lateral arc. It
+  // lands slightly short (or over) and the closed loop finishes the rest in
+  // a few corrective steps. Closed-loop flicks alone have an exponential
+  // velocity curve that is a textbook aimbot feature.
+  if (settings.antiCheatMode && settings.legit && err0 > 3.0f &&
+      randomFloat(0.0f, 1.0f) < m_sessSaccadeProb) {
+    // Skewed beta-like velocity density u^a (1-u)^b; peak at a/(a+b).
+    const float shape = m_sessSaccadeShape; // 0.22..0.48
+    const float a = shape * 4.6f;
+    const float b = (1.0f - shape) * 4.6f;
+    const int n = 32;
+    double acc = 0.0;
+    m_faSaccadeCdf[0] = 0.0f;
+    for (int i = 1; i <= n; ++i) {
+      const double u = (static_cast<double>(i) - 0.5) / n;
+      const double d = std::pow(u, a) * std::pow(1.0 - u, b);
+      acc += d;
+      m_faSaccadeCdf[i] = static_cast<float>(acc);
+    }
+    const float norm = std::max(1.0e-6f, m_faSaccadeCdf[n]);
+    for (int i = 0; i <= n; ++i) m_faSaccadeCdf[i] /= norm;
+
+    float amp = err0 * randomFloat(m_sessSaccHypo, 1.0f);
+    if (randomFloat(0.0f, 1.0f) < m_sessOvershootProb * 0.45f) {
+      amp = err0 * (1.0f + randomFloat(0.012f, m_sessSaccOvershoot));
+    }
+    const float durMs =
+        clampf((m_sessSaccT0 + m_sessSaccTPerDeg * err0) * 1000.0f /
+                   m_faEngTempo,
+               48.0f, 430.0f);
+    m_faSaccadeActive = true;
+    m_faSaccadeElapsedMs = 0.0f;
+    m_faSaccadeDurMs = durMs;
+    m_faSaccadeAmp = amp;
+    const float inv = 1.0f / std::max(err0, 1e-4f);
+    m_faSaccadeDirYaw = dy0 * inv;
+    m_faSaccadeDirPitch = dp0 * inv;
+    m_faSaccadeCurve = m_faArcAngle * randomFloat(0.6f, 1.6f);
   }
 }
 
@@ -4925,37 +5171,67 @@ void AimAssist::updateFastAimHand(const Settings &settings, float dt,
   const float h = clampf(dt, 0.001f, 0.05f);
   const bool ac = settings.antiCheatMode;
   const float esc = ac ? m_sessErrorScale : 1.0f;
+  m_faSessionSec += h;
 
-  // Long-session fatigue drift: multi-minute slow modulation of motor speed
-  // (drawn as a fresh target every 20-60 s and smoothed over ~15 s) so the
-  // statistics are not stationary across minutes.
+  // v8: a real player occasionally nudges sensitivity in the settings menu.
+  // Re-draw the mouse-count quantum by a few percent every 1.5-4 minutes so
+  // the GCD between successive emitted rotations is not a fixed value for
+  // the whole session (an "exact grid quantization" fingerprint).
+  if (m_sessMouseGridDriftAt == 0) {
+    m_sessMouseGridDriftAt = now + randomInt(90000, 240000);
+  } else if (now >= m_sessMouseGridDriftAt) {
+    m_sessMouseGridDriftAt = now + randomInt(90000, 260000);
+    m_sessMouseStep = clampf(m_sessMouseStep * std::exp(randomFloat(-0.07f, 0.07f)),
+                             0.036f, 0.20f);
+  }
+
+  // Session fatigue (v8): starts fresh and drifts down over minutes with a
+  // session-drawn half-life, on top of the short-term arousal wobble. The
+  // distribution is therefore non-stationary across a long session.
   if (m_faNextFatigueAt == 0) {
-    m_faNextFatigueAt = now + randomInt(20000, 55000);
+    m_faNextFatigueAt = now + randomInt(14000, 42000);
   }
   if (now >= m_faNextFatigueAt) {
-    m_faNextFatigueAt = now + randomInt(20000, 60000);
-    m_faWantFatigue = randomFloat(0.90f, 1.07f);
+    m_faNextFatigueAt = now + randomInt(14000, 48000);
+    const float slow =
+        clampf(m_sessFatigueStart *
+                   std::pow(0.5f, m_faSessionSec / std::max(60.0f, m_sessFatigueHalfSec)),
+               0.82f, 1.12f);
+    const float warm = clampf(0.92f + m_faSessionSec / 30.0f, 0.92f, 1.0f);
+    m_faWantFatigue =
+        clampf(slow * warm * randomFloat(0.95f, 1.045f), 0.80f, 1.14f);
   }
   m_faFatigue += (m_faWantFatigue - m_faFatigue) *
-                 (1.0f - std::exp(-h / 15.0f));
+                 (1.0f - std::exp(-h / 6.0f));
+  const float fatigue = clampf(m_faFatigue, 0.78f, 1.14f);
+
+  // Fast correlated gain noise: multiplies the closed-loop step on ~40-90 ms
+  // timescales so the acceleration curve is never a clean exponential.
+  {
+    const float a = std::exp(-h / std::max(0.02f, m_faGainNoiseTau));
+    const float n = (randomFloat(-1.0f, 1.0f) + randomFloat(-1.0f, 1.0f) +
+                     randomFloat(-1.0f, 1.0f)) * 0.57735027f;
+    const float sig = m_faGainNoiseSig * (0.8f + 0.5f * (1.05f - fatigue) * 4.0f);
+    m_faGainNoise =
+        a * m_faGainNoise + std::sqrt(std::max(0.0f, 1.0f - a * a)) * sig * n;
+    m_faGainNoise = clampf(m_faGainNoise, 0.72f, 1.32f);
+  }
 
   // Re-roll the noise spectrum mid-engagement: a fixed OU tau/sigma for a
   // whole fight is visible in autocorrelation over minutes.
   if (now >= m_faNextRetuneAt) {
-    m_faNextRetuneAt = now + randomInt(3200, 8500);
+    m_faNextRetuneAt = now + randomInt(2200, 6200);
     const float noiseScale =
-        clampf(0.75f + 3.0f * settings.trackingNoiseDeg, 0.5f, 2.5f);
-    m_faWanderTau = randomFloat(0.45f, 1.9f);
-    m_faPostureTau = randomFloat(4.5f, 11.5f);
-    m_faJitTau = randomFloat(0.08f, 0.22f);
-    m_faWanderSigma = randomFloat(0.16f, 0.34f) * m_sessSwayScale * noiseScale;
-    m_faPostureSigma = randomFloat(0.22f, 0.55f) * m_sessSwayScale * noiseScale;
-    m_faJitSigma = randomFloat(0.015f, 0.04f) * m_sessSwayScale * noiseScale;
+        clampf(0.75f + 3.0f * settings.trackingNoiseDeg, 0.5f, 2.5f) *
+        clampf(0.86f + 0.22f * (1.06f - fatigue) * 5.0f, 0.8f, 1.25f);
+    m_faWanderTau = randomFloat(0.42f, 1.95f);
+    m_faPostureTau = randomFloat(4.2f, 11.8f);
+    m_faJitTau = randomFloat(0.07f, 0.23f);
+    m_faWanderSigma = randomFloat(0.14f, 0.36f) * m_sessSwayScale * noiseScale;
+    m_faPostureSigma = randomFloat(0.20f, 0.58f) * m_sessSwayScale * noiseScale;
+    m_faJitSigma = randomFloat(0.012f, 0.040f) * m_sessSwayScale * noiseScale;
   }
 
-  // Correlated multi-timescale hand wander (fast, mid, postural) using an
-  // approximately unit-variance sum of three uniforms. No pure sinusoid or
-  // fixed-frequency loop; the spectrum is broad and its parameters drift.
   auto ouStep = [&](float &v, float tau, float sigma) {
     const float a = std::exp(-h / std::max(0.02f, tau));
     const float n = (randomFloat(-1.0f, 1.0f) + randomFloat(-1.0f, 1.0f) +
@@ -4972,18 +5248,17 @@ void AimAssist::updateFastAimHand(const Settings &settings, float dt,
 
   // Wandering placement point on the body (glides slowly between spots).
   if (now >= m_faNextBiasAt) {
-    m_faNextBiasAt = now + randomInt(1200, 4200);
+    m_faNextBiasAt = now + randomInt(950, 3900);
     const float placeAmp =
-        (ac ? std::max(settings.restOffsetDeg, 0.55f)
-            : settings.restOffsetDeg) *
+        (ac ? m_sessPlaceBase : settings.restOffsetDeg) * m_sessPlacementAmp *
         m_sessErrorScale;
     m_faWantBiasYaw = randomFloat(-1.0f, 1.0f) * placeAmp;
     m_faWantBiasPitch =
-        (randomFloat(0.0f, 1.0f) < 0.24f
+        (randomFloat(0.0f, 1.0f) < m_sessPlacementPitchMix
              ? randomFloat(0.4f, 1.5f)
              : randomFloat(-1.2f, 0.6f)) *
-        m_sessErrorScale;
-    m_faBiasTau = randomFloat(0.75f, 1.65f);
+        m_sessErrorScale * m_sessPlacementAmp;
+    m_faBiasTau = randomFloat(0.70f, 1.75f);
   }
   const float biasAlpha = 1.0f - std::exp(-h / std::max(0.1f, m_faBiasTau));
   m_faBiasYaw += (m_faWantBiasYaw - m_faBiasYaw) * biasAlpha;
@@ -4993,41 +5268,40 @@ void AimAssist::updateFastAimHand(const Settings &settings, float dt,
   // stretches, with occasional stronger dip that produces a visible, natural
   // tracking error followed by a correction.
   if (now >= m_faNextGainAt) {
-    m_faNextGainAt = now + randomInt(700, 2400);
+    m_faNextGainAt = now + randomInt(520, 1900);
     const float r = randomFloat(0.0f, 1.0f);
-    if (r < 0.14f) {
-      m_faWantGainMod = randomFloat(0.58f, 0.80f);
-    } else if (r < 0.27f) {
-      m_faWantGainMod = randomFloat(1.10f, 1.28f);
+    if (r < 0.13f) {
+      m_faWantGainMod = randomFloat(0.60f, 0.82f);
+    } else if (r < 0.28f) {
+      m_faWantGainMod = randomFloat(1.14f, 1.34f);
     } else {
-      m_faWantGainMod = randomFloat(0.86f, 1.12f);
+      m_faWantGainMod = randomFloat(0.90f, 1.18f);
     }
   }
   m_faGainMod += (m_faWantGainMod - m_faGainMod) *
-                 (1.0f - std::exp(-h / 0.45f));
+                 (1.0f - std::exp(-h / 0.36f));
 
   // Hand slips / brief over-aim: decaying lateral error, mostly small with a
   // rare larger one.
   if (ac && now >= m_faNextSlipAt) {
     m_faNextSlipAt = now + static_cast<int64_t>(
-                                 randomInt(1300, 4800) /
-                                 clampf(m_sessPauseScale, 0.7f, 1.5f));
-    const bool big = randomFloat(0.0f, 1.0f) < 0.10f;
+                                 randomInt(1000, 3900) /
+                                 clampf(m_sessPauseScale, 0.6f, 1.6f));
+    const bool big = randomFloat(0.0f, 1.0f) < m_sessSlipProbBig;
     const float mag =
-        (big ? randomFloat(1.3f, 3.0f) : randomFloat(0.22f, 0.95f)) *
+        (big ? randomFloat(1.2f, 2.9f) : randomFloat(0.20f, 0.90f)) *
         m_sessSwayScale * esc;
     const float ang = randomFloat(0.0f, 6.2831853f);
     m_faSlipYaw = std::cos(ang) * mag;
     m_faSlipPitch = std::sin(ang) * mag * 0.7f;
   }
-  const float slipDecay = std::exp(-h / 0.24f);
+  const float slipDecay = std::exp(-h / std::max(0.08f, m_sessSlipTau));
   m_faSlipYaw *= slipDecay;
   m_faSlipPitch *= slipDecay;
 
-  // Acquisition overshoot decay after the hand has crossed the target.
   if (m_faOverYaw != 0.0f || m_faOverPitch != 0.0f) {
     if (now >= m_faOverUntil) {
-      const float k = std::exp(-h / std::max(0.05f, m_faOverTau));
+      const float k = std::exp(-h / std::max(0.04f, m_faOverTau));
       m_faOverYaw *= k;
       m_faOverPitch *= k;
       if (std::fabs(m_faOverYaw) < 0.008f) m_faOverYaw = 0.0f;
@@ -5036,32 +5310,36 @@ void AimAssist::updateFastAimHand(const Settings &settings, float dt,
   }
 
   // Periods of no correction at all (hand rests) and brief tracking loss
-  // (blink-like coasting with a small lateral offset).
+  // (blink-like coasting with a small lateral offset). Probabilities and
+  // durations come from the per-session shape, shorter than v7.
   if (ac && now >= m_faNextRestAt) {
     m_faNextRestAt = now + static_cast<int64_t>(
-                                 randomInt(2200, 6500) /
-                                 clampf(m_sessPauseScale, 0.7f, 1.5f));
-    if (randomFloat(0.0f, 1.0f) < 0.16f) {
-      m_faRestUntil = now + randomInt(110, 380);
+                                 randomInt(1700, 5400) /
+                                 clampf(m_sessPauseScale, 0.6f, 1.6f));
+    if (randomFloat(0.0f, 1.0f) < m_sessRestProb) {
+      m_faRestUntil =
+          now + randomInt(static_cast<int>(m_sessRestLoMs),
+                          static_cast<int>(std::max(m_sessRestLoMs + 20.0f,
+                                                    m_sessRestHiMs)));
     }
   }
   m_faResting = now < m_faRestUntil;
 
   if (ac && now >= m_faNextBlinkAt) {
     m_faNextBlinkAt = now + static_cast<int64_t>(
-                                  randomInt(2400, 6800) /
-                                  clampf(m_sessPauseScale, 0.7f, 1.5f));
-    if (randomFloat(0.0f, 1.0f) < 0.42f) {
-      m_faBlinkUntil = now + randomInt(50, 155);
+                                  randomInt(1900, 5600) /
+                                  clampf(m_sessPauseScale, 0.6f, 1.6f));
+    if (randomFloat(0.0f, 1.0f) < m_sessBlinkProb) {
+      m_faBlinkUntil = now + randomInt(42, 135);
       const float ang = randomFloat(0.0f, 6.2831853f);
-      const float mag = randomFloat(0.15f, 0.70f) * m_sessSwayScale * esc;
+      const float mag = randomFloat(0.12f, 0.62f) * m_sessSwayScale * esc;
       m_faBlinkWantYaw = std::cos(ang) * mag;
       m_faBlinkWantPitch = std::sin(ang) * mag * 0.7f;
     }
   }
   const float blinkWantY = now < m_faBlinkUntil ? m_faBlinkWantYaw : 0.0f;
   const float blinkWantP = now < m_faBlinkUntil ? m_faBlinkWantPitch : 0.0f;
-  const float blinkAlpha = 1.0f - std::exp(-h / 0.10f);
+  const float blinkAlpha = 1.0f - std::exp(-h / 0.085f);
   m_faBlinkYaw += (blinkWantY - m_faBlinkYaw) * blinkAlpha;
   m_faBlinkPitch += (blinkWantP - m_faBlinkPitch) * blinkAlpha;
 
@@ -5211,38 +5489,33 @@ void AimAssist::updateVerticalMotion(float feetY, int64_t now) {
 bool AimAssist::isFallingForCrit(const Settings &settings, int64_t now) {
   void *player = m_bridge.getLocalPlayer();
   if (!player) return false;
-  // Vanilla crit: airborne and descending. Holding the jump button while
-  // already airborne does NOT prevent a crit, so never disqualify on the
-  // jump input alone — doing so made onlyCrit silently stop firing for
-  // players who bunny-hop with the button held.
+  // Vanilla crit: strictly airborne, not sprinting, descending. Do not
+  // descend on a sample where the local ground flag is still set: the client
+  // may lag a tick, and the server's view of the tick is what decides the
+  // crit. Keep the jump input out of the check: holding jump while airborne
+  // does not prevent a crit, and requiring it to be released made onlyCrit
+  // stop firing for bunny-hopping players.
+  if (gameecs::hasOnGround(player)) {
+    m_fallingSinceMs = 0;
+    return false;
+  }
+  gameecs::MoveInputState input{};
+  if (gameecs::readMoveInput(player, input) && input.sprinting) {
+    m_fallingSinceMs = 0;
+    return false;
+  }
   const float gate = -std::max(0.10f, settings.critMinFallSpeed);
-  // The on-ground component can lag one tick on some builds; do not let a
-  // stale `true` suppress crits forever. Only a grounded AND non-descending
-  // player is disqualified.
-  if (gameecs::hasOnGround(player) && m_vertVel > gate) {
-    m_fallingSinceMs = 0;
+  if (!std::isfinite(m_vertVel) || m_vertVel > gate) {
+    if (!std::isfinite(m_vertVel) || m_vertVel > 0.0f) m_fallingSinceMs = 0;
     return false;
   }
-  // Clearly rising means a new jump (or jump boost): restart the timer.
-  // Small wobble around the apex must NOT restart it, otherwise the settle
-  // window keeps resetting and the attack lands late in the fall.
-  if (m_vertVel > 0.6f) {
-    m_fallingSinceMs = 0;
-    return false;
-  }
-  if (m_vertVel <= gate && m_fallingSinceMs == 0) {
-    m_fallingSinceMs = now;
-  }
-  if (m_fallingSinceMs == 0) return false;
-  // Wait at least one 20 Hz tick after the descent starts so the server has
-  // already received a PlayerAuthInput with "airborne, falling, not
-  // sprinting". Then only attack while vv is still negative: at the apex
-  // noise the server may see the player as rising and refuse the crit.
+  if (m_fallingSinceMs == 0) m_fallingSinceMs = now;
+  // Wait at least one 20 Hz server tick after the descent starts so the
+  // server has a PlayerAuthInput with airborne + non-sprinting before the
+  // attack packet. Then only attack while still descending.
   const int64_t settleMs =
-      static_cast<int64_t>(std::max(0, settings.critSettleMs));
-  // Require a clear descent (not just "vaguely negative"): at the apex the
-  // server may still treat the player as rising and refuse the crit.
-  return m_vertVel <= gate && now - m_fallingSinceMs >= settleMs;
+      std::max<int64_t>(50, settings.critSettleMs);
+  return now - m_fallingSinceMs >= settleMs;
 }
 
 // ============================================================
@@ -5401,6 +5674,7 @@ void AimAssist::clearTarget() {
   m_faOverUntil = 0;
   m_faSlipYaw = m_faSlipPitch = 0.0f;
   m_faMouseResidYaw = m_faMouseResidPitch = 0.0f;
+  m_faSaccadeActive = false;
   m_hesitateActor = nullptr;
   m_switchHesitateUntil = 0;
   m_lockReevalAt = 0;

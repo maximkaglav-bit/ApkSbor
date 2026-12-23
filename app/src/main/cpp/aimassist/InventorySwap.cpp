@@ -141,6 +141,8 @@ constexpr int64_t kResponseTimeoutMs = 2500;
 constexpr int64_t kLateWindowMs = 800;
 constexpr int64_t kCloseReplyWindowMs = 3000;
 constexpr int64_t kIdleCloseMs = 50;
+constexpr int64_t kManualOpenWindowMs = 2000;
+constexpr int kMaxLateRecloses = 3;
 
 struct SlotResult {
   bool present = false;
@@ -193,6 +195,7 @@ struct InventorySession {
   bool hasOpenContainer = false;
   int64_t touched = 0;
   int64_t lateUntil = 0;
+  int lateRecloses = 0;
 };
 
 struct RetiredRequest {
@@ -236,6 +239,7 @@ PendingSwap g_pending;
 InventorySession g_session;
 std::deque<RetiredRequest> g_retired;
 std::deque<int64_t> g_closeReplies;
+int64_t g_manualOpenUntil = 0;
 int32_t g_nextRequest = -1500000001;
 bool g_hooksInstalled = false;
 bool g_hooksReady = false;
@@ -1476,6 +1480,7 @@ bool spanValid(uintptr_t begin, uintptr_t end, size_t stride, size_t limit) {
 
 void releaseSessionLocked() {
   if (!g_session.open) return;
+  const bool acknowledged = g_session.acknowledged;
   void *sender = g_session.sender;
   const uintptr_t base = g_session.base;
   const int64_t now = nowMs();
@@ -1484,12 +1489,19 @@ void releaseSessionLocked() {
   g_session.closeAckPending = false;
   g_session.openContainer = 0;
   g_session.hasOpenContainer = false;
-  // Keep standing guard briefly even after an acknowledged open. A delayed or
-  // duplicated ContainerOpen that reached the native handler opened the real
-  // inventory screen, cancelled sprinting and left the server window out of
-  // sync with the client after the swap. Keep sender/base so a late open in
-  // this window can be answered with another close.
-  g_session.lateUntil = now + kLateWindowMs;
+  // An acknowledged hidden open has already been consumed and cannot arrive
+  // late. Installing a post-close guard in that case swallowed the user's own
+  // next ContainerOpen (container 0) and made the real inventory unopenable.
+  // Only an unacknowledged open needs a short late-open guard.
+  g_session.lateUntil = acknowledged ? 0 : now + kLateWindowMs;
+  g_session.lateRecloses = 0;
+  if (acknowledged) {
+    // The hidden open ack was consumed, so no late open belongs to this
+    // session. Clear the identity (never clear the guard here: it is zero).
+    g_session.player = nullptr;
+    g_session.sender = nullptr;
+    g_session.base = 0;
+  }
   if (sender && base) {
     g_closeReplies.push_back(now + kCloseReplyWindowMs);
     while (g_closeReplies.size() > 64) g_closeReplies.pop_front();
@@ -1521,38 +1533,59 @@ bool suppressIncomingOpen(void *packet) {
   aimbot::mem::read(reinterpret_cast<uintptr_t>(bytes) + 0x30, container);
   aimbot::mem::read(reinterpret_cast<uintptr_t>(bytes) + 0x31, type);
   const int64_t now = nowMs();
+  const bool manual = now < g_manualOpenUntil;
   const bool owned =
       g_session.open || g_session.closeAckPending || now < g_session.lateUntil;
-  if (owned || g_pending.active) {
-    diagLog(kTag, "incoming open container=%u type=%u owned=%d pending=%d",
+  if (owned || g_pending.active || manual) {
+    diagLog(kTag,
+            "incoming open container=%u type=%u owned=%d pending=%d manual=%d",
             static_cast<unsigned>(container), static_cast<unsigned>(type),
-            owned ? 1 : 0, g_pending.active ? 1 : 0);
+            owned ? 1 : 0, g_pending.active ? 1 : 0, manual ? 1 : 0);
   }
-  // Sourceblix checks container==0 && type==0xff. Some servers reply with
-  // another type for the player inventory window, so a container-0 open
-  // while we own the hidden session is still our ack.
-  const bool awaitingAck =
-      owned && (g_session.open && !g_session.acknowledged ||
-                g_session.closeAckPending);
+  // A real inventory/UI window requested by the user must always reach the
+  // native handler. Only an unacknowledged hidden open, or a late open while
+  // closing an unacknowledged hidden open, belongs to AutoSwap.
+  if (manual) {
+    if (g_pending.active) {
+      g_pending.cancelled = true;
+      if (!g_pending.submitted) g_pending.response = 255;
+      g_pending.ownsScreen = false;
+    }
+    g_session = InventorySession{};
+    return false;
+  }
+  // Only the direct acknowledgement of the hidden open we sent may be
+  // swallowed. Once that open has been acknowledged, any further container
+  // window is initiated by the game/user and must always reach the native UI.
   const bool hiddenInventory =
-      (container == 0 && type == 0xff) || (owned && container == 0) ||
-      awaitingAck;
-  if (hiddenInventory && owned) {
+      container == 0 && (type == 0xff || type == 0);
+  if (hiddenInventory && g_session.open && !g_session.acknowledged) {
     g_session.openContainer = container;
     g_session.hasOpenContainer = true;
-    if (g_session.open) {
-      g_session.acknowledged = true;
-      g_session.touched = now;
-      if (g_pending.active && g_pending.ownsScreen &&
-          !g_pending.openAcknowledged) {
-        g_pending.openAcknowledged = true;
-        g_pending.started = now;
-      }
-      diagLog(kTag, "hidden open acknowledged");
-    } else {
-      g_session.closeAckPending = true;
-      diagLog(kTag, "late hidden open, close ack pending");
+    g_session.acknowledged = true;
+    g_session.touched = now;
+    if (g_pending.active && g_pending.ownsScreen &&
+        !g_pending.openAcknowledged) {
+      g_pending.openAcknowledged = true;
+      g_pending.started = now;
     }
+    diagLog(kTag, "hidden open acknowledged");
+    return true;
+  }
+  if (container == 0 && type == 0xff && !g_session.open && owned &&
+      g_session.lateUntil > 0 && g_session.sender && g_session.base) {
+    if (g_session.lateRecloses >= kMaxLateRecloses) {
+      // Never let a repeated late-open/close exchange keep the user out of
+      // their inventory indefinitely.
+      diagLog(kTag, "late hidden open guard exhausted; releasing");
+      g_session = InventorySession{};
+      return false;
+    }
+    ++g_session.lateRecloses;
+    g_session.openContainer = container;
+    g_session.hasOpenContainer = true;
+    g_session.closeAckPending = true;
+    diagLog(kTag, "late hidden open, close ack pending");
     return true;
   }
   if (!hiddenInventory) {
@@ -1574,26 +1607,38 @@ bool suppressIncomingClose(void *packet) {
   aimbot::mem::read(reinterpret_cast<uintptr_t>(bytes) + 0x2c, container);
   aimbot::mem::read(reinterpret_cast<uintptr_t>(bytes) + 0x2e, serverInitiated);
   const int64_t now = nowMs();
+  const bool manual = now < g_manualOpenUntil;
   const uint8_t wantContainer =
       g_session.hasOpenContainer ? g_session.openContainer : 0;
-  if (container == wantContainer && serverInitiated == 0 &&
+  if (!manual && container == wantContainer && serverInitiated == 0 &&
       consumeCloseReply(now, serverInitiated != 0)) {
     diagLog(kTag, "private close reply swallowed");
     return true;
   }
   const bool owned =
       g_session.open || g_session.closeAckPending || now < g_session.lateUntil;
-  if (owned || g_pending.active) {
-    diagLog(kTag, "incoming close container=%u server=%u owned=%d pending=%d",
+  if (owned || g_pending.active || manual) {
+    diagLog(kTag,
+            "incoming close container=%u server=%u owned=%d pending=%d manual=%d",
             static_cast<unsigned>(container),
             static_cast<unsigned>(serverInitiated), owned ? 1 : 0,
-            g_pending.active ? 1 : 0);
+            g_pending.active ? 1 : 0, manual ? 1 : 0);
   }
+  if (manual) return false;
   if (container != wantContainer || !owned) return false;
+  if (!g_session.open && serverInitiated == 0 &&
+      !g_session.closeAckPending) {
+    // Nothing of ours is open and no close was requested; this is a real
+    // window closing. Let the native handler update the UI.
+    return false;
+  }
   g_session.open = false;
   g_session.acknowledged = false;
-  g_session.lateUntil = now + kLateWindowMs;
-  g_session.closeAckPending = serverInitiated != 0;
+  g_session.hasOpenContainer = false;
+  if (serverInitiated != 0) {
+    g_session.closeAckPending = true;
+    g_session.lateUntil = now + kLateWindowMs;
+  }
   if (g_pending.active && g_pending.ownsScreen) {
     g_pending.ownsScreen = false;
     if (!g_pending.submitted) g_pending.response = 255;
@@ -2147,7 +2192,17 @@ void finishPendingLocked(const char *reason) {
     g_armed.store(false, std::memory_order_relaxed);
     g_originalSlot.store(-1, std::memory_order_relaxed);
     g_pendingSide.clear();
-    if (task.ownsScreen || g_session.open) releaseSessionLocked();
+    if (g_session.open) {
+      releaseSessionLocked();
+    } else {
+      g_session.closeAckPending = false;
+      g_session.hasOpenContainer = false;
+      g_session.lateUntil = 0;
+      g_session.lateRecloses = 0;
+      g_session.player = nullptr;
+      g_session.sender = nullptr;
+      g_session.base = 0;
+    }
     if (task.submitted) retireRequest(task.request, nowMs());
     g_pending = PendingSwap{};
     return;
@@ -2328,7 +2383,20 @@ void finishPendingLocked(const char *reason) {
   diagLog(kTag, "finish kind=%d accepted=%d response=%d timeout=%d reason=%s",
           static_cast<int>(task.kind), accepted ? 1 : 0, task.response,
           timedOut ? 1 : 0, reason);
-  if (task.ownsScreen || g_session.open) releaseSessionLocked();
+  if (g_session.open) {
+    releaseSessionLocked();
+  } else {
+    // The hidden window is already gone, or the task never opened one. Do not
+    // retain a guard/close flag that would block the user's next inventory
+    // open after a failure or cancellation.
+    g_session.closeAckPending = false;
+    g_session.hasOpenContainer = false;
+    g_session.lateUntil = 0;
+    g_session.lateRecloses = 0;
+    g_session.player = nullptr;
+    g_session.sender = nullptr;
+    g_session.base = 0;
+  }
   if (task.submitted) retireRequest(task.request, nowMs());
   g_pending = PendingSwap{};
 }
@@ -2338,13 +2406,17 @@ void advanceHiddenSession() {
   const int64_t now = nowMs();
   if (g_session.closeAckPending) {
     g_session.closeAckPending = false;
-    g_session.lateUntil = now + kLateWindowMs;
-    if (g_session.sender && g_session.base) {
-      g_closeReplies.push_back(now + kCloseReplyWindowMs);
-      while (g_closeReplies.size() > 64) g_closeReplies.pop_front();
-      g_session.openContainer = 0;
-      g_session.hasOpenContainer = false;
-      closeHiddenInventory(g_session.base, g_session.sender, 0);
+    if (g_session.lateRecloses <= kMaxLateRecloses) {
+      g_session.lateUntil = now + kLateWindowMs;
+      if (g_session.sender && g_session.base) {
+        g_closeReplies.push_back(now + kCloseReplyWindowMs);
+        while (g_closeReplies.size() > 64) g_closeReplies.pop_front();
+        g_session.openContainer = 0;
+        g_session.hasOpenContainer = false;
+        closeHiddenInventory(g_session.base, g_session.sender, 0);
+      }
+    } else {
+      g_session = InventorySession{};
     }
   }
   if (!g_pending.active) {
@@ -2634,6 +2706,8 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
   task.started = nowMs();
 
   g_pending = task;
+  g_manualOpenUntil = 0;
+  g_session = InventorySession{};
   g_session.player = player;
   g_session.sender = sender;
   g_session.base = base;
@@ -2698,6 +2772,8 @@ bool beginScanRefresh(void *player, void *inventory) {
   task.started = nowMs();
 
   g_pending = task;
+  g_manualOpenUntil = 0;
+  g_session = InventorySession{};
   g_session.player = player;
   g_session.sender = sender;
   g_session.base = base;
@@ -2814,9 +2890,9 @@ void noteNativeOutgoing(void *packet) {
     if (action != kPlayerActionOpenInventory) return;
     {
       std::lock_guard<std::recursive_mutex> lock(g_mutex);
-      const bool owned =
-          g_session.open || g_session.closeAckPending ||
-          nowMs() < g_session.lateUntil || g_pending.active;
+      const int64_t now = nowMs();
+      const bool owned = g_session.open || g_session.closeAckPending ||
+                         now < g_session.lateUntil || g_pending.active;
       if (owned) {
         // The user pressed the inventory key. Drop the hidden holder and any
         // standing close guard so their own ContainerOpen is delivered to the
@@ -2830,6 +2906,11 @@ void noteNativeOutgoing(void *packet) {
         }
         g_session = InventorySession{};
       }
+      // Mark the next ContainerOpen as user-owned. Even if the outgoing hook
+      // raced with a hidden session, suppressIncomingOpen will forward the
+      // real inventory window instead of closing it.
+      g_manualOpenUntil = now + kManualOpenWindowMs;
+      g_closeReplies.clear();
     }
     int64_t target = 0;
     aimbot::mem::read(reinterpret_cast<uintptr_t>(packet) + 0x38, target);
@@ -2848,15 +2929,21 @@ void noteNativeOutgoing(void *packet) {
   std::lock_guard<std::recursive_mutex> lock(g_mutex);
   const bool owned = g_session.open || g_session.closeAckPending ||
                      nowMs() < g_session.lateUntil;
-  if (!owned) return;
-  diagLog(kTag, "native screen packet id=0x%x released hidden session", id);
-  if (id == 0x21 && g_session.open) releaseSessionLocked();
-  if (g_pending.active && !g_pending.submitted) g_pending.response = 255;
-  if (g_pending.active) {
-    g_pending.cancelled = true;
-    g_pending.ownsScreen = false;
+  if (!owned && id != 0x2f) return;
+  if (owned) {
+    diagLog(kTag, "native screen packet id=0x%x released hidden session", id);
+    if (id == 0x21 && g_session.open) releaseSessionLocked();
+    if (g_pending.active && !g_pending.submitted) g_pending.response = 255;
+    if (g_pending.active) {
+      g_pending.cancelled = true;
+      g_pending.ownsScreen = false;
+    }
   }
-  g_session = InventorySession{};
+  if (id == 0x2f) {
+    g_session = InventorySession{};
+    g_manualOpenUntil = 0;
+    g_closeReplies.clear();
+  }
 }
 
 extern "C" void inventorySendDetour(void *self, void *packet) {
@@ -3131,10 +3218,11 @@ void InventorySwap::reset() {
     retireRequest(g_pending.request, nowMs());
   }
   if (g_pending.active) cancelPendingLocked();
-  if (g_session.open || g_session.closeAckPending) releaseSessionLocked();
+  if (g_session.open) releaseSessionLocked();
   g_session = InventorySession{};
   g_pending = PendingSwap{};
   g_closeReplies.clear();
+  g_manualOpenUntil = 0;
   g_lastResult.store(0, std::memory_order_relaxed);
   g_status.store(0, std::memory_order_relaxed);
   g_originalSlot.store(-1, std::memory_order_relaxed);

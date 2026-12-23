@@ -39,8 +39,6 @@ public final class InbuiltModuleProvider {
     private static final String CFG_FLY_VERTICAL = "fly_vertical_speed";
     private static final String CFG_FLY_GLIDE = "fly_glide_speed";
     private static final String CFG_STEP_HEIGHT = "step_height";
-    private static final String CFG_BLOCK_FLY_DELAY = "blockfly_delay";
-    private static final String CFG_BLOCK_FLY_BEHIND = "blockfly_behind";
     private static final String CFG_AIM_ASSIST_RANGE = "aim_assist_range";
     private static final String CFG_AIM_ASSIST_STRENGTH = "aim_assist_strength";
     private static final String CFG_AIM_ASSIST_LEGIT = "aim_assist_legit";
@@ -175,8 +173,8 @@ public final class InbuiltModuleProvider {
         mods.add(create(activity, manager, overlayManager, ModIds.STEP,
                 R.string.inbuilt_mod_step, R.string.inbuilt_mod_step_desc,
                 groupName));
-        mods.add(create(activity, manager, overlayManager, ModIds.BLOCK_FLY,
-                R.string.inbuilt_mod_blockfly, R.string.inbuilt_mod_blockfly_desc,
+        mods.add(create(activity, manager, overlayManager, ModIds.INVENTORY_MOVE,
+                R.string.inbuilt_mod_inventory_move, R.string.inbuilt_mod_inventory_move_desc,
                 groupName));
         mods.add(create(activity, manager, overlayManager, ModIds.AIM_ASSIST,
                 R.string.inbuilt_mod_aim_assist, R.string.inbuilt_mod_aim_assist_desc,
@@ -555,7 +553,6 @@ public final class InbuiltModuleProvider {
         }
         if (ModIds.AUTO_SPRINT.equals(modId) || ModIds.SPEED.equals(modId)
                 || ModIds.FLY.equals(modId) || ModIds.STEP.equals(modId)
-                || ModIds.BLOCK_FLY.equals(modId)
                 || ModIds.AIM_ASSIST.equals(modId) || ModIds.ESP.equals(modId)
                 || ModIds.FULLBRIGHT.equals(modId) || ModIds.TRIGGER_BOT.equals(modId)
                 || ModIds.SWING.equals(modId) || ModIds.NAME_TAGS.equals(modId)
@@ -671,17 +668,17 @@ public final class InbuiltModuleProvider {
                     "1.00", "0.60", "10.00",
                     String.format(java.util.Locale.US, "%.2f",
                             manager.getStepHeight())));
-        } else if (ModIds.BLOCK_FLY.equals(modId)) {
-            configs.add(config(CFG_BLOCK_FLY_DELAY,
-                    context.getString(R.string.mod_config_blockfly_delay),
+        } else if (ModIds.INVENTORY_MOVE.equals(modId)) {
+            configs.add(config(CFG_OVERLAY_SIZE,
+                    context.getString(R.string.mod_config_overlay_button_size_dp),
                     UnifiedMod.ConfigType.SLIDER_INT,
-                    "3", "1", "10",
-                    String.valueOf(manager.getBlockFlyDelay())));
-            configs.add(config(CFG_BLOCK_FLY_BEHIND,
-                    context.getString(R.string.mod_config_blockfly_behind),
-                    UnifiedMod.ConfigType.TOGGLE,
-                    "true", "", "",
-                    String.valueOf(manager.isBlockFlyBehind())));
+                    "100", "60", "100",
+                    String.valueOf(manager.getOverlayButtonSize(modId))));
+            configs.add(config(CFG_OVERLAY_OPACITY,
+                    context.getString(R.string.mod_config_overlay_opacity_percent),
+                    UnifiedMod.ConfigType.SLIDER_INT,
+                    "100", "20", "100",
+                    String.valueOf(manager.getOverlayOpacity(modId))));
         } else if (ModIds.AIM_ASSIST.equals(modId)) {
             configs.add(config(CFG_AIM_ASSIST_RANGE,
                     context.getString(R.string.mod_config_aim_assist_range),
@@ -964,7 +961,7 @@ public final class InbuiltModuleProvider {
             configs.add(config(CFG_TRIGGER_BOT_INTERVAL,
                     context.getString(R.string.mod_config_trigger_bot_interval),
                     UnifiedMod.ConfigType.SLIDER_INT,
-                    "500", "500", "1200",
+                    "520", "520", "1200",
                     String.valueOf(manager.getTriggerBotInterval())));
             configs.add(config(CFG_TRIGGER_BOT_INTERVAL_JITTER,
                     context.getString(R.string.mod_config_trigger_bot_interval_jitter),
@@ -974,12 +971,12 @@ public final class InbuiltModuleProvider {
             configs.add(config(CFG_TRIGGER_BOT_CPS_MIN,
                     context.getString(R.string.mod_config_trigger_bot_cps_min),
                     UnifiedMod.ConfigType.SLIDER_INT,
-                    "8", "1", "20",
+                    "1", "1", "2",
                     String.valueOf(manager.getTriggerBotCpsMin())));
             configs.add(config(CFG_TRIGGER_BOT_CPS_MAX,
                     context.getString(R.string.mod_config_trigger_bot_cps_max),
                     UnifiedMod.ConfigType.SLIDER_INT,
-                    "12", "1", "20",
+                    "2", "1", "2",
                     String.valueOf(manager.getTriggerBotCpsMax())));
             configs.add(config(CFG_TRIGGER_BOT_RANDOMIZE,
                     context.getString(R.string.mod_config_trigger_bot_randomize),
@@ -1212,12 +1209,6 @@ public final class InbuiltModuleProvider {
                 break;
             case CFG_STEP_HEIGHT:
                 manager.setStepHeight(parseFloat(value, manager.getStepHeight()));
-                break;
-            case CFG_BLOCK_FLY_DELAY:
-                manager.setBlockFlyDelay(parseInt(value, manager.getBlockFlyDelay()));
-                break;
-            case CFG_BLOCK_FLY_BEHIND:
-                manager.setBlockFlyBehind(parseBoolean(value));
                 break;
             case CFG_AIM_ASSIST_RANGE:
                 manager.setAimAssistRange(parseInt(value, manager.getAimAssistRange()));

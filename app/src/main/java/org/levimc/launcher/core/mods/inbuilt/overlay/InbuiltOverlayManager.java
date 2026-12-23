@@ -25,6 +25,7 @@ import org.levimc.launcher.core.mods.inbuilt.model.ModIds;
 import org.levimc.launcher.core.mods.inbuilt.nativemod.PojavControlsMod;
 import org.levimc.launcher.core.mods.inbuilt.nativemod.HotbarSlotMod;
 import org.levimc.launcher.core.mods.inbuilt.nativemod.AimAssistMod;
+import org.levimc.launcher.core.mods.inbuilt.nativemod.InventoryMoveMod;
 import org.levimc.launcher.ui.dialogs.LogcatOverlayManager;
 import org.levimc.pojavcontrols.PojavControls;
 import org.levimc.pojavcontrols.PojavControlsHost;
@@ -48,7 +49,7 @@ public class InbuiltOverlayManager {
     private static final String[] KEYBIND_MOD_IDS = {
             ModIds.QUICK_DROP, ModIds.CAMERA_PERSPECTIVE, ModIds.TOGGLE_HUD,
             ModIds.AUTO_SPRINT, ModIds.SPEED, ModIds.FLY, ModIds.STEP,
-            ModIds.BLOCK_FLY, ModIds.AIM_ASSIST, ModIds.TRIGGER_BOT,
+            ModIds.AIM_ASSIST, ModIds.TRIGGER_BOT,
             ModIds.ESP, ModIds.ZOOM, ModIds.FPS_DISPLAY,
             ModIds.CPS_DISPLAY,
             ModIds.SNAPLOOK, ModIds.VIRTUAL_CURSOR, ModIds.GYRO,
@@ -56,7 +57,7 @@ public class InbuiltOverlayManager {
     };
     private static final String[] STANDARD_SHORTCUT_MOD_IDS = {
             ModIds.AUTO_SPRINT, ModIds.SPEED, ModIds.FLY, ModIds.STEP,
-            ModIds.BLOCK_FLY, ModIds.AIM_ASSIST, ModIds.TRIGGER_BOT,
+            ModIds.AIM_ASSIST, ModIds.TRIGGER_BOT,
             ModIds.SWING, ModIds.ESP, ModIds.FULLBRIGHT, ModIds.INVENTORY_SWAP
     };
     private static final String[] TOGGLE_SHORTCUT_MOD_IDS = {
@@ -101,6 +102,7 @@ public class InbuiltOverlayManager {
     private static final int START_X = 50;
     private long lastVisibilityStateHash = Long.MIN_VALUE;
     private volatile boolean launcherHudHidden;
+    private boolean lastInventoryMenuOpen;
 
     public InbuiltOverlayManager(Activity activity) {
         this.activity = activity;
@@ -251,7 +253,7 @@ public class InbuiltOverlayManager {
         restorePersistedInbuiltModState(manager, ModIds.SPEED);
         restorePersistedInbuiltModState(manager, ModIds.FLY);
         restorePersistedInbuiltModState(manager, ModIds.STEP);
-        restorePersistedInbuiltModState(manager, ModIds.BLOCK_FLY);
+        restorePersistedInbuiltModState(manager, ModIds.INVENTORY_MOVE);
 
         if (manager.resolveInbuiltModEnabled(ModIds.CHICK_PET, false)) {
             handleModToggle(ModIds.CHICK_PET, true);
@@ -459,7 +461,7 @@ public class InbuiltOverlayManager {
             case ModIds.SPEED: controller = new SpeedOverlay(activity); break;
             case ModIds.FLY: controller = new FlyOverlay(activity); break;
             case ModIds.STEP: controller = new StepOverlay(activity); break;
-            case ModIds.BLOCK_FLY: controller = new BlockFlyOverlay(activity); break;
+            case ModIds.INVENTORY_MOVE: controller = new InventoryMoveOverlay(activity); break;
             case ModIds.AIM_ASSIST: controller = new AimAssistOverlay(activity); break;
             case ModIds.ESP: controller = new EspOverlay(activity); break;
             case ModIds.FULLBRIGHT: controller = new FullbrightOverlay(activity); break;
@@ -502,7 +504,15 @@ public class InbuiltOverlayManager {
         int centerY = metrics.heightPixels / 2 - (int)(26 * metrics.density);
 
         Integer defaultY = modPositionMap.get(modId);
-        int savedX = manager.getOverlayPositionX(modId, START_X);
+        int defaultX = START_X;
+        if (ModIds.INVENTORY_MOVE.equals(modId)) {
+            int joystickSize = (int) (manager.getOverlayButtonSize(modId) * metrics.density);
+            defaultX = Math.max(0, metrics.widthPixels - joystickSize
+                    - (int) (24 * metrics.density));
+            defaultY = Math.max(0, metrics.heightPixels - joystickSize
+                    - (int) (96 * metrics.density));
+        }
+        int savedX = manager.getOverlayPositionX(modId, defaultX);
         int savedY = manager.getOverlayPositionY(
                 modId, defaultY != null ? defaultY : centerY);
 
@@ -549,11 +559,11 @@ public class InbuiltOverlayManager {
                 overlays.add(step);
                 modOverlayMap.put(modId, step);
                 break;
-            case ModIds.BLOCK_FLY:
-                BlockFlyOverlay blockFly = (BlockFlyOverlay) getKeybindController(ModIds.BLOCK_FLY);
-                blockFly.show(savedX, savedY);
-                overlays.add(blockFly);
-                modOverlayMap.put(modId, blockFly);
+            case ModIds.INVENTORY_MOVE:
+                InventoryMoveOverlay inventoryMove = (InventoryMoveOverlay) getKeybindController(ModIds.INVENTORY_MOVE);
+                inventoryMove.show(savedX, savedY);
+                overlays.add(inventoryMove);
+                modOverlayMap.put(modId, inventoryMove);
                 break;
             case ModIds.AIM_ASSIST:
                 AimAssistOverlay aimAssist = (AimAssistOverlay) getKeybindController(ModIds.AIM_ASSIST);
@@ -769,8 +779,11 @@ public class InbuiltOverlayManager {
             if (controller != null) controller.hide();
         }
 
-        if (modId.equals(ModIds.BLOCK_FLY)) {
-            BaseOverlayButton controller = keybindControllers.get(ModIds.BLOCK_FLY);
+        if (modId.equals(ModIds.INVENTORY_MOVE)) {
+            BaseOverlayButton controller = keybindControllers.get(ModIds.INVENTORY_MOVE);
+            if (controller instanceof InventoryMoveOverlay) {
+                ((InventoryMoveOverlay) controller).releaseInput();
+            }
             if (controller != null) controller.hide();
         }
 
@@ -923,6 +936,9 @@ public class InbuiltOverlayManager {
     }
 
     private void hideHotbarSlots() {
+        InventoryMoveMod.setInput(0f, 0f);
+        InventoryMoveMod.setMenuOpen(false);
+        InventoryMoveMod.setEnabled(false);
         HotbarSlotMod.setOverlayEnabled(false);
         hotbarTrackingEnabled = false;
         HotbarSlotMod.setEnabled(false);
@@ -1324,6 +1340,10 @@ public class InbuiltOverlayManager {
         }
     }
 
+    public boolean isHudEditorMode() {
+        return hudEditorMode;
+    }
+
     public boolean isShortcutMoveMode() {
         return shortcutMoveMode;
     }
@@ -1636,6 +1656,23 @@ public class InbuiltOverlayManager {
         boolean isFloatingModMenuButtonHidden = ExternalModBridge.isFloatingModMenuButtonHidden();
         boolean showGameOverlays = isHudScreenOpen && !isShowingMenu && !isPauseOpen;
         boolean hideLauncherOverlays = launcherHudHidden && manager.isLauncherHudHideEnabled();
+        boolean inventoryMenuOpen = isShowingMenu || isPauseOpen
+                || (!org.levimc.launcher.preloader.PreloaderInput.shouldForceGlobalModMenu()
+                && !isHudScreenOpen);
+        boolean inventoryModuleActive =
+                modActiveStates.getOrDefault(ModIds.INVENTORY_MOVE, false);
+        boolean inventoryMoveMenuActive = inventoryModuleActive && inventoryMenuOpen
+                && !hudEditorMode && !hideLauncherOverlays;
+        if (inventoryModuleActive) {
+            if (lastInventoryMenuOpen && !inventoryMoveMenuActive) {
+                BaseOverlayButton controller = modOverlayMap.get(ModIds.INVENTORY_MOVE);
+                if (controller instanceof InventoryMoveOverlay) {
+                    ((InventoryMoveOverlay) controller).releaseInput();
+                }
+            }
+            InventoryMoveMod.setMenuOpen(inventoryMoveMenuActive);
+        }
+        lastInventoryMenuOpen = inventoryMoveMenuActive;
         if (!showGameOverlays && hasPressedKeybinds) activity.runOnUiThread(this::releaseKeybinds);
         boolean inbuiltVisible = hudEditorMode || showGameOverlays;
         int hotbarGameplayState = HotbarSlotMod.getGameplayVisibilityState();
@@ -1669,6 +1706,7 @@ public class InbuiltOverlayManager {
         stateHash = 31L * stateHash + (isShowingMenu ? 1L : 0L);
         stateHash = 31L * stateHash + (isFloatingModMenuButtonHidden ? 1L : 0L);
         stateHash = 31L * stateHash + (hudEditorMode ? 1L : 0L);
+        stateHash = 31L * stateHash + (inventoryMoveMenuActive ? 1L : 0L);
         stateHash = 31L * stateHash + (hotbarVisible ? 1L : 0L);
         stateHash = 31L * stateHash + overlays.size();
         for (BaseOverlayButton overlay : overlays) {
@@ -1713,12 +1751,18 @@ public class InbuiltOverlayManager {
 
             for (BaseOverlayButton overlay : overlays) {
                 if (overlay.overlayView != null) {
-                    boolean shortcutAllowed = manager.isOverlayShortcutVisible(
-                            overlay.getOverlayConfigKey());
-                    boolean visible = overlay instanceof ToggleHudOverlay
-                            ? shortcutAllowed && (inbuiltVisible || manager.isOverlayShowEverywhere(overlay.getOverlayConfigKey()))
-                            : shortcutAllowed && !hideLauncherOverlays && (overlay instanceof HotbarSlotOverlay ? hotbarVisible :
-                            inbuiltVisible || manager.isOverlayShowEverywhere(overlay.getOverlayConfigKey()));
+                    boolean visible;
+                    if (overlay instanceof InventoryMoveOverlay) {
+                        visible = !hideLauncherOverlays
+                                && (hudEditorMode || (inventoryMenuOpen && inventoryModuleActive));
+                    } else {
+                        boolean shortcutAllowed = manager.isOverlayShortcutVisible(
+                                overlay.getOverlayConfigKey());
+                        visible = overlay instanceof ToggleHudOverlay
+                                ? shortcutAllowed && (inbuiltVisible || manager.isOverlayShowEverywhere(overlay.getOverlayConfigKey()))
+                                : shortcutAllowed && !hideLauncherOverlays && (overlay instanceof HotbarSlotOverlay ? hotbarVisible :
+                                inbuiltVisible || manager.isOverlayShowEverywhere(overlay.getOverlayConfigKey()));
+                    }
                     int visibility = visible
                             ? android.view.View.VISIBLE
                             : android.view.View.GONE;

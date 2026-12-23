@@ -123,7 +123,8 @@ public class TriggerBotOverlay extends BaseOverlayButton {
         attackIntervalJitterMs = manager.getTriggerBotIntervalJitter();
         skipChancePercent = manager.getTriggerBotSkipChance();
         humanizationEnabled = manager.isTriggerBotHumanization();
-        onlyCrit = manager.isTriggerBotOnlyCrit();
+        onlyCrit = manager.isTriggerBotOnlyCrit()
+                || (manager.isAimAssistKillaura() && manager.isKillauraOnlyCrit());
 
         // Настройки самого триггера (не трогаем параметры aim assist, чтобы
         // модули не перезаписывали друг друга).

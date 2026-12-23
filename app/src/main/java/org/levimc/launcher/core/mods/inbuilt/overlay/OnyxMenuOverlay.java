@@ -521,7 +521,7 @@ public class OnyxMenuOverlay {
             case ModIds.SPEED:
             case ModIds.FLY:
             case ModIds.STEP:
-            case ModIds.BLOCK_FLY:
+            case ModIds.INVENTORY_MOVE:
             case ModIds.AUTO_SPRINT:
             case ModIds.ZOOM:
             case ModIds.SNAPLOOK:
