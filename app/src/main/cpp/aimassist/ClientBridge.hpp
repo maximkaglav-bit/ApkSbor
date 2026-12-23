@@ -94,9 +94,10 @@ public:
   void *getGameMode() const;
   // Реальная атака игровым методом GameMode::attack(Actor&, Vec3 const&).
   // Вызывать только с игрового потока (ClientInstance::update).
-  bool attackActor(void *actor, const Vec3 &hitPoint);
+  bool attackActor(void *actor, const Vec3 &hitPoint,
+                   void *preferredSwingPlayer = nullptr);
   // Только анимация взмаха без транзакции атаки (реальный промах-свинг).
-  bool swingHand();
+  bool swingHand(void *preferredPlayer = nullptr);
 
 private:
   // Читает один набор актёров и добавляет валидные указатели в out без

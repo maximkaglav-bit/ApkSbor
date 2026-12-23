@@ -1080,9 +1080,10 @@ void AimAssist::updateVisual(float dt) {
       m_faCoreVelYaw = m_faCoreVelPitch = 0.0f;
       m_fastTimeScale = randomFloat(0.72f, 1.16f);
       m_fastSpeedScale = clampf(
-          randomFloat(0.90f, 1.30f) * (1.0f + m_sessSpeedJitter * gaussRandom()),
-          0.76f, 1.48f);
-      m_fastStealthScale = randomFloat(0.95f, 1.05f);
+          randomFloat(0.90f, 1.30f) * (1.0f + m_sessSpeedJitter * gaussRandom()) *
+              clampf(m_sessSpeedScale, 0.80f, 1.25f),
+          0.70f, 1.80f);
+      m_fastStealthScale = randomFloat(0.94f, 1.06f);
       m_nextFastPauseMs =
           aimNow +
           static_cast<int64_t>(
@@ -3694,6 +3695,12 @@ void AimAssist::updateKillaura(void *player, const Settings &settings,
   kv.prevViewPitch = cur.pitch;
 }
 
+void AimAssist::commitAuthRotation(float yaw, float pitch, bool synthetic) {
+  if (!std::isfinite(yaw) || !std::isfinite(pitch)) return;
+  recordAuthCommit(normalizeYaw(yaw), clampf(pitch, -89.9f, 89.9f),
+                   synthetic);
+}
+
 void AimAssist::recordAuthCommit(float yaw, float pitch, bool synthetic) {
   m_kaPrevSentYaw.store(m_kaSentYaw.load(std::memory_order_relaxed),
                         std::memory_order_relaxed);
@@ -3732,17 +3739,18 @@ void AimAssist::noteManualAttack(void *actor) {
       now - m_manualAttackMs < 12) {
     return;
   }
+  if (!m_triggerRngReady) triggerSeedRng();
   m_manualAttackMs = now;
-  m_manualHoldUntilMs = now + randomInt(90, 165);
+  m_manualHoldUntilMs = now + triggerRandomInt(85, 180);
   m_authFireDelayMs = 0;
   // Cancel a queued module hit and keep the trigger/killaura off the manual
   // swing's damage-immunity window: two attack transactions around one
   // click are the classic "double hit / attack rate" anticheat marker.
   m_triggerSinceActor = nullptr;
   m_triggerSinceMs = 0;
-  // Do not duplicate the user's own click in the same 50 ms tick. TriggerBot
-  // otherwise follows its configured CPS schedule (no 500 ms floor).
-  const int64_t triggerResume = now + 50;
+  // Do not duplicate the user's own click in the following tick. The resume
+  // point is jittered so a user click never produces a fixed 50 ms follow-up.
+  const int64_t triggerResume = now + triggerRandomInt(55, 100);
   if (m_nextAttackAtMs < triggerResume) m_nextAttackAtMs = triggerResume;
   // Killaura keeps its existing hurt-immunity spacing.
   const int64_t resume = now + randomInt(520, 620);
@@ -3784,17 +3792,6 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   if (!packet) return false;
   const Settings settings = getSettings();
   if (!settings.killaura || !m_enabled.load(std::memory_order_acquire)) {
-    // Killaura is not rewriting the packet, but the packet still carries the
-    // rotation the server will actually receive. Record it as the committed
-    // view so the triggerbot/aim-assist attack gate uses wire data instead of
-    // the locally computed m_networkYaw sample.
-    auto *rot = reinterpret_cast<float *>(
-        static_cast<char *>(packet) + offsets::kPlayerAuthInputRot);
-    const float py = rot[1];
-    const float pp = rot[0];
-    if (std::isfinite(py) && std::isfinite(pp)) {
-      recordAuthCommit(normalizeYaw(py), clampf(pp, -89.9f, 89.9f), false);
-    }
     return false;
   }
 
@@ -3858,7 +3855,6 @@ bool AimAssist::handleKillauraPacket(void *packet) {
   camera[1] = -std::sin(pitchRad);
   camera[2] = std::cos(yawRad) * cosPitch;
 
-  recordAuthCommit(yaw, pitch, true);
   return true;
 }
 
@@ -3875,9 +3871,14 @@ void AimAssist::triggerSeedRng() {
   m_triggerRngReady = true;
   // Per-process rhythm profile. The distribution itself differs between
   // launches, while every individual hit still redraws inside the CPS range.
-  m_triggerCpsBias = triggerRandomFloat(-0.12f, 0.12f);
-  m_triggerJitterScale = triggerRandomFloat(0.82f, 1.22f);
-  m_triggerReactionScale = triggerRandomFloat(0.75f, 1.30f);
+  m_triggerCpsBias = triggerRandomFloat(-0.14f, 0.14f);
+  m_triggerJitterScale = triggerRandomFloat(0.80f, 1.24f);
+  m_triggerReactionScale = triggerRandomFloat(0.82f, 1.22f);
+  // Per-launch placement profile: offset spread and preferred depth inside
+  // the real hitbox. Keeps the long-run distribution from being identical
+  // between sessions even when the same CPS window is selected.
+  m_triggerOffsetScale = triggerRandomFloat(0.86f, 1.18f);
+  m_triggerDepthBias = triggerRandomFloat(0.30f, 0.72f);
 }
 
 float AimAssist::triggerRandomFloat(float lo, float hi) {
@@ -3898,13 +3899,17 @@ void AimAssist::triggerResetTransient() {
   m_triggerLastSeenMs = 0;
   m_triggerDelayForTargetMs = 0;
   m_triggerReactionUntilMs = 0;
+  m_triggerTargetLockUntilMs = 0;
   m_nextAttackAtMs = 0.0;
+  m_triggerLastGapTicks = 0;
 }
 
 void AimAssist::triggerReleaseJump(void *player) {
-  if (m_triggerJumpUntilMs == 0) return;
+  const bool held = m_triggerJumpUntilMs != 0;
   m_triggerJumpUntilMs = 0;
-  if (player) gameecs::setMoveJumping(player, false);
+  m_triggerJumpGroundAtMs = 0;
+  m_triggerJumpDelayMs = 0;
+  if (held && player) gameecs::setMoveJumping(player, false);
 }
 
 void AimAssist::triggerResetHistory() {
@@ -3916,7 +3921,9 @@ void AimAssist::triggerResetHistory() {
 
 bool AimAssist::triggerAuthViewValid(const Aabb &box, const Vec3 &eye,
                                      const ViewAngles &view,
-                                     int64_t now) const {
+                                     int64_t now, ViewAngles *sentViewOut,
+                                     float *sentEnterOut,
+                                     float *sentExitOut) const {
   const uint64_t authSeq =
       m_authCommitSeq.load(std::memory_order_acquire);
   const float sentYaw = m_kaSentYaw.load(std::memory_order_relaxed);
@@ -3932,20 +3939,24 @@ bool AimAssist::triggerAuthViewValid(const Aabb &box, const Vec3 &eye,
   // the server against a view the client has not actually reached yet.
   const float driftYaw = shortestDelta(sentYaw, view.yaw);
   const float driftPitch = view.pitch - sentPitch;
-  if (std::sqrt(driftYaw * driftYaw + driftPitch * driftPitch) > 2.5f) {
+  if (std::sqrt(driftYaw * driftYaw + driftPitch * driftPitch) > 2.3f) {
     return false;
   }
   ViewAngles sentView{};
-  sentView.pitch = sentPitch;
-  sentView.yaw = sentYaw;
+  sentView.pitch = clampf(sentPitch, -89.9f, 89.9f);
+  sentView.yaw = normalizeYaw(sentYaw);
   float tIn = 0.0f;
   float tOut = 0.0f;
   if (!rayBoxInterval(eye, directionFromAngles(sentView), box, tIn, tOut)) {
     return false;
   }
   const float enter = std::max(tIn, 0.0f);
-  const float exit = std::min(tOut, kVanillaAttackReach);
-  return exit > enter;
+  const float exit = std::min(tOut, kVanillaAttackReach - 0.015f);
+  if (exit <= enter) return false;
+  if (sentViewOut) *sentViewOut = sentView;
+  if (sentEnterOut) *sentEnterOut = enter;
+  if (sentExitOut) *sentExitOut = exit;
+  return true;
 }
 
 AimAssist::TriggerHitSample AimAssist::triggerSampleHitPoint(
@@ -3968,24 +3979,27 @@ AimAssist::TriggerHitSample AimAssist::triggerSampleHitPoint(
     }
     return minDist;
   };
+  const float ex = std::min(1.0e-3f, w * 0.25f);
+  const float ey = std::min(1.0e-3f, h * 0.25f);
+  const float ez = std::min(1.0e-3f, d * 0.25f);
   auto clampInside = [&](Vec3 &p) {
-    const float ex = std::min(1.0e-3f, w * 0.25f);
-    const float ey = std::min(1.0e-3f, h * 0.25f);
-    const float ez = std::min(1.0e-3f, d * 0.25f);
     p.x = clampf(p.x, box.min.x + ex, box.max.x - ex);
     p.y = clampf(p.y, box.min.y + ey, box.max.y - ey);
     p.z = clampf(p.z, box.min.z + ez, box.max.z - ez);
   };
 
-  const Vec3 baseDir = directionFromAngles(view);
+  const Vec3 viewDir = directionFromAngles(view);
+  const float baseSpan = std::max(0.0f, baseExit - baseEnter);
   float baseT = (baseEnter + baseExit) * 0.5f;
-  if (randomize && baseExit > baseEnter + 0.02f) {
-    const float margin = std::min(0.06f, (baseExit - baseEnter) * 0.20f);
-    baseT = triggerRandomFloat(baseEnter + margin, baseExit - margin);
+  if (randomize && baseSpan > 0.02f) {
+    const float frac = clampf(m_triggerDepthBias +
+                                  triggerRandomFloat(-0.34f, 0.34f),
+                              0.08f, 0.92f);
+    baseT = baseEnter + baseSpan * frac;
   }
   TriggerHitSample sample{};
-  sample.point = {eye.x + baseDir.x * baseT, eye.y + baseDir.y * baseT,
-                  eye.z + baseDir.z * baseT};
+  sample.point = {eye.x + viewDir.x * baseT, eye.y + viewDir.y * baseT,
+                  eye.z + viewDir.z * baseT};
   clampInside(sample.point);
   sample.norm = normOf(sample.point);
   sample.clearance = clearanceOf(sample.norm);
@@ -4006,38 +4020,78 @@ AimAssist::TriggerHitSample AimAssist::triggerSampleHitPoint(
   TriggerHitSample best = sample;
   float bestScore = -1.0f;
   bool haveBest = false;
-  const float cosPitch = std::max(
-      0.35f, std::cos(view.pitch * kDegToRad));
-  for (int attempt = 0; attempt < 24; ++attempt) {
-    const int sector = pickSector();
-    const float mag = attempt < 16 ? triggerRandomFloat(0.50f, 2.10f)
-                                   : triggerRandomFloat(0.20f, 0.75f);
-    const float phi =
-        (static_cast<float>(sector) + triggerRandomFloat(-0.28f, 0.28f)) *
-        (kPi * 0.25f);
-    const float yawOff = std::cos(phi) * mag / cosPitch;
-    const float pitchOff = std::sin(phi) * mag;
-    ViewAngles shifted{};
-    shifted.pitch = clampf(view.pitch + pitchOff, -89.5f, 89.5f);
-    shifted.yaw = normalizeYaw(view.yaw + yawOff);
-    const Vec3 dir = directionFromAngles(shifted);
+  const float cosPitch = std::max(0.35f, std::cos(view.pitch * kDegToRad));
+  const float offsetScale = clampf(m_triggerOffsetScale, 0.78f, 1.25f);
+  for (int attempt = 0; attempt < 32; ++attempt) {
+    Vec3 point{};
+    if ((attempt % 5) == 4) {
+      // Occasional uniform point inside the true hitbox: breaks the radial
+      // clustering around the crosshair ray while staying inside the AABB.
+      point.x = triggerRandomFloat(box.min.x + ex, box.max.x - ex);
+      point.y = triggerRandomFloat(box.min.y + ey, box.max.y - ey);
+      point.z = triggerRandomFloat(box.min.z + ez, box.max.z - ez);
+    } else {
+      const int sector = pickSector();
+      // Uniform area density inside the angular cap (sqrt radius) instead of
+      // a fixed radius ring: no repeated distance and no hole at the center.
+      // A few attempts stay near the crosshair to represent direct hits.
+      const float capDeg = attempt < 6 ? 0.85f : 2.45f;
+      const float rawMag =
+          capDeg * std::sqrt(triggerRandomFloat(0.0f, 1.0f));
+      const float mag = clampf(rawMag * offsetScale, 0.03f, 2.55f);
+      const float phi =
+          (static_cast<float>(sector) + triggerRandomFloat(-0.30f, 0.30f)) *
+          (kPi * 0.25f);
+      const float yawOff = std::cos(phi) * mag / cosPitch;
+      const float pitchOff = std::sin(phi) * mag;
+      ViewAngles shifted{};
+      shifted.pitch = clampf(view.pitch + pitchOff, -89.5f, 89.5f);
+      shifted.yaw = normalizeYaw(view.yaw + yawOff);
+      const Vec3 dir = directionFromAngles(shifted);
 
-    float tIn = 0.0f;
-    float tOut = 0.0f;
-    if (!rayBoxInterval(eye, dir, box, tIn, tOut)) continue;
-    const float enter = std::max(tIn, 0.0f);
-    const float exit = std::min(tOut, kVanillaAttackReach - 0.02f);
-    if (exit <= enter + 0.015f) continue;
-    const float margin = std::min(0.08f, (exit - enter) * 0.25f);
-    const float tHit = triggerRandomFloat(enter + margin, exit - margin);
-    Vec3 point{eye.x + dir.x * tHit, eye.y + dir.y * tHit,
+      float tIn = 0.0f;
+      float tOut = 0.0f;
+      if (!rayBoxInterval(eye, dir, box, tIn, tOut)) continue;
+      const float enter = std::max(tIn, 0.0f);
+      const float exit = std::min(tOut, kVanillaAttackReach - 0.02f);
+      if (exit <= enter + 0.015f) continue;
+      const float margin = std::min(0.08f, (exit - enter) * 0.25f);
+      const float depthFrac = clampf(m_triggerDepthBias +
+                                         triggerRandomFloat(-0.40f, 0.40f),
+                                     0.04f, 0.96f);
+      const float tHit =
+          enter + margin + depthFrac * (exit - enter - margin * 2.0f);
+      point = {eye.x + dir.x * tHit, eye.y + dir.y * tHit,
                eye.z + dir.z * tHit};
+    }
+
     clampInside(point);
     const float px = point.x - eye.x;
     const float py = point.y - eye.y;
     const float pz = point.z - eye.z;
     const float dist = std::sqrt(px * px + py * py + pz * pz);
-    if (!std::isfinite(dist) || dist > kVanillaAttackReach - 0.01f) continue;
+    if (!std::isfinite(dist) || dist < 0.02f ||
+        dist > kVanillaAttackReach - 0.012f) {
+      continue;
+    }
+    const float invDist = 1.0f / dist;
+    const float dot = clampf((px * viewDir.x + py * viewDir.y +
+                              pz * viewDir.z) * invDist,
+                             -1.0f, 1.0f);
+    const float angle = std::acos(dot) * kRadToDeg;
+    if (angle > 2.5f) continue;
+
+    const float hy = std::sqrt(px * px + pz * pz);
+    const float pointYaw = normalizeYaw(
+        std::atan2(-px, pz) * kRadToDeg);
+    const float pointPitch = clampf(
+        -std::atan2(py, std::max(1.0e-4f, hy)) * kRadToDeg, -89.5f, 89.5f);
+    const float yawOff = shortestDelta(view.yaw, pointYaw);
+    const float pitchOff = pointPitch - view.pitch;
+    int sector = static_cast<int>(
+        std::floor((std::atan2(pitchOff, yawOff * cosPitch) + kPi) /
+                   (kPi * 0.25f)));
+    sector = ((sector % 8) + 8) % 8;
 
     const Vec3 norm = normOf(point);
     const float clearance = clearanceOf(norm);
@@ -4047,19 +4101,18 @@ AimAssist::TriggerHitSample AimAssist::triggerSampleHitPoint(
       best.point = point;
       best.norm = norm;
       best.clearance = clearance;
-      best.yawOffDeg = shortestDelta(view.yaw, shifted.yaw);
-      best.pitchOffDeg = shifted.pitch - view.pitch;
+      best.yawOffDeg = yawOff;
+      best.pitchOffDeg = pitchOff;
       best.sector = sector;
       haveBest = true;
     }
-    if (clearance >= 0.22f) break;
   }
   return haveBest ? best : sample;
 }
 
 void AimAssist::triggerCommitHitPoint(const TriggerHitSample &sample) {
   m_triggerRecentHitPoints.push_back(sample.norm);
-  while (m_triggerRecentHitPoints.size() > 256) {
+  while (m_triggerRecentHitPoints.size() > 512) {
     m_triggerRecentHitPoints.pop_front();
   }
   if (sample.sector >= 0) m_triggerOffsetSector = sample.sector;
@@ -4071,30 +4124,53 @@ double AimAssist::triggerNextIntervalMs(const Settings &settings) {
   const int cpsLo = std::max(1, std::min(20, settings.triggerCpsMin));
   const int cpsHi = std::max(cpsLo, std::min(20, settings.triggerCpsMax));
   if (!settings.triggerRandomize) {
+    m_triggerLastGapTicks = 0;
     return 1000.0 / static_cast<double>(cpsLo);
   }
+
+  constexpr double kTickMs = 50.0;
   float cps = static_cast<float>(cpsLo);
   if (cpsHi > cpsLo) {
-    // Triangular draw: endpoints remain possible but the middle of the
-    // configured CPS window is more common, like a human click rhythm.
     const float u =
         (triggerRandomFloat(0.0f, 1.0f) + triggerRandomFloat(0.0f, 1.0f)) *
         0.5f;
     const float span = static_cast<float>(cpsHi - cpsLo);
-    cps += u * span + m_triggerCpsBias * span;
+    cps += (u + m_triggerCpsBias) * span;
     cps = clampf(cps, static_cast<float>(cpsLo), static_cast<float>(cpsHi));
   }
-  double interval = 1000.0 / static_cast<double>(std::max(1.0f, cps));
-  const float jitter =
-      1.0f + clampf((triggerRandomFloat(0.0f, 2.0f) - 1.0f) * 0.16f *
-                        m_triggerJitterScale,
-                    -0.16f, 0.16f);
-  interval *= static_cast<double>(jitter);
-  // Keep every inter-hit interval inside the configured CPS window so the
-  // randomized cadence can never exceed the selected maximum rate.
-  const double minInterval = 1000.0 / static_cast<double>(cpsHi);
-  const double maxInterval = 1000.0 / static_cast<double>(cpsLo);
-  return std::max(minInterval, std::min(maxInterval, interval));
+  const double meanInterval =
+      1000.0 / static_cast<double>(std::max(1.0f, cps));
+  // Symmetric spread around the target interval. Near 20 CPS the lower room
+  // shrinks to zero so the mean stays intact and the physical tick ceiling
+  // cannot be exceeded; at ordinary rates the full 12% x session scale is
+  // available even when minCps == maxCps.
+  const double roomDown =
+      std::max(0.0, (meanInterval - kTickMs) / meanInterval);
+  const double jitterAmp = std::min(
+      0.12 * static_cast<double>(m_triggerJitterScale), roomDown * 0.98);
+  const double interval =
+      meanInterval *
+      (1.0 + static_cast<double>(triggerRandomFloat(-1.0f, 1.0f)) *
+                 jitterAmp);
+
+  // The local tick is 20 Hz, so an attack can only land on a 50 ms grid.
+  // Round the continuous interval stochastically instead of accumulating a
+  // deadline: the mean rate stays in the configured CPS window while gaps
+  // are drawn independently and never lock into a 50/100 ms alternation.
+  const double ticksF = interval / kTickMs;
+  const int lo = std::max(1, static_cast<int>(std::floor(ticksF)));
+  const int hi = std::max(lo, static_cast<int>(std::ceil(ticksF)));
+  int gap = lo;
+  if (hi > lo && triggerRandomFloat(0.0f, 1.0f) <
+                     static_cast<float>(ticksF - static_cast<double>(lo))) {
+    gap = hi;
+  }
+
+  // Do not force a longer gap after several 50 ms ticks: at 14-17 CPS
+  // consecutive tick-gaps are the only way to reach the configured rate, and
+  // independent rounding already avoids any periodic 50/100 alternation.
+  m_triggerLastGapTicks = gap;
+  return static_cast<double>(gap) * kTickMs;
 }
 
 void AimAssist::processTriggerTick(void *player) {
@@ -4115,12 +4191,20 @@ void AimAssist::processTriggerTick(void *player) {
     m_onTarget.store(false, std::memory_order_release);
     return;
   }
+  if (gameecs::readHealth(player) <= 0.05f) {
+    triggerResetTransient();
+    triggerReleaseJump(player);
+    m_triggerActor.store(nullptr, std::memory_order_release);
+    m_triggerDistance.store(0.0f, std::memory_order_relaxed);
+    m_onTarget.store(false, std::memory_order_release);
+    return;
+  }
   if (!m_triggerRngReady) {
     triggerSeedRng();
   }
   if (m_triggerHistoryPlayer != player) {
     m_triggerHistoryPlayer = player;
-    m_triggerJumpUntilMs = 0;
+    triggerReleaseJump(nullptr);
     triggerResetTransient();
     triggerResetHistory();
   }
@@ -4369,6 +4453,11 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
   Aabb bestBounds{};
   float bestEntry = kReach;
   float bestExit = 0.0f;
+  float bestScore = 1.0e9f;
+  void *lockedActor = nullptr;
+  Aabb lockedBounds{};
+  float lockedEntry = 0.0f;
+  float lockedExit = 0.0f;
   int tested = 0;
   float minAngle = 1e9f;
 
@@ -4386,6 +4475,7 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
         AntiBot::instance().isBot(actor)) {
       continue;
     }
+    if (gameecs::readHealth(actor) <= 0.05f) continue;
     Aabb bounds{};
     if (!m_bridge.getActorBounds(actor, bounds)) continue;
     ++tested;
@@ -4410,11 +4500,44 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
     const float enter = std::max(tIn, 0.0f);
     const float exit = std::min(tOut, kReach);
     if (exit <= enter) continue;
-    if (bestActor == nullptr || enter < bestEntry) {
+    if (actor == m_triggerSinceActor) {
+      lockedActor = actor;
+      lockedBounds = bounds;
+      lockedEntry = enter;
+      lockedExit = exit;
+    }
+    // Near-tie randomness only: a 2.5 cm score wobble cannot make a target
+    // behind a wall win, but stops two overlapping hitboxes from resolving by
+    // actor-list order on every acquisition.
+    const float score =
+        enter + (settings.triggerRandomize ? triggerRandomFloat(0.0f, 0.025f)
+                                           : 0.0f);
+    if (bestActor == nullptr || score < bestScore) {
+      bestScore = score;
       bestActor = actor;
       bestBounds = bounds;
       bestEntry = enter;
       bestExit = exit;
+    }
+  }
+
+  // Target attention hysteresis: while the current target still intersects
+  // the exact ray, keep it for a short randomized window unless another actor
+  // is clearly in front. Prevents tick-to-tick target flapping between two
+  // near-overlapping hitboxes without ever attacking through a nearer body.
+  if (lockedActor && lockedActor != bestActor &&
+      now < m_triggerTargetLockUntilMs &&
+      lockedEntry <= bestEntry + 0.16f) {
+    const float lx = dir.x;
+    const float ly = dir.y;
+    const float lz = dir.z;
+    const float lt = (lockedEntry + lockedExit) * 0.5f;
+    const Vec3 lpoint{eye.x + lx * lt, eye.y + ly * lt, eye.z + lz * lt};
+    if (m_bridge.hasLineOfSight(player, eye, lpoint)) {
+      bestActor = lockedActor;
+      bestBounds = lockedBounds;
+      bestEntry = lockedEntry;
+      bestExit = lockedExit;
     }
   }
 
@@ -4443,14 +4566,19 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
         m_triggerReactionUntilMs > now
             ? static_cast<long long>(m_triggerReactionUntilMs - now)
             : 0;
+    const long long lockIn =
+        m_triggerTargetLockUntilMs > now
+            ? static_cast<long long>(m_triggerTargetLockUntilMs - now)
+            : 0;
     aimbot::diagLog(
         kTag,
-        "trigger v13 actors=%zu tested=%d best=%p entry=%.3f exit=%.3f "
-        "reach=%.2f minAng=%.1f nextIn=%lld reactIn=%lld "
-        "lastOff=(%.2f,%.2f) onlyCrit=%d gm=%p",
+        "trigger v14 actors=%zu tested=%d best=%p entry=%.3f exit=%.3f "
+        "reach=%.2f minAng=%.1f nextIn=%lld reactIn=%lld lockIn=%lld "
+        "gap=%d lastOff=(%.2f,%.2f) onlyCrit=%d gm=%p",
         m_actors.size(), tested, bestActor, static_cast<double>(bestEntry),
         static_cast<double>(bestExit), static_cast<double>(kReach),
-        static_cast<double>(minAngle), nextIn, reactIn,
+        static_cast<double>(minAngle), nextIn, reactIn, lockIn,
+        m_triggerLastGapTicks,
         static_cast<double>(m_triggerLastYawOff),
         static_cast<double>(m_triggerLastPitchOff),
         settings.onlyCrit ? 1 : 0, m_bridge.getGameMode());
@@ -4463,11 +4591,15 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
   m_onTarget.store(hasHitPoint, std::memory_order_release);
   if (!hasHitPoint) {
     if (m_triggerSinceActor != nullptr &&
-        (m_triggerLastSeenMs == 0 || now - m_triggerLastSeenMs > 180)) {
+        (m_triggerLastSeenMs == 0 || now - m_triggerLastSeenMs > 110)) {
       m_triggerSinceActor = nullptr;
       m_triggerSinceMs = 0;
       m_triggerReactionUntilMs = 0;
+      m_triggerTargetLockUntilMs = 0;
+    }
+    if (m_triggerLastSeenMs != 0 && now - m_triggerLastSeenMs > 260) {
       m_nextAttackAtMs = 0.0;
+      m_triggerLastGapTicks = 0;
     }
     triggerReleaseJump(player);
     return;
@@ -4475,16 +4607,28 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
 
   if (m_triggerSinceActor != bestActor) {
     const bool freshAcquire =
-        m_triggerLastSeenMs == 0 || now - m_triggerLastSeenMs > 160;
+        m_triggerLastSeenMs == 0 || now - m_triggerLastSeenMs > 170;
     m_triggerSinceActor = bestActor;
     m_triggerSinceMs = now;
+    m_triggerTargetLockUntilMs =
+        now + (settings.triggerRandomize ? triggerRandomInt(90, 230) : 120);
     int64_t reactionMs = 0;
     if (settings.triggerRandomize) {
-      reactionMs = static_cast<int64_t>(
-          triggerRandomFloat(0.0f, 52.0f) * m_triggerReactionScale);
-      if (freshAcquire && triggerRandomFloat(0.0f, 1.0f) < 0.10f) {
-        reactionMs += triggerRandomInt(40, 110);
+      const float roll = triggerRandomFloat(0.0f, 1.0f);
+      float baseMs = 0.0f;
+      if (roll < 0.15f) {
+        baseMs = triggerRandomFloat(35.0f, 65.0f);
+      } else if (roll < 0.80f) {
+        baseMs = triggerRandomFloat(65.0f, 135.0f);
+      } else {
+        baseMs = triggerRandomFloat(135.0f, 260.0f);
       }
+      baseMs *= m_triggerReactionScale;
+      reactionMs = static_cast<int64_t>(std::lround(baseMs));
+      if (freshAcquire && triggerRandomFloat(0.0f, 1.0f) < 0.08f) {
+        reactionMs += triggerRandomInt(60, 160);
+      }
+      reactionMs = std::max<int64_t>(35, std::min<int64_t>(420, reactionMs));
     }
     m_triggerReactionUntilMs = now + reactionMs;
   }
@@ -4497,22 +4641,39 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
   }
 
   if (settings.triggerAutoJump) {
-    if (now < m_triggerJumpUntilMs) {
+    if (m_triggerJumpUntilMs != 0 && now < m_triggerJumpUntilMs) {
       gameecs::setMoveJumping(player, true);
     } else {
-      gameecs::setMoveJumping(player, false);
+      if (m_triggerJumpUntilMs != 0) {
+        m_triggerJumpUntilMs = 0;
+        gameecs::setMoveJumping(player, false);
+      }
       if (gameecs::hasOnGround(player)) {
-        gameecs::setMoveJumping(player, true);
-        m_triggerJumpUntilMs = now + 70;
+        if (m_triggerJumpGroundAtMs == 0) {
+          m_triggerJumpGroundAtMs = now;
+          m_triggerJumpDelayMs =
+              settings.triggerRandomize ? triggerRandomInt(0, 95) : 0;
+        }
+        if (now - m_triggerJumpGroundAtMs >= m_triggerJumpDelayMs) {
+          const int holdMs =
+              settings.triggerRandomize ? triggerRandomInt(55, 115) : 70;
+          m_triggerJumpGroundAtMs = 0;
+          m_triggerJumpDelayMs = 0;
+          m_triggerJumpUntilMs = now + holdMs;
+          gameecs::setMoveJumping(player, true);
+        }
+      } else {
+        m_triggerJumpGroundAtMs = 0;
+        m_triggerJumpDelayMs = 0;
       }
     }
-  } else if (m_triggerJumpUntilMs != 0) {
+  } else if (m_triggerJumpUntilMs != 0 || m_triggerJumpGroundAtMs != 0) {
     triggerReleaseJump(player);
   }
 
   // OnlyCrit never forces sprint or fabricates a fall. It simply waits until
   // the native falling state is genuinely eligible.
-  if (settings.onlyCrit && !isFallingForCrit(settings, now)) return;
+  if (settings.onlyCrit && !isFallingForCrit(player, settings, now)) return;
 
   if (now < m_triggerReactionUntilMs) return;
 
@@ -4523,19 +4684,23 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
     return;
   }
 
-  // Tick-aligned CPS 1..20 schedule. The local tick is 20 Hz, so a deadline
-  // within half a tick (25 ms) is considered due; the randomized interval is
-  // accumulated so tick rounding does not lower the average rate.
+  // Tick-aligned CPS 1..20 schedule. A deadline within half a tick is due;
+  // randomized gaps are already 50 ms multiples, the tolerance only absorbs
+  // local tick timer jitter.
   constexpr int64_t kHalfTickMs = 25;
   if (m_nextAttackAtMs != 0 && now + kHalfTickMs < m_nextAttackAtMs) return;
 
-  if (!triggerAuthViewValid(bestBounds, eye, view, now)) {
+  ViewAngles sentView{};
+  float sentEnter = 0.0f;
+  float sentExit = 0.0f;
+  if (!triggerAuthViewValid(bestBounds, eye, view, now, &sentView,
+                            &sentEnter, &sentExit)) {
     static uint64_t s_authReject = 0;
     if ((++s_authReject % 120) == 1) {
       const int64_t sentAt = m_kaSentAt.load(std::memory_order_relaxed);
       aimbot::diagLog(
           kTag,
-          "trigger v13 auth gate actor=%p sentAge=%lld seq=%llu "
+          "trigger v14 auth gate actor=%p sentAge=%lld seq=%llu "
           "synthetic=%d",
           bestActor,
           static_cast<long long>(sentAt != 0 ? now - sentAt : -1),
@@ -4546,12 +4711,30 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
     return;
   }
 
-  TriggerHitSample sample = triggerSampleHitPoint(
-      bestBounds, eye, view, bestEntry, bestExit, settings.randomAimPoint);
-  if (settings.randomAimPoint &&
-      !m_bridge.hasLineOfSight(player, eye, sample.point)) {
-    sample = triggerSampleHitPoint(bestBounds, eye, view, bestEntry, bestExit,
-                                   false);
+  // Build the hit point from the view already committed to the outgoing
+  // PlayerAuthInput, not merely the local camera view. The server validates
+  // the attack against the committed rotation, and a point sampled around a
+  // lagging camera would sit outside that ray.
+  TriggerHitSample sample{};
+  bool haveValidSample = false;
+  if (settings.randomAimPoint) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      sample = triggerSampleHitPoint(bestBounds, eye, sentView, sentEnter,
+                                     sentExit, true);
+      if (m_bridge.hasLineOfSight(player, eye, sample.point)) {
+        haveValidSample = true;
+        break;
+      }
+    }
+  } else {
+    sample = triggerSampleHitPoint(bestBounds, eye, sentView, sentEnter,
+                                   sentExit, false);
+    haveValidSample = m_bridge.hasLineOfSight(player, eye, sample.point);
+  }
+  if (!haveValidSample) {
+    sample = triggerSampleHitPoint(bestBounds, eye, sentView, sentEnter,
+                                   sentExit, false);
+    if (!m_bridge.hasLineOfSight(player, eye, sample.point)) return;
   }
   const Vec3 hitPoint = sample.point;
 
@@ -4560,15 +4743,18 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
     const uint64_t n = ++s_fireLog;
     if (n <= 5 || (n % 60) == 0) {
       aimbot::diagLog(kTag,
-                      "trigger v13 fire #%llu actor=%p entry=%.3f exit=%.3f "
-                      "off=(%.2f,%.2f) sector=%d clear=%.3f onlyCrit=%d "
-                      "fallMs=%lld",
+                      "trigger v14 fire #%llu actor=%p entry=%.3f exit=%.3f "
+                      "sentEntry=%.3f sentExit=%.3f off=(%.2f,%.2f) "
+                      "sector=%d clear=%.3f gap=%d onlyCrit=%d fallMs=%lld",
                       static_cast<unsigned long long>(n), bestActor,
                       static_cast<double>(bestEntry),
                       static_cast<double>(bestExit),
+                      static_cast<double>(sentEnter),
+                      static_cast<double>(sentExit),
                       static_cast<double>(sample.yawOffDeg),
                       static_cast<double>(sample.pitchOffDeg), sample.sector,
                       static_cast<double>(sample.clearance),
+                      m_triggerLastGapTicks,
                       settings.onlyCrit ? 1 : 0,
                       m_fallingSinceMs != 0
                           ? static_cast<long long>(now - m_fallingSinceMs)
@@ -4576,10 +4762,15 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
     }
   }
 
-  const bool attacked = m_bridge.attackActor(bestActor, hitPoint);
+  const bool attacked = m_bridge.attackActor(bestActor, hitPoint, player);
   if (!attacked) {
-    // GameMode missing/not ready: retry on the next tick without consuming
-    // a CPS slot.
+    // A rejected/missing GameMode must not turn into a 20 Hz retry stream.
+    // Back off briefly with a jittered retry, like a click that did nothing.
+    m_nextAttackAtMs =
+        static_cast<double>(now) +
+        static_cast<double>(settings.triggerRandomize
+                                ? triggerRandomInt(60, 150)
+                                : 100);
     return;
   }
 
@@ -4590,7 +4781,12 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
   m_bridge.armSwing();
 
   const double intervalMs = triggerNextIntervalMs(settings);
-  if (m_nextAttackAtMs == 0.0 || m_nextAttackAtMs < now - 120) {
+  if (settings.triggerRandomize) {
+    // Independent renewal intervals: each gap is drawn from the current
+    // attack, not accumulated on a fixed phase, so no periodic cadence exists.
+    m_nextAttackAtMs = static_cast<double>(now) + intervalMs;
+  } else if (m_nextAttackAtMs == 0.0 ||
+             m_nextAttackAtMs < static_cast<double>(now) - 120.0) {
     m_nextAttackAtMs = static_cast<double>(now) + intervalMs;
   } else {
     m_nextAttackAtMs += intervalMs;
@@ -4685,20 +4881,9 @@ void AimAssist::updateFastAimStealth(const Settings &settings, float dt) {
     return;
   }
 
-  // v12: no tracking drops, micro-hesitations or blink speed cuts. Those made
-  // the speed budget pulse and the controller lag and catch up every few
-  // seconds. The budget now breathes on a slow continuous timescale; it never
-  // pauses the aim or changes direction, it only shifts the catch-up headroom.
-  const float h = clampf(dt, 0.001f, 0.05f);
-  const float tau = 5.5f * clampf(m_sessMicroTempo, 0.80f, 1.25f);
-  const float a = std::exp(-h / tau);
-  const float n =
-      (randomFloat(-1.0f, 1.0f) + randomFloat(-1.0f, 1.0f)) * 0.7071f;
-  const float sig = 0.022f * clampf(m_sessAimGainScale, 0.90f, 1.10f);
-  m_fastStealthScale =
-      clampf(a * m_fastStealthScale +
-                 std::sqrt(std::max(0.0f, 1.0f - a * a)) * sig * n,
-             0.93f, 1.06f);
+  // v14: the old slow OU here still modulated the speed budget every frame.
+  // The per-engagement draw is kept; it no longer changes while tracking, so
+  // the camera speed envelope is constant for the whole engagement.
   m_fastPauseUntilMs = 0;
   m_faBlinkUntil = 0;
 }
@@ -4759,8 +4944,8 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
     const float fatigue = clampf(m_faFatigue, 0.78f, 1.14f);
     const float speedCeiling = ac ? 980.0f : 4000.0f;
     const float speedFloor = ac ? 110.0f : 260.0f;
-    const float speedScale = clampf(
-        m_fastSpeedScale * m_faEngTempo * m_sessSpeedScale, 0.55f, 1.85f);
+    const float speedScale =
+        clampf(m_fastSpeedScale * m_faEngTempo, 0.55f, 1.90f);
     const float maxSpeed =
         clampf(settings.fastAimMaxSpeed * strengthScale * speedScale *
                    m_motorScale * m_fastStealthScale * fatigue *
@@ -4774,8 +4959,7 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
         clampf(m_faFrameCapRate * fastDt, 4.5f, 16.0f) +
         m_faFrameCapBonus * clampf((errMag - 8.0f) / 42.0f, 0.0f, 1.0f);
     const float tickCapNow =
-        ac ? clampf(m_sessTickCapDeg * m_faTickCapScale * m_faTickCapJitter,
-                    20.0f, 36.0f)
+        ac ? clampf(m_sessTickCapDeg * m_faTickCapScale, 20.0f, 36.0f)
            : 1000.0f;
     // Smooth speed budget for the 20 Hz tick. Clipping the accumulated tick
     // angle hard caused a sawtooth inside the tick (fast frames, then zero
@@ -4794,12 +4978,8 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
         // tighter resting band, no explicit lag and curvature only while
         // closing a real error. Frame-level noise layers are gone, so the
         // crosshair does not chase a fake moving point and rock in place.
-        const float tempo =
-            clampf(m_faEngTempo, 0.75f, 1.35f) *
-            clampf(m_sessSpeedScale, 0.80f, 1.25f);
-        const float gain = clampf(
-            m_faOmega * tempo * clampf(m_sessAimGainScale, 0.85f, 1.15f),
-            20.0f, 62.0f);
+        const float tempo = clampf(m_faEngTempo, 0.75f, 1.35f);
+        const float gain = clampf(m_faOmega * tempo, 20.0f, 62.0f);
         const float accCap = clampf(
             m_faAccelCap * clampf(m_faGainMod, 0.86f, 1.14f) * tempo,
             7000.0f, 22000.0f);
@@ -4933,53 +5113,19 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
       stepPitch = errPitch * residual;
     }
 
-    // 20 Hz rotation budget: a single PlayerAuthInput never carries a
-    // rotation larger than a jittered human flick. Saccade frames get the
-    // full allowed budget; steady tracking is capped lower.
-    if (ac) {
-      const float tickCap = tickCapNow;
-      float ny = m_tickAccumYaw + stepYaw;
-      float np = m_tickAccumPitch + stepPitch;
-      const float mag = std::sqrt(ny * ny + np * np);
-      if (mag > tickCap && mag > 1e-5f) {
-        const float k = tickCap / mag;
-        ny *= k;
-        np *= k;
-      }
-      // Quantize emitted steps to a mouse-count grid (real mice move in
-      // sensitivity-quantized counts, not arbitrary floats). The grid is
-      // nudged slowly during the session and slightly per engagement, and the
-      // sub-count remainder carries over, so average motion stays smooth while
-      // the GCD is not a fixed value for the whole session.
-      float dy = ny - m_tickAccumYaw;
-      float dp = np - m_tickAccumPitch;
-      // v10: keep a small mouse-count quantum (0.018-0.095 deg) so
-      // quantization is below the visible camera step at 60+ FPS, carry the
-      // sub-count remainder, and do not inject random one-count nudges (they
-      // were visible as micro-shaking). The grid still drifts slowly and is
-      // scaled per engagement, so GCD is not a fixed fingerprint.
-      const float grid =
-          clampf(m_sessMouseStep * m_sessEngGridScale, 0.012f, 0.052f);
-      if (dy != 0.0f || dp != 0.0f) {
-        const float gx = m_faMouseResidYaw + dy;
-        const float gy = m_faMouseResidPitch + dp;
-        const float qx = std::round(gx / grid) * grid;
-        const float qy = std::round(gy / grid) * grid;
-        m_faMouseResidYaw = clampf(gx - qx, -grid, grid);
-        m_faMouseResidPitch = clampf(gy - qy, -grid, grid);
-        dy = qx;
-        dp = qy;
-      }
-      if (dy != 0.0f || dp != 0.0f) {
-        m_faLastEmitYaw = dy;
-        m_faLastEmitPitch = dp;
-        m_faLastEmitAt = corrNow;
-      }
-      stepYaw = dy;
-      stepPitch = dp;
-      m_tickAccumYaw += stepYaw;
-      m_tickAccumPitch += stepPitch;
+    // v14: the camera path emits the continuous controller step directly.
+    // The old per-tick accumulator clipped the last frames of a tick (20 Hz
+    // sawtooth) and then rounded each frame to a 0.012-0.052 deg mouse grid,
+    // which was visible as screen shake near the target. Server tick safety
+    // is still provided by the smooth velocity ceiling above (92% of the
+    // per-tick rotation cap); no discontinuous clamp or grid touches the
+    // camera output.
+    if (stepYaw != 0.0f || stepPitch != 0.0f) {
+      m_faLastEmitYaw = stepYaw;
+      m_faLastEmitPitch = stepPitch;
+      m_faLastEmitAt = corrNow;
     }
+    m_faMouseResidYaw = m_faMouseResidPitch = 0.0f;
 
     m_localYaw.store(normalizeYaw(curYaw + stepYaw),
                      std::memory_order_relaxed);
@@ -5546,10 +5692,10 @@ void AimAssist::initFastAimHand(const Settings &settings, int64_t now,
   m_faSlipWantUntil = 0;
   m_faNextSlipAt = now + randomInt(60000, 120000);
 
-  m_faGainMod = randomFloat(0.97f, 1.04f);
-  m_faWantGainMod = randomFloat(0.97f, 1.04f);
-  m_faNextGainAt =
-      now + static_cast<int64_t>(randomInt(3200, 8400) / microTempo);
+  // Fixed per engagement; no mid-fight controller-gain scheduling.
+  m_faGainMod = randomFloat(0.96f, 1.05f);
+  m_faWantGainMod = m_faGainMod;
+  m_faNextGainAt = 0x7fffffffffffffffLL;
   m_faGainNoise = 1.0f;
   m_faGainNoiseTau =
       randomFloat(m_sessGainNoiseTauLo, std::max(m_sessGainNoiseTauLo + 0.01f,
@@ -5595,8 +5741,12 @@ void AimAssist::initFastAimHand(const Settings &settings, int64_t now,
 
   // v12 desired-velocity servo: faster, higher feed-forward and tighter
   // response, with a conservative braking fraction so stopping never rings.
+  // Snapshot the session controller scales into this engagement. Drifting
+  // session values are applied at the next engagement, never mid-tracking.
   m_faOmega = clampf(
-      randomFloat(36.0f, 50.0f) * randomFloat(0.90f, 1.12f), 32.0f, 58.0f);
+      randomFloat(36.0f, 50.0f) * randomFloat(0.90f, 1.12f) *
+          clampf(m_sessAimGainScale, 0.85f, 1.15f),
+      30.0f, 64.0f);
   m_faZeta = randomFloat(0.30f, 0.42f);
   m_faAccelCap = randomFloat(11000.0f, 16000.0f);
   m_faJerkCap = randomFloat(260000.0f, 420000.0f);
@@ -5645,24 +5795,10 @@ void AimAssist::updateFastAimHand(const Settings &settings, float dt,
     driftAimSession();
   }
 
-  {
-    // Slow, non-visual jitter of the speed/tick budget and path curvature.
-    const float a = std::exp(-h / 1.10f);
-    const float n =
-        (randomFloat(-1.0f, 1.0f) + randomFloat(-1.0f, 1.0f)) * 0.7071f;
-    m_faTickCapJitter = clampf(
-        a * m_faTickCapJitter +
-            std::sqrt(std::max(0.0f, 1.0f - a * a)) * 0.030f * n,
-        0.84f, 1.06f);
-    const float microTempo = clampf(m_sessMicroTempo, 0.80f, 1.28f);
-    const float b = std::exp(-h / (9.0f * microTempo));
-    const float n2 =
-        (randomFloat(-1.0f, 1.0f) + randomFloat(-1.0f, 1.0f)) * 0.7071f;
-    m_faPursuitArc = clampf(
-        b * m_faPursuitArc +
-            std::sqrt(std::max(0.0f, 1.0f - b * b)) * 0.055f * n2,
-        -0.24f, 0.24f);
-  }
+  // v14: no per-frame OU noise on the camera path. Path curvature and the
+  // speed envelope are fixed at initFastAimHand; nothing here moves the
+  // crosshair or modulates the active controller mid-engagement.
+  m_faTickCapJitter = 1.0f;
 
   // Slow fatigue drift across minutes.
   if (m_faNextFatigueAt == 0) {
@@ -5693,23 +5829,8 @@ void AimAssist::updateFastAimHand(const Settings &settings, float dt,
     m_faGainNoise = clampf(m_faGainNoise, 0.80f, 1.24f);
   }
 
-  // Small slow gain-scheduling stretches; no lag-and-catch-up swings.
-  if (now >= m_faNextGainAt) {
-    const float microTempo = clampf(m_sessMicroTempo, 0.80f, 1.28f);
-    m_faNextGainAt =
-        now + static_cast<int64_t>(randomInt(3200, 8400) / microTempo);
-    const float r = randomFloat(0.0f, 1.0f);
-    if (r < 0.20f) {
-      m_faWantGainMod = randomFloat(0.94f, 0.985f);
-    } else if (r < 0.36f) {
-      m_faWantGainMod = randomFloat(1.025f, 1.075f);
-    } else {
-      m_faWantGainMod = randomFloat(0.97f, 1.04f);
-    }
-  }
-  m_faGainMod += (m_faWantGainMod - m_faGainMod) *
-                 (1.0f - std::exp(-h / (1.35f / clampf(m_sessMicroTempo,
-                                                      0.80f, 1.28f))));
+  // v14: gain modulation is fixed per engagement (see initFastAimHand).
+  m_faWantGainMod = m_faGainMod;
 
   // v13: no moving hand offsets at all. The placement bias is drawn once per
   // engagement in initFastAimHand and stays fixed while tracking; any old
@@ -5866,8 +5987,8 @@ void AimAssist::updateVerticalMotion(float feetY, int64_t now) {
 // Крит в Bedrock засчитывается в падении (не на земле, вертикальная
 // скорость отрицательная). Ждём несколько миллисекунд непрерывного
 // падения, чтобы не поймать шум на вершине прыжка.
-bool AimAssist::isFallingForCrit(const Settings &settings, int64_t now) {
-  void *player = m_bridge.getLocalPlayer();
+bool AimAssist::isFallingForCrit(void *player, const Settings &settings,
+                                 int64_t now) {
   if (!player) return false;
   // Vanilla crit: strictly airborne, not sprinting, descending. Do not
   // descend on a sample where the local ground flag is still set: the client

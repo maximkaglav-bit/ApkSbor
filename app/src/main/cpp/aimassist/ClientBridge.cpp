@@ -198,6 +198,7 @@ void *playerAuthInputWriteDetour(void *packet, void *a1, void *a2, void *a3) {
   // Killaura owns the whole packet when active: exact script spoof + attack.
   const bool killauraHandled =
       aimReady && packet && AimAssist::instance().handleKillauraPacket(packet);
+  bool silentWrote = false;
   const bool silentRaw = g_silentAimActive.load(std::memory_order_relaxed);
   const int64_t silentSetAt = g_silentAimSetMs.load(std::memory_order_relaxed);
   const bool silentFresh =
@@ -263,6 +264,7 @@ void *playerAuthInputWriteDetour(void *packet, void *a1, void *a2, void *a3) {
       camera[1] = -std::sin(pitchRad);
       camera[2] = std::cos(yawRad) * cosPitch;
       g_silentAimWriteMs.store(steadyMsNow(), std::memory_order_relaxed);
+      silentWrote = true;
     }
   }
   if (aimReady && !killauraHandled && packet &&
@@ -277,9 +279,31 @@ void *playerAuthInputWriteDetour(void *packet, void *a1, void *a2, void *a3) {
     clearBit(25);  // START_SPRINTING
     bits[26 >> 6] |= 1ULL << (26 & 63);  // STOP_SPRINTING
   }
-  return g_playerAuthWriteOriginal
-             ? g_playerAuthWriteOriginal(packet, a1, a2, a3)
-             : nullptr;
+  float finalAuthYaw = 0.0f;
+  float finalAuthPitch = 0.0f;
+  bool haveFinalAuth = false;
+  if (packet) {
+    auto *rot = reinterpret_cast<float *>(
+        static_cast<char *>(packet) + offsets::kPlayerAuthInputRot);
+    const float py = rot[1];
+    const float pp = rot[0];
+    if (std::isfinite(py) && std::isfinite(pp)) {
+      finalAuthYaw = py;
+      finalAuthPitch = pp;
+      haveFinalAuth = true;
+    }
+  }
+  void *writeResult = g_playerAuthWriteOriginal
+                          ? g_playerAuthWriteOriginal(packet, a1, a2, a3)
+                          : nullptr;
+  if (writeResult && aimReady && haveFinalAuth) {
+    // Only a packet that actually left the client may become the committed
+    // server view. Recording before the write made a failed serialize look
+    // like a fresh auth frame and let attacks pass the gate on stale data.
+    AimAssist::instance().commitAuthRotation(
+        finalAuthYaw, finalAuthPitch, killauraHandled || silentWrote);
+  }
+  return writeResult;
 }
 
 bool isPlausiblePointer(uintptr_t address) {
@@ -2189,7 +2213,8 @@ void *ClientBridge::getGameMode() const {
   return nullptr;
 }
 
-bool ClientBridge::attackActor(void *actor, const Vec3 &hitPoint) {
+bool ClientBridge::attackActor(void *actor, const Vec3 &hitPoint,
+                               void *preferredSwingPlayer) {
   if (!actor) return false;
 
   static std::atomic<int> s_attackLog{0};
@@ -2309,13 +2334,17 @@ bool ClientBridge::attackActor(void *actor, const Vec3 &hitPoint) {
   }
 
   // Прямой вызов реализации не стартует взмах, поэтому запускаем штатный
-  // старт взмаха LocalPlayer с источником Attack.
-  swingHand();
+  // старт взмаха LocalPlayer с источником Attack. TriggerBot передаёт тот же
+  // local player, для которого считался тик, чтобы не зависеть от гонки
+  // обновления g_localPlayer.
+  swingHand(preferredSwingPlayer);
   return true;
 }
 
-bool ClientBridge::swingHand() {
-  void *swingPlayer = g_localPlayer.load(std::memory_order_relaxed);
+bool ClientBridge::swingHand(void *preferredPlayer) {
+  void *swingPlayer = preferredPlayer
+                          ? preferredPlayer
+                          : g_localPlayer.load(std::memory_order_relaxed);
   if (!swingPlayer) return false;
   uintptr_t swingVtable = 0;
   if (!safeRead(reinterpret_cast<uintptr_t>(swingPlayer), swingVtable) ||

@@ -29,7 +29,7 @@ public class TriggerBotOverlay extends BaseOverlayButton {
     private boolean initPending = false;
     private boolean nativeTriggerEnabled = false;
 
-    // v13 TriggerBot cadence comes only from CPS 1..20 in native code.
+    // v14 TriggerBot cadence comes only from CPS 1..20 in native code.
     private boolean onlyCrit = false;
 
     private final Runnable triggerRunnable = new Runnable() {
@@ -93,7 +93,7 @@ public class TriggerBotOverlay extends BaseOverlayButton {
         onlyCrit = manager.isTriggerBotOnlyCrit()
                 || (manager.isAimAssistKillaura() && manager.isKillauraOnlyCrit());
 
-        // v13: only CPS 1..20 drives attack spacing; delay/interval/jitter/
+        // v14: only CPS 1..20 drives attack spacing; delay/interval/jitter/
         // reach/tolerance/skip controls are intentionally not sent.
         AimAssistMod.setTriggerCps(manager.getTriggerBotCpsMin(), manager.getTriggerBotCpsMax());
         AimAssistMod.setTriggerRandomize(manager.isTriggerBotRandomize());
@@ -105,10 +105,11 @@ public class TriggerBotOverlay extends BaseOverlayButton {
         AimAssistMod.setAntiBot(manager.isTriggerBotAntiBot());
         AimAssistMod.setRandomAimPoint(manager.isTriggerBotRandomPoint());
         AimAssistMod.setExternalAttack(false);
-        AimAssistMod.setTriggerBot(true);
         EspMod.setFriendNames(manager.isFriendModuleEnabled()
                 ? manager.getFriendNames() : "");
-        nativeTriggerEnabled = true;
+        // The 25 ms gate runnable owns enable/disable. Forcing TriggerBot on
+        // here could attack during an open pause/inventory/menu before the
+        // next gate evaluation, especially after applyConfigurationChanges().
     }
 
     // Native init идёт в фоне (скан сигнатур занимает секунды).

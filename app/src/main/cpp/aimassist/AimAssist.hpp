@@ -332,6 +332,9 @@ public:
   // PlayerAuthInput packet hook. Returns true when the Killaura script path
   // owns this packet (so the generic silent-aim path must not touch it).
   bool handleKillauraPacket(void *packet);
+  // Final rotation actually serialized in a successfully written
+  // PlayerAuthInput. Synthetic is true when killaura/silent-aim rewrote it.
+  void commitAuthRotation(float yaw, float pitch, bool synthetic);
   // Server-side rotation commit for one LocalPlayer::normalTick. This is the
   // native equivalent of ProtoHax rotationScheduler: the tick (travel, sprint,
   // packet) runs on the aim angle, then the real camera angle is restored.
@@ -478,7 +481,9 @@ private:
                                          bool randomize);
   void triggerCommitHitPoint(const TriggerHitSample &sample);
   bool triggerAuthViewValid(const Aabb &box, const Vec3 &eye,
-                            const ViewAngles &view, int64_t now) const;
+                            const ViewAngles &view, int64_t now,
+                            ViewAngles *sentView, float *sentEnter,
+                            float *sentExit) const;
   double triggerNextIntervalMs(const Settings &settings);
   void kaReset();
   // Humanized visible (packetless) killaura rotation: steers the real view
@@ -503,7 +508,7 @@ private:
   void updateHumanProfile(const Settings &settings, float dt, int64_t now);
   void updateFatigue(const Settings &settings, int64_t now);
   void updateVerticalMotion(float feetY, int64_t now);
-  bool isFallingForCrit(const Settings &settings, int64_t now);
+  bool isFallingForCrit(void *player, const Settings &settings, int64_t now);
   void applyTickBudget(float &stepYaw, float &stepPitch,
                        const Settings &settings, float dt);
   float randomFloat(float lo, float hi);
@@ -542,7 +547,7 @@ private:
   // reaction timer alive across a one-frame miss.
   int64_t m_triggerLastSeenMs = 0;
   int64_t m_triggerJumpUntilMs = 0;
-  // v13 TriggerBot hit placement, reaction and rhythm state. Owned by the
+  // v14 TriggerBot hit placement, reaction and rhythm state. Owned by the
   // game thread and reset when the local player/world changes.
   bool m_triggerRngReady = false;
   std::mt19937_64 m_triggerRng;
@@ -553,9 +558,15 @@ private:
   float m_triggerLastPitchOff = 0.0f;
   int64_t m_triggerReactionUntilMs = 0;
   int64_t m_triggerLastAttackAtMs = 0;
+  int64_t m_triggerTargetLockUntilMs = 0;
+  int64_t m_triggerJumpGroundAtMs = 0;
+  int64_t m_triggerJumpDelayMs = 0;
+  int m_triggerLastGapTicks = 0;
   float m_triggerCpsBias = 0.0f;
   float m_triggerJitterScale = 1.0f;
   float m_triggerReactionScale = 1.0f;
+  float m_triggerOffsetScale = 1.0f;
+  float m_triggerDepthBias = 0.5f;
   int64_t m_lastSwitchMs = 0;
   // v7 click rhythm / miss / hit-point history.
   int m_clickBurstLeft = 0;
