@@ -145,6 +145,11 @@ constexpr int64_t kCloseReplyWindowMs = 3000;
 constexpr int64_t kIdleCloseMs = 50;
 constexpr int64_t kManualOpenWindowMs = 2000;
 constexpr int kMaxLateRecloses = 3;
+// A hidden swap must not leave the user slower than before it started. The
+// guard only restores a sprint that was already active before our hidden open;
+// it never starts sprint for a player who was not sprinting.
+constexpr int64_t kSprintGuardMs = 60;
+constexpr int kMaxSprintRestores = 3;
 
 struct SlotResult {
   bool present = false;
@@ -200,6 +205,10 @@ struct InventorySession {
   int64_t lateUntil = 0;
   int lateRecloses = 0;
   uint64_t openSnapshotSeq = 0;
+  // Separate from lateUntil: after an acknowledged hidden close, the next
+  // ContainerOpen still belongs to the user and must reach the native UI.
+  // Only an unmatched close reply from our hidden close is swallowed here.
+  int64_t closeGuardUntil = 0;
 };
 
 struct RetiredRequest {
@@ -247,6 +256,15 @@ InventorySession g_session;
 std::deque<RetiredRequest> g_retired;
 std::deque<int64_t> g_closeReplies;
 int64_t g_manualOpenUntil = 0;
+
+struct SprintHold {
+  bool armed = false;
+  void *player = nullptr;
+  int restores = 0;
+  int64_t expiresAt = 0;
+};
+
+SprintHold g_sprintHold;
 std::thread::id g_gameThread{};
 int32_t g_nextRequest = -1500000001;
 bool g_hooksInstalled = false;
@@ -268,6 +286,78 @@ int64_t nowMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
+}
+
+void disarmSprintHoldLocked(const char *reason) {
+  if (!g_sprintHold.armed) return;
+  diagLog(kTag, "sprint hold disarmed reason=%s restores=%d", reason,
+          g_sprintHold.restores);
+  g_sprintHold = SprintHold{};
+}
+
+void armSprintHoldLocked(void *player) {
+  g_sprintHold = SprintHold{};
+  if (!player) return;
+  gameecs::MoveInputState input{};
+  if (!gameecs::readMoveInput(player, input) || !input.sprinting) return;
+  g_sprintHold.armed = true;
+  g_sprintHold.player = player;
+  diagLog(kTag, "sprint hold armed player=%p", player);
+}
+
+// Called only from the game thread (packet callbacks and ClientInstance
+// update) while g_mutex is held. The hidden open/close is internal: if it
+// clears a sprint that was already active before the open, put back the exact
+// local movement bits the player had. PlayerAuthInput then keeps reporting
+// sprint normally; no synthetic movement packet or speed change is sent.
+void restoreSprintHoldLocked(const char *stage) {
+  if (!g_sprintHold.armed) return;
+  const int64_t now = nowMs();
+  const bool active = g_pending.active || g_session.open ||
+                      g_session.closeAckPending;
+  if (now < g_manualOpenUntil) {
+    disarmSprintHoldLocked("manual inventory");
+    return;
+  }
+  void *local = ClientBridge::instance().getLocalPlayer();
+  if (!local || local != g_sprintHold.player) {
+    disarmSprintHoldLocked("local player changed");
+    return;
+  }
+  if (!active) {
+    if (g_sprintHold.expiresAt == 0) {
+      g_sprintHold.expiresAt = now + kSprintGuardMs;
+    } else if (now > g_sprintHold.expiresAt) {
+      disarmSprintHoldLocked("grace elapsed");
+      return;
+    }
+  }
+  gameecs::MoveInputState input{};
+  if (!gameecs::readMoveInput(local, input)) {
+    if (!active) disarmSprintHoldLocked("move input unreadable");
+    return;
+  }
+  if (input.sprinting) return;
+  if (g_sprintHold.restores >= kMaxSprintRestores) {
+    disarmSprintHoldLocked("restore limit");
+    return;
+  }
+  if (!gameecs::setMoveSprinting(local, true)) {
+    diagLog(kTag, "sprint restore failed stage=%s player=%p", stage, local);
+    return;
+  }
+  gameecs::setSprintingFlag(local, true);
+  ++g_sprintHold.restores;
+  diagLog(kTag,
+          "sprint restored stage=%s restore=%d pending=%d open=%d "
+          "closeAckPending=%d",
+          stage, g_sprintHold.restores, g_pending.active ? 1 : 0,
+          g_session.open ? 1 : 0, g_session.closeAckPending ? 1 : 0);
+}
+
+void restoreSprintHoldAfterPacket(const char *stage) {
+  std::lock_guard<std::recursive_mutex> lock(g_mutex);
+  restoreSprintHoldLocked(stage);
 }
 
 using ContainerRemoveItemFn = void (*)(void *, int, int);
@@ -1490,6 +1580,7 @@ bool spanValid(uintptr_t begin, uintptr_t end, size_t stride, size_t limit) {
 
 void releaseSessionLocked() {
   if (!g_session.open) return;
+  restoreSprintHoldLocked("hidden close");
   const bool acknowledged = g_session.acknowledged;
   void *sender = g_session.sender;
   const uintptr_t base = g_session.base;
@@ -1505,6 +1596,7 @@ void releaseSessionLocked() {
   // Only an unacknowledged open needs a short late-open guard.
   g_session.lateUntil = acknowledged ? 0 : now + kLateWindowMs;
   g_session.lateRecloses = 0;
+  g_session.closeGuardUntil = 0;
   if (acknowledged) {
     // The hidden open ack was consumed, so no late open belongs to this
     // session. Clear the identity (never clear the guard here: it is zero).
@@ -1513,6 +1605,7 @@ void releaseSessionLocked() {
     g_session.base = 0;
   }
   if (sender && base) {
+    g_session.closeGuardUntil = now + kLateWindowMs;
     g_closeReplies.push_back(now + kCloseReplyWindowMs);
     while (g_closeReplies.size() > 64) g_closeReplies.pop_front();
     // Hidden player-inventory windows always use container id 0.
@@ -1564,35 +1657,44 @@ bool suppressIncomingOpen(void *packet) {
     g_session = InventorySession{};
     return false;
   }
-  // Only the direct acknowledgement of the hidden open we sent may be
-  // swallowed. Once that open has been acknowledged, any further container
-  // window is initiated by the game/user and must always reach the native UI.
+  // Swallow only container-0 opens while our hidden con-0 session is open.
+  // A user-requested window is claimed earlier by the manual branch above;
+  // another container type is always delivered to the native UI.
   const bool hiddenInventory =
       container == 0 && (type == 0xff || type == 0);
-  if (hiddenInventory && g_session.open && !g_session.acknowledged) {
+  if (hiddenInventory && g_session.open) {
     g_session.openContainer = container;
     g_session.hasOpenContainer = true;
-    g_session.acknowledged = true;
     g_session.touched = now;
-    if (g_pending.active && g_pending.ownsScreen &&
-        !g_pending.openAcknowledged) {
-      g_pending.openAcknowledged = true;
-      g_pending.started = now;
-      diagLog(kTag,
-              "hidden open acknowledged t=%lldms snapshotsSinceOpen=%llu",
-              static_cast<long long>(g_pending.begunAt
-                                         ? now - g_pending.begunAt
-                                         : 0),
-              static_cast<unsigned long long>(g_snapshotSequence -
-                                              g_session.openSnapshotSeq));
-      // If the required fresh snapshot already arrived (possibly before this
-      // ack) and the callback is on the game thread, try to send right now.
-      if (g_gameThread != std::thread::id{} &&
-          std::this_thread::get_id() == g_gameThread) {
-        advanceHiddenSession();
+    if (!g_session.acknowledged) {
+      g_session.acknowledged = true;
+      if (g_pending.active && g_pending.ownsScreen &&
+          !g_pending.openAcknowledged) {
+        g_pending.openAcknowledged = true;
+        g_pending.started = now;
+        diagLog(kTag,
+                "hidden open acknowledged t=%lldms snapshotsSinceOpen=%llu",
+                static_cast<long long>(g_pending.begunAt
+                                           ? now - g_pending.begunAt
+                                           : 0),
+                static_cast<unsigned long long>(g_snapshotSequence -
+                                                g_session.openSnapshotSeq));
+        // If the required fresh snapshot already arrived (possibly before this
+        // ack) and the callback is on the game thread, try to send right now.
+        if (g_gameThread != std::thread::id{} &&
+            std::this_thread::get_id() == g_gameThread) {
+          advanceHiddenSession();
+        }
+      } else {
+        diagLog(kTag, "hidden open acknowledged");
       }
     } else {
-      diagLog(kTag, "hidden open acknowledged");
+      // Some servers mirror the player-inventory open more than once. Letting
+      // a duplicate reach the native handler opens a screen for a moment and
+      // makes the client stop sprinting. A user open was already claimed by
+      // noteNativeOutgoing() and never reaches this branch.
+      diagLog(kTag, "duplicate hidden open swallowed container=%u type=%u",
+              static_cast<unsigned>(container), static_cast<unsigned>(type));
     }
     return true;
   }
@@ -1616,6 +1718,7 @@ bool suppressIncomingOpen(void *packet) {
     if (!owned && !g_pending.active) return false;
     // A real UI window belongs to the user. Relinquish the private holder and
     // never let a pending unsent swap fight the user's screen.
+    disarmSprintHoldLocked("real container open");
     cancelPendingLocked();
     g_session = InventorySession{};
     return false;
@@ -1649,7 +1752,21 @@ bool suppressIncomingClose(void *packet) {
             g_pending.active ? 1 : 0, manual ? 1 : 0);
   }
   if (manual) return false;
-  if (container != wantContainer || !owned) return false;
+  if (!g_session.open && !g_session.closeAckPending && container == 0 &&
+      now < g_session.closeGuardUntil) {
+    // Extra ordinary or server-initiated closes arriving immediately after
+    // our hidden close are still part of its lifecycle (one token was already
+    // consumed above). Native ContainerClose would clear the client's
+    // movement/sprint state even though the hidden screen was never visible.
+    // User-opened windows clear this guard when the native open is seen.
+    diagLog(kTag, "post-close hidden reply swallowed server=%u",
+            static_cast<unsigned>(serverInitiated));
+    return true;
+  }
+  if (container != wantContainer || !owned) {
+    if (!owned) disarmSprintHoldLocked("real container close");
+    return false;
+  }
   if (!g_session.open && serverInitiated == 0 &&
       !g_session.closeAckPending) {
     // Nothing of ours is open and no close was requested; this is a real
@@ -2255,6 +2372,7 @@ bool resolveScanLocked(PendingSwap &task) {
 
 void finishPendingLocked(const char *reason) {
   auto &task = g_pending;
+  restoreSprintHoldLocked("finish begin");
   if (task.response == 254) {
     diagLog(kTag, "finish: refreshed snapshot has no configured item");
     g_lastResult.store(-1, std::memory_order_relaxed);
@@ -2275,6 +2393,10 @@ void finishPendingLocked(const char *reason) {
     }
     if (task.submitted) retireRequest(task.request, nowMs());
     g_pending = PendingSwap{};
+    if (g_sprintHold.armed) {
+      g_sprintHold.expiresAt = nowMs() + kSprintGuardMs;
+      restoreSprintHoldLocked("finish empty");
+    }
     return;
   }
   bool accepted = false;
@@ -2474,6 +2596,10 @@ void finishPendingLocked(const char *reason) {
   }
   if (task.submitted) retireRequest(task.request, nowMs());
   g_pending = PendingSwap{};
+  if (g_sprintHold.armed) {
+    g_sprintHold.expiresAt = nowMs() + kSprintGuardMs;
+    restoreSprintHoldLocked("finish end");
+  }
 }
 
 // True when the server has refreshed the exact slots this request will use
@@ -2499,6 +2625,7 @@ bool snapshotFreshForTask(const PendingSwap &task) {
 void advanceHiddenSession() {
   std::lock_guard<std::recursive_mutex> lock(g_mutex);
   const int64_t now = nowMs();
+  restoreSprintHoldLocked("advance");
   if (g_session.closeAckPending) {
     g_session.closeAckPending = false;
     if (g_session.lateRecloses <= kMaxLateRecloses) {
@@ -2827,8 +2954,10 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
   g_session.touched = task.started;
   g_session.openSnapshotSeq = g_snapshotSequence;
   if (task.ownsScreen) {
+    armSprintHoldLocked(player);
     if (!openHiddenInventory(player, base, sender)) {
       diagLog(kTag, "begin: hidden open send failed");
+      disarmSprintHoldLocked("open send failed");
       g_session = InventorySession{};
       g_pending = PendingSwap{};
       return false;
@@ -2894,8 +3023,10 @@ bool beginScanRefresh(void *player, void *inventory) {
   g_session.lateUntil = 0;
   g_session.touched = task.started;
   g_session.openSnapshotSeq = g_snapshotSequence;
+  armSprintHoldLocked(player);
   if (!openHiddenInventory(player, base, sender)) {
     diagLog(kTag, "scan refresh: hidden open send failed");
+    disarmSprintHoldLocked("scan open send failed");
     g_session = InventorySession{};
     g_pending = PendingSwap{};
     return false;
@@ -2943,6 +3074,7 @@ extern "C" void inventoryOpenHandleDetour(void *self, void *networkIdentifier,
   if (!drop && g_openHandlerOriginal) {
     g_openHandlerOriginal(self, networkIdentifier, netEventCallback, packet);
   }
+  restoreSprintHoldAfterPacket("open packet");
 }
 
 extern "C" void inventoryCloseHandleDetour(void *self, void *networkIdentifier,
@@ -2956,6 +3088,7 @@ extern "C" void inventoryCloseHandleDetour(void *self, void *networkIdentifier,
   if (!drop && g_closeHandlerOriginal) {
     g_closeHandlerOriginal(self, networkIdentifier, netEventCallback, packet);
   }
+  restoreSprintHoldAfterPacket("close packet");
 }
 
 extern "C" void inventoryResponseHandleDetour(void *self,
@@ -2971,6 +3104,7 @@ extern "C" void inventoryResponseHandleDetour(void *self,
     g_responseHandlerOriginal(self, networkIdentifier, netEventCallback,
                               packet);
   }
+  restoreSprintHoldAfterPacket("response packet");
 }
 
 void noteNativeOutgoing(void *packet) {
@@ -3010,6 +3144,8 @@ void noteNativeOutgoing(void *packet) {
         // standing close guard so their own ContainerOpen is delivered to the
         // native UI and is never mistaken for a delayed hidden open.
         diagLog(kTag, "native open releases owned hidden state");
+        // The user opened their own screen; vanilla owns any sprint stop now.
+        disarmSprintHoldLocked("native inventory open");
         if (g_session.open) releaseSessionLocked();
         if (g_pending.active) {
           g_pending.cancelled = true;
@@ -3257,6 +3393,7 @@ void probeHandle(int idx, void *self, void *networkIdentifier,
   if (g_probeOriginals[idx]) {
     g_probeOriginals[idx](self, networkIdentifier, netEventCallback, packet);
   }
+  restoreSprintHoldAfterPacket("probe packet");
 }
 void inventoryProbe0(void *s, void *n, void *c, void **p) { probeHandle(0, s, n, c, p); }
 void inventoryProbe1(void *s, void *n, void *c, void **p) { probeHandle(1, s, n, c, p); }
@@ -3356,6 +3493,8 @@ InventorySwap &InventorySwap::instance() {
 
 void InventorySwap::reset() {
   std::lock_guard<std::recursive_mutex> lock(g_mutex);
+  restoreSprintHoldLocked("reset");
+  disarmSprintHoldLocked("module reset");
   g_action.store(static_cast<int>(Pending::None), std::memory_order_relaxed);
   if (g_pending.active && g_pending.submitted) {
     retireRequest(g_pending.request, nowMs());

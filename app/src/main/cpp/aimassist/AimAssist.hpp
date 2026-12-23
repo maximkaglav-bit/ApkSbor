@@ -1060,6 +1060,8 @@ private:
   float m_faWanderSigma = 0.22f, m_faPostureSigma = 0.35f,
         m_faJitSigma = 0.025f;
   float m_faSlipYaw = 0.0f, m_faSlipPitch = 0.0f;
+  float m_faSlipWantYaw = 0.0f, m_faSlipWantPitch = 0.0f;
+  int64_t m_faSlipWantUntil = 0;
   int64_t m_faNextSlipAt = 0;
   float m_faOverYaw = 0.0f, m_faOverPitch = 0.0f;
   int64_t m_faOverUntil = 0;
@@ -1105,6 +1107,14 @@ private:
   float m_faCorePrevYaw = 0.0f, m_faCorePrevPitch = 0.0f;
   int64_t m_faCorePrevMs = 0;
   float m_faCoreVelYaw = 0.0f, m_faCoreVelPitch = 0.0f;
+  // v10 continuous controller state (no discrete saccades): angular velocity
+  // and acceleration with jerk limiting, plus per-engagement dynamics.
+  float m_faVelYaw = 0.0f, m_faVelPitch = 0.0f;
+  float m_faAccYaw = 0.0f, m_faAccPitch = 0.0f;
+  float m_faOmega = 22.0f;
+  float m_faZeta = 1.05f;
+  float m_faAccelCap = 6000.0f;
+  float m_faJerkCap = 45000.0f;
   float m_faTickCapJitter = 1.0f;
   float m_faLastEmitYaw = 0.0f, m_faLastEmitPitch = 0.0f;
   int64_t m_faLastEmitAt = 0;

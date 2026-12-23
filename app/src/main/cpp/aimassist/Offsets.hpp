@@ -165,14 +165,20 @@ inline constexpr uintptr_t kActorRotationComponent = 0x238;
 //   +0x434 uint16 — исходник взмаха (младший байт) + флаг mSwinging (старший
 //                   байт: 0x100 => взмах идёт);
 //   +0x450 float  — предыдущий прогресс для интерполяции.
-// Старт взмаха делает функция 0xfa887f0(this, w1, source): пишет
-// counter=-1 и половину 0x434 = 0x100 | source. Её и вызываем вместо
-// ручной записи полей (0x1009cba4 сам взмах не запускает).
+// Базовый Actor::swing (0xfa887f0) пишет counter=-1 и половину 0x434 =
+// 0x100 | source, но не вызывает переопределение LocalPlayer. У LocalPlayer
+// vtable 0x139f6ea0 (typeinfo "11LocalPlayer"), слот 110 -> 0xaf60d78:
+// переопределение сначала зовёт базовый swing, а при успешном старте
+// отправляет событие через [LocalPlayer+0x7c0] (vtable +0x18). Без этого
+// события взмах не доходит до первого лица.
 inline constexpr uintptr_t kPlayerSwingTime = 0x404;
 inline constexpr uintptr_t kPlayerSwingTicks = 0x408;
 inline constexpr uintptr_t kPlayerSwingState = 0x434;
 inline constexpr uintptr_t kPlayerSwingTimePrev = 0x450;
-inline constexpr uintptr_t kPlayerSwingFnFileOffset = 0xfa887f0;
+inline constexpr uintptr_t kActorSwingBaseFileOffset = 0xfa887f0;
+inline constexpr uintptr_t kLocalPlayerVtableFileOffset = 0x139f6ea0;
+inline constexpr size_t kLocalPlayerSwingVtableSlot = 110;
+inline constexpr uintptr_t kLocalPlayerSwingFnFileOffset = 0xaf60d78;
 // ActorSwingSource::Attack. Значения enum подтверждены протоколом Bedrock:
 // None=0, Build=1, Mine=2, Interact=3, Attack=4, UseItem=5, ThrowItem=6,
 // DropItem=7, Event=8.

@@ -2292,7 +2292,7 @@ bool ClientBridge::attackActor(void *actor, const Vec3 &hitPoint) {
   }
 
   // Прямой вызов реализации не стартует взмах, поэтому запускаем штатный
-  // старт взмаха с источником Attack (ActorSwingSource::Attack = 4).
+  // старт взмаха LocalPlayer с источником Attack.
   swingHand();
   return true;
 }
@@ -2310,11 +2310,37 @@ bool ClientBridge::swingHand() {
   if (gameBase == 0) return false;
   const uintptr_t p = reinterpret_cast<uintptr_t>(swingPlayer);
   using SwingFn = int (*)(void *, int, int);
-  const uintptr_t swingFn = gameBase + offsets::kPlayerSwingFnFileOffset;
+  const uintptr_t expectedVtable =
+      gameBase + offsets::kLocalPlayerVtableFileOffset;
+  uintptr_t swingFn = 0;
+  const uintptr_t swingSlot =
+      swingVtable + offsets::kLocalPlayerSwingVtableSlot * sizeof(uintptr_t);
+  const uintptr_t expectedSwingFn =
+      gameBase + offsets::kLocalPlayerSwingFnFileOffset;
+  const bool validLocalSwing =
+      swingVtable == expectedVtable && safeRead(swingSlot, swingFn) &&
+      swingFn == expectedSwingFn &&
+      mem::isGameAddress(reinterpret_cast<const void *>(swingFn));
+  if (!validLocalSwing) {
+    static std::atomic<int> s_swingFailLog{0};
+    if (s_swingFailLog.fetch_add(1, std::memory_order_relaxed) < 8) {
+      aimbot::diagLog(kTag,
+                      "swing refused: player=%p vtable=%p expected=%p "
+                      "slot%zu=%p expectedFn=%p",
+                      swingPlayer, reinterpret_cast<void *>(swingVtable),
+                      reinterpret_cast<void *>(expectedVtable),
+                      offsets::kLocalPlayerSwingVtableSlot,
+                      reinterpret_cast<void *>(swingFn),
+                      reinterpret_cast<void *>(expectedSwingFn));
+    }
+    return false;
+  }
   int32_t counterBefore = 0;
   uint16_t stateBefore = 0;
   safeRead(p + offsets::kPlayerSwingTicks, counterBefore);
   safeRead(p + offsets::kPlayerSwingState, stateBefore);
+  // 0xaf60d78 = LocalPlayer::swing: вызывает базовый Actor::swing и при
+  // успешном старте рассылает событие взмаха через [LocalPlayer+0x7c0].
   int started = reinterpret_cast<SwingFn>(swingFn)(
       swingPlayer, 0, offsets::kActorSwingSourceAttack);
   int32_t counterAfter = 0;

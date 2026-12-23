@@ -82,7 +82,10 @@ constexpr float kFlyVerticalAccel = 0.15f;
 constexpr float kStepMaxDeltaPerTick = 0.25f;
 constexpr float kStepLookahead = 0.55f;
 constexpr float kEyeHeight = 1.62f;
-constexpr float kInventoryMoveSpeed = 0.20f;
+constexpr float kInventoryMoveTickMs = 50.0f;
+constexpr float kInventoryMoveMinNormalSpeed = 0.02f;
+constexpr float kInventoryMoveMaxNormalSpeed = 0.45f;
+constexpr float kVanillaWalkSpeedPerTick = kVanillaGroundSpeed * 0.77f;
 constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
 
 using NormalTickFn = void (*)(void *);
@@ -147,6 +150,7 @@ std::atomic_bool g_inventoryMoveMenuOpen{false};
 std::atomic<int64_t> g_inventoryMoveMenuMs{0};
 std::atomic<float> g_inventoryMoveRight{0.0f};
 std::atomic<float> g_inventoryMoveForward{0.0f};
+std::atomic<float> g_inventoryMoveNormalSpeed{0.0f};
 
 std::atomic_bool g_debug{false};
 
@@ -828,7 +832,14 @@ bool applyInventoryMovePost(void *actor, const float pos[3],
       if (len > 0.001f) {
         dirX /= len;
         dirZ /= len;
-        const float step = kInventoryMoveSpeed * magnitude;
+        float speed = g_inventoryMoveNormalSpeed.load(
+            std::memory_order_relaxed);
+        if (!std::isfinite(speed) ||
+            speed < kInventoryMoveMinNormalSpeed ||
+            speed > kInventoryMoveMaxNormalSpeed) {
+          speed = kVanillaWalkSpeedPerTick;
+        }
+        const float step = speed * magnitude;
         dx = dirX * step;
         dz = dirZ * step;
       }
@@ -897,7 +908,7 @@ bool applyInventoryMoveFrame(void *actor) {
   const double now = steadyMs();
   if (now - static_cast<double>(
                 g_lastInventoryApplyMs.load(std::memory_order_relaxed)) <
-      45.0) {
+      kInventoryMoveTickMs) {
     return false;
   }
 
@@ -988,6 +999,17 @@ void applyPostTick(void *actor) {
   }
 
   const PlayerControl control = readControl(actor);
+  const bool inventoryMenu = inventoryMenuFresh();
+  if (!inventoryMenu && !g_flyEnabled.load(std::memory_order_relaxed) &&
+      !g_speedEnabled.load(std::memory_order_relaxed)) {
+    const float movedX = pos[0] - prev[0];
+    const float movedZ = pos[2] - prev[2];
+    const float moved = horizontalLength(movedX, movedZ);
+    if (moved > kInventoryMoveMinNormalSpeed &&
+        moved < kInventoryMoveMaxNormalSpeed) {
+      g_inventoryMoveNormalSpeed.store(moved, std::memory_order_relaxed);
+    }
+  }
   float dirX = 0.0f;
   float dirZ = 0.0f;
   float dirMag = 0.0f;
@@ -1029,11 +1051,11 @@ void applyPostTick(void *actor) {
   bool changed = false;
   bool stepTeleport = false;
 
-  if (inventoryMenuFresh()) {
+  if (inventoryMenu) {
     const double now = steadyMs();
     if (now - static_cast<double>(
                   g_lastInventoryApplyMs.load(std::memory_order_relaxed)) >=
-        45.0) {
+        kInventoryMoveTickMs) {
       changed = applyInventoryMovePost(actor, pos, prev, velocity, outPos,
                                        outVel);
       if (changed) {
@@ -1414,6 +1436,7 @@ movementNativeSetContext(void *client, void *localPlayer, void *gameMode) {
     g_inventoryMoveMenuOpen.store(false, std::memory_order_relaxed);
     g_inventoryMoveRight.store(0.0f, std::memory_order_relaxed);
     g_inventoryMoveForward.store(0.0f, std::memory_order_relaxed);
+    g_inventoryMoveNormalSpeed.store(0.0f, std::memory_order_relaxed);
   }
 }
 
@@ -1565,6 +1588,7 @@ JNI_MOVEMENT_PREFIX(nativeSetInventoryMoveEnabled)(JNIEnv *, jclass,
     g_inventoryMoveMenuOpen.store(false, std::memory_order_relaxed);
     g_inventoryMoveRight.store(0.0f, std::memory_order_relaxed);
     g_inventoryMoveForward.store(0.0f, std::memory_order_relaxed);
+    g_inventoryMoveNormalSpeed.store(0.0f, std::memory_order_relaxed);
   }
 }
 
@@ -1588,17 +1612,21 @@ JNI_MOVEMENT_PREFIX(nativeSetInventoryMoveInput)(JNIEnv *, jclass, jfloat right,
 extern "C" JNIEXPORT void JNICALL
 JNI_MOVEMENT_PREFIX(nativeSetInventoryMoveMenuOpen)(JNIEnv *, jclass,
                                                     jboolean open) {
-  g_inventoryMoveMenuOpen.store(open == JNI_TRUE, std::memory_order_relaxed);
-  g_lastInventoryApplyMs.store(0, std::memory_order_relaxed);
+  const bool nowOpen = open == JNI_TRUE;
+  const bool wasOpen = g_inventoryMoveMenuOpen.exchange(
+      nowOpen, std::memory_order_relaxed);
+  if (nowOpen != wasOpen) {
+    g_lastInventoryApplyMs.store(0, std::memory_order_relaxed);
+    if (!nowOpen) {
+      g_inventoryMoveRight.store(0.0f, std::memory_order_relaxed);
+      g_inventoryMoveForward.store(0.0f, std::memory_order_relaxed);
+    }
+  }
   g_inventoryMoveMenuMs.store(
       std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::steady_clock::now().time_since_epoch())
           .count(),
       std::memory_order_relaxed);
-  if (open != JNI_TRUE) {
-    g_inventoryMoveRight.store(0.0f, std::memory_order_relaxed);
-    g_inventoryMoveForward.store(0.0f, std::memory_order_relaxed);
-  }
 }
 
 extern "C" JNIEXPORT void JNICALL
