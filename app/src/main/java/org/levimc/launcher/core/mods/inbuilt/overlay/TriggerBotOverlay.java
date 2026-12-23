@@ -34,16 +34,8 @@ public class TriggerBotOverlay extends BaseOverlayButton {
     private long nextAttackAt = 0L;
     private long lastGateLogAt = 0L;
 
-    // Поведение атаки (берётся из настроек модуля и кешируется).
-    private int reactionDelayMs = 280;
-    private int reactionJitterMs = 70;
-    private int attackIntervalMs = 620;
-    private int attackIntervalJitterMs = 170;
-    private int skipChancePercent = 6;
-    private boolean humanizationEnabled = true;
+    // v9 TriggerBot cadence comes only from CPS 1..20 in native code.
     private boolean onlyCrit = false;
-    private float triggerRange = 3.0f;
-    private float triggerTolerance = 0.03f;
 
     // Native trigger решает, когда бить (цель/LOS/тайминг). Финальный удар
     // выполняется настоящим touch/кликом, чтобы сервер видел input игрока.
@@ -115,31 +107,18 @@ public class TriggerBotOverlay extends BaseOverlayButton {
     }
 
     private void applyNativeSettings(InbuiltModManager manager) {
-        triggerRange = manager.getTriggerBotRange();
-        triggerTolerance = manager.getTriggerBotTolerance();
-        reactionDelayMs = manager.getTriggerBotDelay();
-        reactionJitterMs = manager.getTriggerBotReactionJitter();
-        attackIntervalMs = manager.getTriggerBotInterval();
-        attackIntervalJitterMs = manager.getTriggerBotIntervalJitter();
-        skipChancePercent = manager.getTriggerBotSkipChance();
-        humanizationEnabled = manager.isTriggerBotHumanization();
         onlyCrit = manager.isTriggerBotOnlyCrit()
                 || (manager.isAimAssistKillaura() && manager.isKillauraOnlyCrit());
 
-        // Настройки самого триггера (не трогаем параметры aim assist, чтобы
-        // модули не перезаписывали друг друга).
-        AimAssistMod.setTriggerDelay(reactionDelayMs);
-        AimAssistMod.setTriggerInterval(attackIntervalMs);
+        // v9: only CPS 1..20 drives attack spacing; delay/interval/jitter/
+        // reach/tolerance/skip controls are intentionally not sent.
         AimAssistMod.setTriggerCps(manager.getTriggerBotCpsMin(), manager.getTriggerBotCpsMax());
         AimAssistMod.setTriggerRandomize(manager.isTriggerBotRandomize());
         AimAssistMod.setTriggerAutoJump(manager.isTriggerBotAutoJump());
-        AimAssistMod.setTriggerRange(triggerRange);
-        AimAssistMod.setTriggerTolerance(triggerTolerance);
         AimAssistMod.setTriggerTargetPlayers(manager.isTriggerBotTargetPlayers());
         AimAssistMod.setTriggerTargetMobs(manager.isTriggerBotTargetMobs());
         AimAssistMod.setOnlyCrit(onlyCrit);
-        AimAssistMod.setTargetLock(manager.isAimAssistTargetLock());
-        AimAssistMod.setAttackMissChance(skipChancePercent / 100.0f);
+        AimAssistMod.setAttackMissChance(0.0f);
         AimAssistMod.setAntiBot(manager.isTriggerBotAntiBot());
         AimAssistMod.setRandomAimPoint(manager.isTriggerBotRandomPoint());
         AimAssistMod.setExternalAttack(false);

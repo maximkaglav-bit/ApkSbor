@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <string>
 #include <cstring>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -131,8 +132,9 @@ constexpr uintptr_t kItemStackItem = 0x08;
 constexpr uintptr_t kItemStackAux = 0x20;
 constexpr uintptr_t kItemStackCount = 0x22;
 // After the server mirrors the hidden open it resends the container snapshot
-// with fresh net ids. Give the descriptor packet a few milliseconds to land so
-// the request does not go out with the previous swap's ids.
+// with fresh net ids. Submission is event-driven on that snapshot arrival;
+// this timeout is only the fallback for a server that sends no fresh snapshot,
+// so the request does not go out with previous stack ids while one is in flight.
 constexpr int64_t kOpenSettleMs = 15;
 constexpr int64_t kOpenAckTimeoutMs = 3000;
 constexpr int64_t kScanWaitMs = 1500;
@@ -169,6 +171,7 @@ struct PendingSwap {
   int32_t firstNet = 0;
   int32_t secondNet = 0;
   int32_t request = 0;
+  int64_t begunAt = 0;
   int64_t started = 0;
   int64_t submittedAt = 0;
   bool submitted = false;
@@ -196,6 +199,7 @@ struct InventorySession {
   int64_t touched = 0;
   int64_t lateUntil = 0;
   int lateRecloses = 0;
+  uint64_t openSnapshotSeq = 0;
 };
 
 struct RetiredRequest {
@@ -220,6 +224,9 @@ struct ServerStack {
 
 std::array<ServerStack, 36> g_serverInv{};
 ServerStack g_serverOffhand{};
+uint64_t g_snapshotSequence = 0;
+std::array<uint64_t, 36> g_invSlotSnapshotSeq{};
+uint64_t g_offhandSnapshotSeq = 0;
 
 struct RegistryDef {
   std::string name;
@@ -240,6 +247,7 @@ InventorySession g_session;
 std::deque<RetiredRequest> g_retired;
 std::deque<int64_t> g_closeReplies;
 int64_t g_manualOpenUntil = 0;
+std::thread::id g_gameThread{};
 int32_t g_nextRequest = -1500000001;
 bool g_hooksInstalled = false;
 bool g_hooksReady = false;
@@ -309,6 +317,7 @@ int stackCount(const void *stack);
 bool openHiddenInventory(void *player, uintptr_t base, void *sender);
 bool closeHiddenInventory(uintptr_t base, void *sender, uint8_t container);
 void notifyOffhand(void *player);
+bool snapshotFreshForTask(const PendingSwap &task);
 void advanceHiddenSession();
 bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
                         Pending kind, int destSlot);
@@ -1320,6 +1329,7 @@ bool closeHiddenInventory(uintptr_t base, void *sender, uint8_t container) {
 }
 
 bool rawSwapStacks(void *a, void *b);
+void finishPendingLocked(const char *reason);
 
 void pruneRetired(int64_t now) {
   while (!g_retired.empty() && g_retired.front().expires <= now) {
@@ -1568,8 +1578,22 @@ bool suppressIncomingOpen(void *packet) {
         !g_pending.openAcknowledged) {
       g_pending.openAcknowledged = true;
       g_pending.started = now;
+      diagLog(kTag,
+              "hidden open acknowledged t=%lldms snapshotsSinceOpen=%llu",
+              static_cast<long long>(g_pending.begunAt
+                                         ? now - g_pending.begunAt
+                                         : 0),
+              static_cast<unsigned long long>(g_snapshotSequence -
+                                              g_session.openSnapshotSeq));
+      // If the required fresh snapshot already arrived (possibly before this
+      // ack) and the callback is on the game thread, try to send right now.
+      if (g_gameThread != std::thread::id{} &&
+          std::this_thread::get_id() == g_gameThread) {
+        advanceHiddenSession();
+      }
+    } else {
+      diagLog(kTag, "hidden open acknowledged");
     }
-    diagLog(kTag, "hidden open acknowledged");
     return true;
   }
   if (container == 0 && type == 0xff && !g_session.open && owned &&
@@ -1798,28 +1822,59 @@ bool suppressIncomingResponse(void *packet) {
   // screen and can lock the offhand slot. Unrelated responses stay intact and
   // are forwarded to the native handler.
   uintptr_t write = begin;
+  bool failed = false;
+  bool responseReady = false;
   for (uintptr_t entry = begin; entry < end; entry += 0x30) {
     unsigned char data[0x30]{};
-    if (!aimbot::mem::read(entry, data, sizeof(data))) return false;
+    if (!aimbot::mem::read(entry, data, sizeof(data))) {
+      failed = true;
+      break;
+    }
     const int32_t request = *reinterpret_cast<const int32_t *>(data + 0x10);
     const bool current = haveCurrent && request == g_pending.request;
     const bool retired = request != 0 && isRetired(request, now);
-    if (current) applyResponseEntry(data, now);
+    if (current) {
+      applyResponseEntry(data, now);
+      if (g_pending.active && g_pending.request == request &&
+          g_pending.response >= 0) {
+        responseReady = true;
+      }
+    }
     if (current || retired) continue;
-    if (write != entry) {
-      if (!aimbot::mem::write(write, data, sizeof(data))) return false;
+    if (write != entry &&
+        !aimbot::mem::write(write, data, sizeof(data))) {
+      failed = true;
+      break;
     }
     write += 0x30;
   }
-  if (write == begin) return true; // all entries were ours; swallow packet
-  if (write != end) {
-    const uintptr_t packetBytes =
-        reinterpret_cast<uintptr_t>(static_cast<unsigned char *>(packet));
-    if (!aimbot::mem::write(packetBytes + 0x38, &write, sizeof(write))) {
-      return false;
+  bool drop = false;
+  if (!failed) {
+    if (write == begin) {
+      drop = true; // all entries were ours; swallow packet
+    } else if (write != end) {
+      const uintptr_t packetBytes =
+          reinterpret_cast<uintptr_t>(static_cast<unsigned char *>(packet));
+      if (!aimbot::mem::write(packetBytes + 0x38, &write, sizeof(write))) {
+        failed = true;
+      }
     }
   }
-  return false;
+  const bool onGameThread = std::this_thread::get_id() == g_gameThread;
+  if (!failed && responseReady && g_pending.active && g_pending.submitted &&
+      g_pending.response >= 0 && onGameThread) {
+    // Complete and release the hidden session in the response callback instead
+    // of waiting for the next ClientInstance::update frame. If the game
+    // delivers packets on another thread, the next update finishes it safely.
+    const int32_t requestId = g_pending.request;
+    const int64_t begunAt = g_pending.begunAt;
+    finishPendingLocked("response");
+    diagLog(kTag,
+            "response completed immediately req=%d active=%d total=%lldms",
+            requestId, g_pending.active ? 1 : 0,
+            static_cast<long long>(begunAt ? nowMs() - begunAt : -1));
+  }
+  return !failed && drop;
 }
 
 bool submitPendingRequestLocked() {
@@ -2022,24 +2077,39 @@ bool submitPendingRequestLocked() {
   // Mark the request in flight before sending. A local/loopback server can
   // answer inside sendToServer, and an unclaimed ItemStackResponse would then
   // be forwarded to the native manager that never issued the request.
+  const int32_t requestId = task.request;
+  const int64_t submitAt = nowMs();
+  const int64_t begunAt = task.begunAt;
+  const int64_t ackToSend =
+      task.openAcknowledged && task.started > 0 ? submitAt - task.started : -1;
   task.submitted = true;
-  task.submittedAt = nowMs();
+  task.submittedAt = submitAt;
   const bool sent = sendToServer(g_session.sender, packet);
   if (!sent) {
     task.submitted = false;
     task.submittedAt = 0;
-    diagLog(kTag, "submit: raw send failed req=%d sender=%p", task.request,
+    diagLog(kTag, "submit: raw send failed req=%d sender=%p", requestId,
             g_session.sender);
     return false;
   }
   // The loopback send may retain the packet asynchronously. Hand ownership
   // over instead of freeing packet/data/actionCore here.
+  if (!g_pending.active || g_pending.request != requestId) {
+    // A loopback server answered synchronously; the response handler already
+    // accepted/finished the task and released the hidden session.
+    diagLog(kTag, "submit raw: req=%d completed synchronously t=%lldms",
+            requestId,
+            static_cast<long long>(begunAt ? submitAt - begunAt : -1));
+    return true;
+  }
   diagLog(kTag,
           "submit raw: req=%d data=%p action=%p first=%u/%u id=%d "
-          "second=%u/%u id=%d sent=1",
-          task.request, static_cast<void *>(data),
+          "second=%u/%u id=%d sent=1 t=%lldms ackToSend=%lldms",
+          requestId, static_cast<void *>(data),
           static_cast<void *>(actionCore), firstContainer, task.firstRequestSlot,
-          firstId, secondContainer, task.secondRequestSlot, secondId);
+          firstId, secondContainer, task.secondRequestSlot, secondId,
+          static_cast<long long>(begunAt ? submitAt - begunAt : -1),
+          static_cast<long long>(ackToSend));
   return true;
 }
 
@@ -2247,21 +2317,23 @@ void finishPendingLocked(const char *reason) {
   }
   void *first = nullptr;
   void *second = nullptr;
-  if (task.inventory) {
-    first = task.kind == Pending::On
-                ? itemAt(task.inventory, task.sourceSlot)
-                : const_cast<void *>(offhandItem(task.player));
-    second = task.kind == Pending::On
-                 ? (task.destSlot >= 0
-                        ? itemAt(task.inventory, task.destSlot)
-                        : const_cast<void *>(offhandItem(task.player)))
-                 : itemAt(task.inventory, task.sourceSlot);
-  }
-  if (!first && task.kind == Pending::Off) {
-    first = const_cast<void *>(offhandItem(task.player));
-  }
-  if (!second && task.kind == Pending::On) {
-    second = const_cast<void *>(offhandItem(task.player));
+  if (!task.packetOnly) {
+    if (task.inventory) {
+      first = task.kind == Pending::On
+                  ? itemAt(task.inventory, task.sourceSlot)
+                  : const_cast<void *>(offhandItem(task.player));
+      second = task.kind == Pending::On
+                   ? (task.destSlot >= 0
+                          ? itemAt(task.inventory, task.destSlot)
+                          : const_cast<void *>(offhandItem(task.player)))
+                   : itemAt(task.inventory, task.sourceSlot);
+    }
+    if (!first && task.kind == Pending::Off) {
+      first = const_cast<void *>(offhandItem(task.player));
+    }
+    if (!second && task.kind == Pending::On) {
+      second = const_cast<void *>(offhandItem(task.player));
+    }
   }
   SlotResult firstRes = task.firstResult;
   SlotResult secondRes = task.secondResult;
@@ -2380,9 +2452,12 @@ void finishPendingLocked(const char *reason) {
   }
   g_pendingSide.clear();
 
-  diagLog(kTag, "finish kind=%d accepted=%d response=%d timeout=%d reason=%s",
+  diagLog(kTag,
+          "finish kind=%d accepted=%d response=%d timeout=%d reason=%s "
+          "total=%lldms",
           static_cast<int>(task.kind), accepted ? 1 : 0, task.response,
-          timedOut ? 1 : 0, reason);
+          timedOut ? 1 : 0, reason,
+          static_cast<long long>(task.begunAt ? nowMs() - task.begunAt : -1));
   if (g_session.open) {
     releaseSessionLocked();
   } else {
@@ -2399,6 +2474,26 @@ void finishPendingLocked(const char *reason) {
   }
   if (task.submitted) retireRequest(task.request, nowMs());
   g_pending = PendingSwap{};
+}
+
+// True when the server has refreshed the exact slots this request will use
+// since the hidden open was sent. Per-slot sequence numbers matter because a
+// hotbar-only or main-inventory-only update must not mark an unrelated slot as
+// fresh and let a stale stack net id go out.
+bool snapshotFreshForTask(const PendingSwap &task) {
+  const auto slotFresh = [&](int slot) {
+    return slot >= 0 && slot < static_cast<int>(g_invSlotSnapshotSeq.size()) &&
+           g_invSlotSnapshotSeq[slot] > g_session.openSnapshotSeq;
+  };
+  const bool offhandFresh =
+      g_offhandSnapshotSeq > g_session.openSnapshotSeq;
+  const bool destOccupied =
+      task.secondNet > 0 || task.secondCount > 0;
+  if (task.kind == Pending::On) {
+    return slotFresh(task.sourceSlot) && (!destOccupied || offhandFresh);
+  }
+  return offhandFresh &&
+         (!destOccupied || slotFresh(task.sourceSlot));
 }
 
 void advanceHiddenSession() {
@@ -2436,10 +2531,6 @@ void advanceHiddenSession() {
   }
   if (!task.submitted && task.response < 0) {
     if (task.packetOnly) {
-      if (task.ownsScreen && task.openAcknowledged &&
-          now - task.started < kOpenSettleMs) {
-        return;
-      }
       if (task.ownsScreen && !task.openAcknowledged) {
         if (now - task.started < kOpenAckTimeoutMs) return;
         diagLog(kTag, "direct open ack timeout, submitting without ack");
@@ -2447,6 +2538,23 @@ void advanceHiddenSession() {
       if (!resolveScanLocked(task)) {
         // response 254 means the refreshed snapshot still has no configured
         // item; finishPendingLocked turns that into the "not found" result.
+      } else if (task.ownsScreen && task.openAcknowledged &&
+                 !snapshotFreshForTask(task)) {
+        // Resolved using old ids. Wait for the exact source/destination slots
+        // to refresh; the timeout is only for servers that resend no snapshot.
+        if (now - task.started < kOpenSettleMs) return;
+        const bool invSlotFresh =
+            task.sourceSlot >= 0 &&
+            task.sourceSlot <
+                static_cast<int>(g_invSlotSnapshotSeq.size()) &&
+            g_invSlotSnapshotSeq[task.sourceSlot] >
+                g_session.openSnapshotSeq;
+        diagLog(kTag,
+                "snapshot settle fallback after %lldms slot=%d invSlotFresh=%d "
+                "offhandFresh=%d",
+                static_cast<long long>(now - task.started), task.sourceSlot,
+                invSlotFresh ? 1 : 0,
+                g_offhandSnapshotSeq > g_session.openSnapshotSeq ? 1 : 0);
       } else if (!submitPendingRequestLocked()) {
         task.response = 255;
       }
@@ -2704,6 +2812,7 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
     task.secondCount = destSnap->count;
   }
   task.started = nowMs();
+  task.begunAt = task.started;
 
   g_pending = task;
   g_manualOpenUntil = 0;
@@ -2716,6 +2825,7 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
   g_session.closeAckPending = false;
   g_session.lateUntil = 0;
   g_session.touched = task.started;
+  g_session.openSnapshotSeq = g_snapshotSequence;
   if (task.ownsScreen) {
     if (!openHiddenInventory(player, base, sender)) {
       diagLog(kTag, "begin: hidden open send failed");
@@ -2770,6 +2880,7 @@ bool beginScanRefresh(void *player, void *inventory) {
   g_nextRequest -= 2;
   if (g_nextRequest < -2000000000) g_nextRequest = -1500000001;
   task.started = nowMs();
+  task.begunAt = task.started;
 
   g_pending = task;
   g_manualOpenUntil = 0;
@@ -2782,6 +2893,7 @@ bool beginScanRefresh(void *player, void *inventory) {
   g_session.closeAckPending = false;
   g_session.lateUntil = 0;
   g_session.touched = task.started;
+  g_session.openSnapshotSeq = g_snapshotSequence;
   if (!openHiddenInventory(player, base, sender)) {
     diagLog(kTag, "scan refresh: hidden open send failed");
     g_session = InventorySession{};
@@ -3004,6 +3116,7 @@ void probeHandle(int idx, void *self, void *networkIdentifier,
         if (begin && end > begin && (end - begin) % 0x50 == 0) {
           const size_t count = (end - begin) / 0x50;
           std::lock_guard<std::recursive_mutex> lock(g_mutex);
+          const uint64_t sequenceBefore = g_snapshotSequence;
           const auto copyDesc = [&](ServerStack &entry, uintptr_t descPtr,
                                     int localIndex, bool offhandSlot) {
             entry = ServerStack{};
@@ -3038,6 +3151,7 @@ void probeHandle(int idx, void *self, void *networkIdentifier,
               }
               ServerStack &entry = g_serverInv[slot];
               copyDesc(entry, begin + i * 0x50, slot, false);
+              g_invSlotSnapshotSeq[slot] = g_snapshotSequence;
               if (entry.present) {
                 diagLog(kTag,
                         "desc inv slot=%d count=%d net=%d name=%s custom=%s "
@@ -3049,22 +3163,42 @@ void probeHandle(int idx, void *self, void *networkIdentifier,
             }
           };
           if (container == 0 && count == 36) {
+            ++g_snapshotSequence;
             for (auto &entry : g_serverInv) entry = ServerStack{};
+            g_invSlotSnapshotSeq.fill(g_snapshotSequence);
             fillRange(0, 36);
           } else if (container == 0 && count == 9) {
-            for (int i = 0; i < 9; ++i) g_serverInv[i] = ServerStack{};
+            ++g_snapshotSequence;
+            for (int i = 0; i < 9; ++i) {
+              g_serverInv[i] = ServerStack{};
+              g_invSlotSnapshotSeq[i] = g_snapshotSequence;
+            }
             fillRange(0, 9);
           } else if (container == 0 && count == 27) {
-            for (int i = 9; i < 36; ++i) g_serverInv[i] = ServerStack{};
+            ++g_snapshotSequence;
+            for (int i = 9; i < 36; ++i) {
+              g_serverInv[i] = ServerStack{};
+              g_invSlotSnapshotSeq[i] = g_snapshotSequence;
+            }
             fillRange(9, 27);
           } else if (container == 28) {
-            for (int i = 0; i < 9; ++i) g_serverInv[i] = ServerStack{};
+            ++g_snapshotSequence;
+            for (int i = 0; i < 9; ++i) {
+              g_serverInv[i] = ServerStack{};
+              g_invSlotSnapshotSeq[i] = g_snapshotSequence;
+            }
             fillRange(0, count);
           } else if (container == 29) {
-            for (int i = 9; i < 36; ++i) g_serverInv[i] = ServerStack{};
+            ++g_snapshotSequence;
+            for (int i = 9; i < 36; ++i) {
+              g_serverInv[i] = ServerStack{};
+              g_invSlotSnapshotSeq[i] = g_snapshotSequence;
+            }
             fillRange(9, count);
           } else if (container == 34 || container == 119) {
+            ++g_snapshotSequence;
             copyDesc(g_serverOffhand, begin, -1, true);
+            g_offhandSnapshotSeq = g_snapshotSequence;
             if (g_serverOffhand.present) {
               diagLog(kTag,
                       "desc offhand count=%d net=%d name=%s custom=%s "
@@ -3077,6 +3211,15 @@ void probeHandle(int idx, void *self, void *networkIdentifier,
           } else {
             diagLog(kTag, "desc cont=%u count=%zu unhandled", container,
                     count);
+          }
+          const bool snapshotUpdated = g_snapshotSequence != sequenceBefore;
+          if (snapshotUpdated && g_pending.active && !g_pending.submitted &&
+              g_pending.openAcknowledged && g_pending.packetOnly &&
+              g_gameThread != std::thread::id{} &&
+              std::this_thread::get_id() == g_gameThread) {
+            // The required fresh snapshot just landed in this handler. Submit
+            // now instead of waiting for the next ClientInstance::update.
+            advanceHiddenSession();
           }
         }
       } else if (id == 0x32) {
@@ -3250,6 +3393,9 @@ void InventorySwap::request(bool enabled) {
 void InventorySwap::update() {
   advanceHiddenSession();
   std::lock_guard<std::recursive_mutex> lock(g_mutex);
+  if (g_gameThread == std::thread::id{}) {
+    g_gameThread = std::this_thread::get_id();
+  }
   if (g_pending.active || g_session.open || g_session.closeAckPending ||
       nowMs() < g_session.lateUntil) {
     return;

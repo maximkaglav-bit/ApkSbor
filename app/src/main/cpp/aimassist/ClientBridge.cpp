@@ -73,6 +73,7 @@ MovementSetContextFn g_movementSetContext = nullptr;
 MovementPacketFn g_movementAuthInput = nullptr;
 MovementTickFn g_movementPreTick = nullptr;
 MovementTickFn g_movementPostTick = nullptr;
+MovementTickFn g_movementFrame = nullptr;
 
 struct SpeedmodSymbolQuery {
   const char *name;
@@ -110,7 +111,7 @@ void *lookupSpeedmodSymbol(const char *name) {
 
 void resolveMovementCallbacks() {
   if (g_movementSetContext && g_movementAuthInput && g_movementPreTick &&
-      g_movementPostTick) {
+      g_movementPostTick && g_movementFrame) {
     return;
   }
   static std::atomic<int64_t> lastAttemptMs{0};
@@ -135,6 +136,10 @@ void resolveMovementCallbacks() {
   if (!g_movementPostTick) {
     g_movementPostTick = reinterpret_cast<MovementTickFn>(
         lookupSpeedmodSymbol("movementNativePostTick"));
+  }
+  if (!g_movementFrame) {
+    g_movementFrame = reinterpret_cast<MovementTickFn>(
+        lookupSpeedmodSymbol("movementNativeFrame"));
   }
 }
 
@@ -162,6 +167,7 @@ std::atomic<bool> g_ctlScanStarted{false};
 std::atomic<bool> g_initialized{false};
 std::atomic<bool> g_hooksInstalled{false};
 std::atomic<bool> g_movementHooksInstalled{false};
+std::atomic<bool> g_normalTickHookInstalled{false};
 std::atomic<bool> g_authInputHookInstalled{false};
 std::atomic<bool> g_aimReady{false};
 std::mutex g_initMutex;
@@ -1324,12 +1330,14 @@ void *clientUpdateDetour(void *client, bool value, bool second) {
       g_localPlayer.store(isLiveActor(localPlayer) ? localPlayer : nullptr,
                           std::memory_order_release);
     }
+    void *localPlayer = g_localPlayer.load(std::memory_order_relaxed);
     if (g_movementSetContext) {
       g_movementSetContext(
-          client, g_localPlayer.load(std::memory_order_relaxed),
+          client, localPlayer,
           reinterpret_cast<void *>(g_gameModeDirect.load(
               std::memory_order_relaxed)));
     }
+    if (g_movementFrame && localPlayer) g_movementFrame(localPlayer);
     // Скан touch-HUD (кнопка атаки) удалён: он читал гигабайты памяти в
     // фоне, из-за чего Android вешал ANR при старте, и относился к способу
     // «нажимать кнопку», который не используется.
@@ -1574,6 +1582,10 @@ void normalTickDetour(void *actor) {
     g_normalTickOriginal(actor);
   }
   if (isLocal) {
+    // TriggerBot attacks immediately after the vanilla local tick, using the
+    // same view/position that this tick's PlayerAuthInput sent, before any
+    // post-tick movement module can change state.
+    if (aimReady) AimAssist::instance().processTriggerTick(actor);
     if (g_movementPostTick) g_movementPostTick(actor);
     if (aimReady) {
       // Killaura20 calls interactEntity from the player_auth_input handler,
@@ -1680,22 +1692,11 @@ bool ClientBridge::initialize() {
     g_getLocalPlayer = reinterpret_cast<GetLocalPlayerFn>(getLocalPlayer);
   }
 
-  // Movement is useful even if one of the aim-only signatures fails on a
-  // game revision. Install the movement-critical hooks as soon as their three
-  // signatures resolve, and let the full aim path attach later.
-  const bool movementCoreReady =
-      validGameFn(normalTick) && validGameFn(clientUpdate) &&
-      validGameFn(getLocalPlayer);
-  if (movementCoreReady) {
+  // Movement is driven from ClientInstance::update every frame. normalTick
+  // is optional: when its signature or hook fails, speedmod's frame fallback
+  // still drives Step/Speed and the InventoryMove 20 Hz path.
+  if (validGameFn(clientUpdate) && validGameFn(getLocalPlayer)) {
     if (!g_movementHooksInstalled.load(std::memory_order_acquire)) {
-      if (pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(normalTick),
-                           reinterpret_cast<pl::memory::FuncPtr>(
-                               &normalTickDetour),
-                           reinterpret_cast<pl::memory::FuncPtr *>(
-                               &g_normalTickOriginal)) != 0) {
-        aimbot::diagLog(kTag, "normalTick hook failed");
-        return false;
-      }
       if (pl::memory::hook(
               reinterpret_cast<pl::memory::FuncPtr>(clientUpdate),
               reinterpret_cast<pl::memory::FuncPtr>(&clientUpdateDetour),
@@ -1706,7 +1707,25 @@ bool ClientBridge::initialize() {
       }
       g_movementHooksInstalled.store(true, std::memory_order_release);
     }
+    if (validGameFn(normalTick) &&
+        !g_normalTickHookInstalled.load(std::memory_order_acquire)) {
+      if (pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(normalTick),
+                           reinterpret_cast<pl::memory::FuncPtr>(
+                               &normalTickDetour),
+                           reinterpret_cast<pl::memory::FuncPtr *>(
+                               &g_normalTickOriginal)) != 0) {
+        aimbot::diagLog(kTag,
+                        "normalTick hook failed; frame fallback remains");
+      } else {
+        g_normalTickHookInstalled.store(true, std::memory_order_release);
+      }
+    }
     ensureAuthInputHook();
+  } else if (!validGameFn(clientUpdate) || !validGameFn(getLocalPlayer)) {
+    aimbot::diagLog(kTag,
+                    "movement hooks unavailable: update=%p local=%p",
+                    reinterpret_cast<void *>(clientUpdate),
+                    reinterpret_cast<void *>(getLocalPlayer));
   }
 
   if (!validGameFn(normalTick) || !validGameFn(clientUpdate) ||
@@ -1738,14 +1757,6 @@ bool ClientBridge::initialize() {
 
   if (!g_hooksInstalled.load(std::memory_order_acquire)) {
     if (!g_movementHooksInstalled.load(std::memory_order_acquire)) {
-      if (pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(normalTick),
-                           reinterpret_cast<pl::memory::FuncPtr>(
-                               &normalTickDetour),
-                           reinterpret_cast<pl::memory::FuncPtr *>(
-                               &g_normalTickOriginal)) != 0) {
-        aimbot::diagLog(kTag, "normalTick hook failed");
-        return false;
-      }
       if (pl::memory::hook(
               reinterpret_cast<pl::memory::FuncPtr>(clientUpdate),
               reinterpret_cast<pl::memory::FuncPtr>(&clientUpdateDetour),
@@ -1755,6 +1766,17 @@ bool ClientBridge::initialize() {
         return false;
       }
       g_movementHooksInstalled.store(true, std::memory_order_release);
+    }
+    if (!g_normalTickHookInstalled.load(std::memory_order_acquire)) {
+      if (pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(normalTick),
+                           reinterpret_cast<pl::memory::FuncPtr>(
+                               &normalTickDetour),
+                           reinterpret_cast<pl::memory::FuncPtr *>(
+                               &g_normalTickOriginal)) != 0) {
+        aimbot::diagLog(kTag, "normalTick hook failed");
+        return false;
+      }
+      g_normalTickHookInstalled.store(true, std::memory_order_release);
     }
     // Хук обработчика атак: надёжно достаёт настоящий GameMode (attackListDetour).
     const MapsInfo maps = readMaps();
@@ -2087,131 +2109,73 @@ bool ClientBridge::getEyePosition(void *player, Vec3 &out) const {
 }
 
 void *ClientBridge::getGameMode() const {
-  // ПРЯМОЙ источник (подтверждён хуком удара в логе 16):
-  //   gm+0x8 (Level/owner) == g_localPlayer
-  //   [g_localPlayer + 0xA08] == gm
-  // То есть GameMode лежит в [level+0xA08] — ровно то, что делает геттер
-  // 0x102095c4 (ldr x0,[x0,#0xa08]). Читаем напрямую: без удара, без хука,
-  // без фонового скана. Отбрасываем только если vtable не в libminecraftpe.
-  {
-    const uintptr_t lvl = reinterpret_cast<uintptr_t>(
-        g_localPlayer.load(std::memory_order_acquire));
-    if (lvl) {
+  // ClientInstance::getGameMode (0x102095c4) is exactly
+  // `ldr x0,[x0,#0xa08]; ret`; GameMode lives at [ClientInstance+0xA08].
+  // LocalPlayer+0xA08 is unrelated and produced a non-GameMode pointer.
+  const auto validGameMode = [](uintptr_t gm) -> bool {
+    if (gm == 0 || !isPlausiblePointer(gm)) return false;
+    uintptr_t vt = 0;
+    uintptr_t slot = 0;
+    return safeRead(gm, vt) &&
+           mem::isGameAddress(reinterpret_cast<const void *>(vt)) &&
+           safeRead(vt + offsets::kGameModeAttackSlot * sizeof(uintptr_t),
+                    slot) &&
+           mem::isGameAddress(reinterpret_cast<const void *>(slot));
+  };
+
+  void *client = getClientInstance();
+  if (client) {
+    const uintptr_t clientAddr = reinterpret_cast<uintptr_t>(client);
+    uintptr_t gm = 0;
+    if (safeRead(clientAddr + offsets::kClientInstanceGameMode, gm) &&
+        validGameMode(gm)) {
+      g_gameModeDirect.store(gm, std::memory_order_release);
+      return reinterpret_cast<void *>(gm);
+    }
+  }
+
+  // Native-attack hook cache is a GameMode known to have been used by the
+  // game itself; still require a live game vtable and attack slot.
+  const uintptr_t cachedDirect =
+      g_gameModeDirect.load(std::memory_order_acquire);
+  if (validGameMode(cachedDirect)) {
+    return reinterpret_cast<void *>(cachedDirect);
+  }
+
+  if (client) {
+    const uintptr_t clientAddr = reinterpret_cast<uintptr_t>(client);
+    const uintptr_t cachedOffset =
+        g_gameModeOffset.load(std::memory_order_acquire);
+    if (cachedOffset != 0) {
       uintptr_t gm = 0;
-      uintptr_t vt = 0;
-      if (safeRead(lvl + offsets::kClientInstanceGameMode, gm) && gm &&
-          safeRead(gm, vt) &&
-          mem::isGameAddress(reinterpret_cast<const void *>(vt))) {
-        static bool s_logged = false;
-        if (!s_logged) {
-          s_logged = true;
-          uintptr_t l2 = 0, aux = 0;
-          uint8_t fl = 0xFF;
-          safeRead(gm + offsets::kGameModeOwner, l2);
-          safeRead(gm + offsets::kGameModeAux, aux);
-          safeRead(gm + offsets::kGameModeBool, fl);
-          aimbot::diagLog(kTag,
-                          "gm direct: level=%p [level+0x%zx]=%p vt=%p "
-                          "lvl=%p aux=%p flag=%u",
-                          reinterpret_cast<void *>(lvl),
-                          static_cast<size_t>(offsets::kClientInstanceGameMode),
-                          reinterpret_cast<void *>(gm),
-                          reinterpret_cast<void *>(vt),
-                          reinterpret_cast<void *>(l2),
-                          reinterpret_cast<void *>(aux),
-                          static_cast<unsigned>(fl));
-        }
+      if (safeRead(clientAddr + cachedOffset, gm) && validGameMode(gm)) {
         return reinterpret_cast<void *>(gm);
+      }
+      g_gameModeOffset.store(0, std::memory_order_release);
+    }
+    uintptr_t known = 0;
+    if (safeRead(clientAddr + offsets::kClientInstanceGameMode, known) &&
+        validGameMode(known)) {
+      g_gameModeOffset.store(offsets::kClientInstanceGameMode,
+                             std::memory_order_release);
+      return reinterpret_cast<void *>(known);
+    }
+    static uint64_t s_probeCounter = 0;
+    static int64_t s_lastProbeMs = 0;
+    const int64_t now =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (s_probeCounter < 3 || now - s_lastProbeMs >= 15000) {
+      s_lastProbeMs = now;
+      ++s_probeCounter;
+      uintptr_t foundOffset = 0;
+      void *found = probeGameMode(clientAddr, foundOffset);
+      if (found && validGameMode(reinterpret_cast<uintptr_t>(found))) {
+        g_gameModeOffset.store(foundOffset, std::memory_order_release);
+        return found;
       }
     }
   }
-
-  void *client = getClientInstance();
-  if (!client) return nullptr;
-  const uintptr_t clientAddr = reinterpret_cast<uintptr_t>(client);
-
-  const auto valid = [](uintptr_t gameMode) -> bool {
-    return gameMode != 0 && isPlausiblePointer(gameMode) &&
-           isGameModeObject(gameMode);
-  };
-
-  // Уже найденный объект (кэш). Владелец мог быть не наш ClientInstance,
-  // поэтому здесь достаточно проверки по vtable.
-  const uintptr_t cachedDirect =
-      g_gameModeDirect.load(std::memory_order_acquire);
-  if (cachedDirect != 0) {
-    // Сюда попадает только GameMode, который игра сама передала в свой же
-    // обработчик удара 0x1009cba4. Значит это гарантированно валидный `this`
-    // для удара — принимаем без структурных проверок (они отсекали настоящий
-    // объект). Достаточно убедиться, что vtable лежит в libminecraftpe.
-    uintptr_t cachedVtable = 0;
-    if (safeRead(cachedDirect, cachedVtable) &&
-        mem::isGameAddress(reinterpret_cast<const void *>(cachedVtable))) {
-      return reinterpret_cast<void *>(cachedDirect);
-    }
-    g_gameModeDirect.store(0, std::memory_order_release);
-  }
-
-  // Поле ClientInstance+0xA08.
-  const uintptr_t cachedOffset =
-      g_gameModeOffset.load(std::memory_order_acquire);
-  if (cachedOffset != 0) {
-    uintptr_t gameMode = 0;
-    if (safeRead(clientAddr + cachedOffset, gameMode) && valid(gameMode)) {
-      return reinterpret_cast<void *>(gameMode);
-    }
-    g_gameModeOffset.store(0, std::memory_order_release);
-  }
-
-  uintptr_t known = 0;
-  if (safeRead(clientAddr + offsets::kClientInstanceGameMode, known) &&
-      valid(known)) {
-    g_gameModeOffset.store(offsets::kClientInstanceGameMode,
-                           std::memory_order_release);
-    return reinterpret_cast<void *>(known);
-  }
-
-  // Дорогой поиск — в фоновом потоке, чтобы не подвешивать кадр.
-  static uint64_t s_probeCounter = 0;
-  static int64_t s_lastProbeMs = 0;
-  const int64_t now =
-      std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::steady_clock::now().time_since_epoch())
-          .count();
-  if (s_probeCounter >= 3 || now - s_lastProbeMs < 15000) {
-    return nullptr;
-  }
-  s_lastProbeMs = now;
-  ++s_probeCounter;
-
-  uintptr_t slotValue = 0;
-  uintptr_t slotOwner = 0;
-  uintptr_t vtable = 0;
-  safeRead(clientAddr + offsets::kClientInstanceGameMode, slotValue);
-  safeRead(slotValue + offsets::kGameModeOwner, slotOwner);
-  safeRead(clientAddr, vtable);
-  aimbot::diagLog(kTag,
-                  "gm probe #%llu: slot[A08]=%p owner=%p client=%p vt=%p "
-                  "base=%p",
-                  static_cast<unsigned long long>(s_probeCounter),
-                  reinterpret_cast<void *>(slotValue),
-                  reinterpret_cast<void *>(slotOwner),
-                  reinterpret_cast<void *>(clientAddr),
-                  reinterpret_cast<void *>(vtable),
-                  reinterpret_cast<void *>(mem::gameBase(
-                      reinterpret_cast<const void *>(vtable))));
-
-  // Шаг 1: перебор полей в начале ClientInstance (дёшево, синхронно).
-  uintptr_t foundOffset = 0;
-  void *found = probeGameMode(clientAddr, foundOffset);
-  if (found) {
-    g_gameModeOffset.store(foundOffset, std::memory_order_release);
-    return found;
-  }
-
-  // Шаг 2: скан кучи больше не запускаем — структурные кандидаты оказались
-  // актёрами (ложные срабатывания). GameMode берём из хука удара
-  // (attackImplDetour) / обработчика списка атак (attackListDetour).
   return nullptr;
 }
 

@@ -361,13 +361,8 @@ public final class InbuiltModuleProvider {
     }
 
     private static boolean isTriggerTimingKey(String key) {
-        return CFG_TRIGGER_BOT_DELAY.equals(key)
-                || CFG_TRIGGER_BOT_REACTION_JITTER.equals(key)
-                || CFG_TRIGGER_BOT_INTERVAL.equals(key)
-                || CFG_TRIGGER_BOT_INTERVAL_JITTER.equals(key)
-                || CFG_TRIGGER_BOT_CPS_MIN.equals(key)
-                || CFG_TRIGGER_BOT_CPS_MAX.equals(key)
-                || CFG_TRIGGER_BOT_SKIP_CHANCE.equals(key);
+        return CFG_TRIGGER_BOT_CPS_MIN.equals(key)
+                || CFG_TRIGGER_BOT_CPS_MAX.equals(key);
     }
 
     private static JSONObject configCategory(Context context, String id, int titleRes) throws JSONException {
@@ -923,26 +918,6 @@ public final class InbuiltModuleProvider {
                     "650", "200", "3000",
                     String.valueOf(manager.getTargetEspHoldMs())));
         } else if (ModIds.TRIGGER_BOT.equals(modId)) {
-            configs.add(config(CFG_TRIGGER_BOT_DELAY,
-                    context.getString(R.string.mod_config_trigger_bot_delay),
-                    UnifiedMod.ConfigType.SLIDER_INT,
-                    "0", "0", "400",
-                    String.valueOf(manager.getTriggerBotDelay())));
-            configs.add(config(CFG_TRIGGER_BOT_REACTION_JITTER,
-                    context.getString(R.string.mod_config_trigger_bot_reaction_jitter),
-                    UnifiedMod.ConfigType.SLIDER_INT,
-                    "70", "0", "300",
-                    String.valueOf(manager.getTriggerBotReactionJitter())));
-            configs.add(config(CFG_TRIGGER_BOT_RANGE,
-                    context.getString(R.string.mod_config_trigger_bot_range),
-                    UnifiedMod.ConfigType.SLIDER_INT,
-                    "30", "20", "50",
-                    String.valueOf(manager.getTriggerBotRangeRaw())));
-            configs.add(config(CFG_TRIGGER_BOT_TOLERANCE,
-                    context.getString(R.string.mod_config_trigger_bot_tolerance),
-                    UnifiedMod.ConfigType.SLIDER_INT,
-                    "8", "0", "25",
-                    String.valueOf(manager.getTriggerBotToleranceRaw())));
             configs.add(config(CFG_TRIGGER_BOT_TARGET_PLAYERS,
                     context.getString(R.string.mod_config_trigger_bot_target_players),
                     UnifiedMod.ConfigType.TOGGLE,
@@ -953,30 +928,15 @@ public final class InbuiltModuleProvider {
                     UnifiedMod.ConfigType.TOGGLE,
                     "true", "", "",
                     String.valueOf(manager.isTriggerBotTargetMobs())));
-            configs.add(config(CFG_TRIGGER_BOT_HUMANIZATION,
-                    context.getString(R.string.mod_config_trigger_bot_humanization),
-                    UnifiedMod.ConfigType.TOGGLE,
-                    "true", "", "",
-                    String.valueOf(manager.isTriggerBotHumanization())));
-            configs.add(config(CFG_TRIGGER_BOT_INTERVAL,
-                    context.getString(R.string.mod_config_trigger_bot_interval),
-                    UnifiedMod.ConfigType.SLIDER_INT,
-                    "520", "520", "1200",
-                    String.valueOf(manager.getTriggerBotInterval())));
-            configs.add(config(CFG_TRIGGER_BOT_INTERVAL_JITTER,
-                    context.getString(R.string.mod_config_trigger_bot_interval_jitter),
-                    UnifiedMod.ConfigType.SLIDER_INT,
-                    "50", "0", "400",
-                    String.valueOf(manager.getTriggerBotIntervalJitter())));
             configs.add(config(CFG_TRIGGER_BOT_CPS_MIN,
                     context.getString(R.string.mod_config_trigger_bot_cps_min),
                     UnifiedMod.ConfigType.SLIDER_INT,
-                    "1", "1", "2",
+                    "10", "1", "20",
                     String.valueOf(manager.getTriggerBotCpsMin())));
             configs.add(config(CFG_TRIGGER_BOT_CPS_MAX,
                     context.getString(R.string.mod_config_trigger_bot_cps_max),
                     UnifiedMod.ConfigType.SLIDER_INT,
-                    "2", "1", "2",
+                    "12", "1", "20",
                     String.valueOf(manager.getTriggerBotCpsMax())));
             configs.add(config(CFG_TRIGGER_BOT_RANDOMIZE,
                     context.getString(R.string.mod_config_trigger_bot_randomize),
@@ -988,11 +948,6 @@ public final class InbuiltModuleProvider {
                     UnifiedMod.ConfigType.TOGGLE,
                     "false", "", "",
                     String.valueOf(manager.isTriggerBotAutoJump())));
-            configs.add(config(CFG_TRIGGER_BOT_SKIP_CHANCE,
-                    context.getString(R.string.mod_config_trigger_bot_skip_chance),
-                    UnifiedMod.ConfigType.SLIDER_INT,
-                    "1", "0", "50",
-                    String.valueOf(manager.getTriggerBotSkipChance())));
             configs.add(config(CFG_TRIGGER_BOT_ONLY_CRIT,
                     context.getString(R.string.mod_config_trigger_bot_only_crit),
                     UnifiedMod.ConfigType.TOGGLE,

@@ -101,12 +101,11 @@ struct Settings {
   float strength = 100.0f;
   bool triggerBot = false;
   int triggerDelayMs = 25;
-  // Пауза между ударами триггера (мс). Реакция берётся из triggerDelayMs.
-  int triggerIntervalMs = 520;
-  // TriggerBot CPS (1..2: Bedrock's 500 ms hurt immunity allows at most 2
-  // registered hits per second). Randomization picks a fresh value per hit.
-  int triggerCpsMin = 1;
-  int triggerCpsMax = 2;
+  // Legacy timing field; v9 schedules attacks solely from CPS 1..20.
+  int triggerIntervalMs = 0;
+  // v9: exact TriggerBot cadence range 1..20 CPS, no artificial floor.
+  int triggerCpsMin = 10;
+  int triggerCpsMax = 12;
   bool triggerRandomize = true;
   bool triggerAutoJump = false;
 
@@ -337,6 +336,7 @@ public:
   // native equivalent of ProtoHax rotationScheduler: the tick (travel, sprint,
   // packet) runs on the aim angle, then the real camera angle is restored.
   void prepareKillauraTick(void *player);
+  void processTriggerTick(void *player);
   void processKillauraAttack();
   void finishKillauraTick(void *player);
   void setRotationPatternPath(const std::string &path);
@@ -416,6 +416,12 @@ private:
                        float targetYaw, float targetPitch);
   void updateFastAimHand(const Settings &settings, float dt, int64_t now,
                          float &offYaw, float &offPitch);
+  // v9: slow within-session drift of aiming distribution shapes, and a
+  // reusable ballistic (open-loop) saccade planner used for both the primary
+  // acquisition and corrective saccades during tracking.
+  void driftAimSession();
+  bool planSaccade(float errYaw, float errPitch, float errMag, float tempo,
+                   bool primary);
   // Per-session human profile: distributions (not only the seed) must differ
   // between launches, otherwise long-run statistics become a fingerprint.
   void resetSessionProfile();
@@ -502,7 +508,7 @@ private:
 
   // Таймер атаки триггера. Живёт на игровом потоке (ClientInstance::update).
   int64_t m_triggerSinceMs = 0;
-  int64_t m_nextAttackAtMs = 0;
+  double m_nextAttackAtMs = 0.0;
   int m_triggerDelayForTargetMs = 0;
   void *m_triggerSinceActor = nullptr;
   // Last frame the trigger ray actually hit something; used to keep the
@@ -607,6 +613,14 @@ private:
   int64_t m_sessMouseGridDriftAt = 0;
   float m_sessTickCapDeg = 34.0f;
   float m_sessEngGridScale = 1.0f;
+  // v9: target attention / lock flexibility and aim-point placement.
+  float m_sessAttnNoise = 1.2f;
+  float m_sessStickiness = 0.50f;
+  float m_sessLockReevalLoMs = 1200.0f;
+  float m_sessLockReevalHiMs = 3600.0f;
+  float m_sessLockAdvLo = 4.0f;
+  float m_sessLockAdvHi = 9.0f;
+  float m_sessConeScale = 1.0f;
   // Manual click coordination. A manual swing must not overlap a module
   // attack, and the aim controller must stop moving the camera for a short
   // window so the rotation the server already has stays the rotation of the
@@ -653,6 +667,13 @@ private:
   // вверх-вниз вокруг уровня глаз.
   void *m_zoneActor = nullptr;
   float m_zoneFrac = 0.0f;
+  // Per-engagement off-centre body placement (half-width / height fractions),
+  // gliding slowly inside the hitbox instead of pinning its geometric centre.
+  void *m_bodyOffActor = nullptr;
+  float m_bodyOffX = 0.0f, m_bodyOffY = 0.0f, m_bodyOffZ = 0.0f;
+  float m_bodyWantX = 0.0f, m_bodyWantY = 0.0f, m_bodyWantZ = 0.0f;
+  float m_bodyOffTau = 1.0f;
+  int64_t m_nextBodyOffAt = 0;
 
   // Вертикальная скорость точки прицеливания: короткий упреждающий сдвиг,
   // чтобы EMA не отставала от прыжка/падения цели.
@@ -1074,6 +1095,20 @@ private:
   float m_faSaccadeDirYaw = 0.0f, m_faSaccadeDirPitch = 0.0f;
   float m_faSaccadeCurve = 0.0f;
   float m_faSaccadeCdf[33]{};
+  // v9 fast-aim motor state: discrete corrective saccades, non-exponential
+  // pursuit between them, tracking lag, tick-level variation and slow drift.
+  int64_t m_faNextCorrAt = 0;
+  float m_faCorrThresh = 0.55f;
+  float m_faPursuitGain = 1.8f;
+  float m_faPursuitArc = 0.0f;
+  float m_faTrackLagS = 0.03f;
+  float m_faCorePrevYaw = 0.0f, m_faCorePrevPitch = 0.0f;
+  int64_t m_faCorePrevMs = 0;
+  float m_faCoreVelYaw = 0.0f, m_faCoreVelPitch = 0.0f;
+  float m_faTickCapJitter = 1.0f;
+  float m_faLastEmitYaw = 0.0f, m_faLastEmitPitch = 0.0f;
+  int64_t m_faLastEmitAt = 0;
+  int64_t m_faNextDriftAt = 0;
 
   // ---- Killaura v2: natural visible aim, click and crit model ----
   struct KaV2State {

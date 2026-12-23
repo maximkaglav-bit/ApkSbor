@@ -163,6 +163,9 @@ bool g_baseTickHookAttempted = false;
 std::atomic_bool g_packetHookInstalled{false};
 std::atomic_bool g_packetBitsSeen{false};
 std::atomic<int64_t> g_packetBitsMs{0};
+std::atomic<int64_t> g_lastNormalTickMs{0};
+std::atomic<int64_t> g_lastInventoryApplyMs{0};
+std::atomic<int64_t> g_lastFallbackTickMs{0};
 uintptr_t g_normalTickAddress = 0;
 std::chrono::steady_clock::time_point g_lastInitAttempt{};
 std::atomic<uint64_t> g_tickCounter{0};
@@ -396,6 +399,14 @@ bool standingOnGround(void *actor, const float pos[3], float feetY,
       if (blockSolidAt(actor, bx, by, bz)) return true;
     }
   }
+  // If block probing is unavailable, a nearly stationary player whose feet
+  // sit on a block boundary is still standing on the surface. The front block
+  // probe in tryStepCandidate remains mandatory, so this cannot lift in air.
+  const float frac = feetY - std::floor(feetY);
+  if (std::fabs(velocity[1]) <= 0.08f &&
+      (frac <= 0.03f || frac >= 0.97f)) {
+    return true;
+  }
   return false;
 }
 
@@ -541,6 +552,10 @@ bool g_prevValid = false;
 
 float g_stepNextLiftMs = 0.0f;
 
+bool boxCollides(void *actor, const Aabb &box);
+void applyPreTick(void *actor);
+void applyPostTick(void *actor);
+
 bool inventoryMenuFresh() {
   if (!g_inventoryMoveEnabled.load(std::memory_order_relaxed) ||
       !g_inventoryMoveMenuOpen.load(std::memory_order_relaxed)) {
@@ -679,6 +694,20 @@ bool tryStepCandidate(void *actor, const float pos[3], float feetY,
   outPos[0] = static_cast<float>(frontX) + 0.5f;
   outPos[1] = surfaceY + eyeOffset;
   outPos[2] = static_cast<float>(frontZ) + 0.5f;
+  Aabb currentBox{};
+  if (readActorAabb(actor, currentBox)) {
+    const float dx = outPos[0] - pos[0];
+    const float dy = outPos[1] - pos[1];
+    const float dz = outPos[2] - pos[2];
+    Aabb targetBox = currentBox;
+    targetBox.minX += dx;
+    targetBox.maxX += dx;
+    targetBox.minY += dy;
+    targetBox.maxY += dy;
+    targetBox.minZ += dz;
+    targetBox.maxZ += dz;
+    if (boxCollides(actor, targetBox)) return false;
+  }
   const float hSpeed = horizontalLength(velocity[0], velocity[2]);
   const float keepSpeed = std::clamp(hSpeed, 0.18f, 0.28f);
   outVel[0] = dirX * keepSpeed;
@@ -859,6 +888,77 @@ bool applyInventoryMovePost(void *actor, const float pos[3],
   return true;
 }
 
+bool applyInventoryMoveFrame(void *actor) {
+  if (!actor || !inventoryMenuFresh()) return false;
+  void *localPlayer = g_localPlayer.load(std::memory_order_relaxed);
+  if (localPlayer && actor != localPlayer) return false;
+  if (!localPlayer) g_localPlayer.store(actor, std::memory_order_release);
+
+  const double now = steadyMs();
+  if (now - static_cast<double>(
+                g_lastInventoryApplyMs.load(std::memory_order_relaxed)) <
+      45.0) {
+    return false;
+  }
+
+  float pos[3]{};
+  float previousState[3]{};
+  float velocity[3]{};
+  if (!getState(actor, pos, previousState, velocity)) return false;
+  float prev[3] = {g_prevX, g_prevY, g_prevZ};
+  if (!g_prevValid || g_prevPlayer != actor ||
+      std::fabs(pos[0] - prev[0]) > 8.0f ||
+      std::fabs(pos[1] - prev[1]) > 8.0f ||
+      std::fabs(pos[2] - prev[2]) > 8.0f) {
+    prev[0] = pos[0];
+    prev[1] = pos[1];
+    prev[2] = pos[2];
+  }
+  float outPos[3] = {pos[0], pos[1], pos[2]};
+  float outVel[3] = {velocity[0], velocity[1], velocity[2]};
+  if (!applyInventoryMovePost(actor, pos, prev, velocity, outPos, outVel)) {
+    return false;
+  }
+  writePosition(actor, outPos);
+  writeVelocity(actor, outVel[0], outVel[1], outVel[2]);
+  g_prevX = outPos[0];
+  g_prevY = outPos[1];
+  g_prevZ = outPos[2];
+  g_prevPlayer = actor;
+  g_prevTick = g_tickCounter.load(std::memory_order_relaxed);
+  g_prevValid = true;
+  g_lastInventoryApplyMs.store(static_cast<int64_t>(now),
+                               std::memory_order_relaxed);
+  return true;
+}
+
+void applyFrame(void *actor) {
+  if (!actor) return;
+  void *localPlayer = g_localPlayer.load(std::memory_order_relaxed);
+  if (localPlayer && actor != localPlayer) return;
+  if (!localPlayer) {
+    g_localPlayer.store(actor, std::memory_order_release);
+    localPlayer = actor;
+  }
+  if (inventoryMenuFresh()) {
+    applyInventoryMoveFrame(localPlayer);
+    return;
+  }
+  const double now = steadyMs();
+  const int64_t lastNormal =
+      g_lastNormalTickMs.load(std::memory_order_relaxed);
+  if (lastNormal == 0 || now - static_cast<double>(lastNormal) > 150.0) {
+    if (now - static_cast<double>(
+                  g_lastFallbackTickMs.load(std::memory_order_relaxed)) >=
+        45.0) {
+      applyPreTick(localPlayer);
+      applyPostTick(localPlayer);
+      g_lastFallbackTickMs.store(static_cast<int64_t>(now),
+                                 std::memory_order_relaxed);
+    }
+  }
+}
+
 void applyPostTick(void *actor) {
   if (!actor) return;
   void *localPlayer = g_localPlayer.load(std::memory_order_relaxed);
@@ -894,20 +994,60 @@ void applyPostTick(void *actor) {
   localInputDir(actor, dirX, dirZ, dirMag);
   const bool hasDir = dirMag > 0.01f;
 
+  // Step can still work when the auth-input hook is unavailable: fall back to
+  // the player's actual horizontal motion, then to yaw-forward while sprinting.
+  float stepDirX = dirX;
+  float stepDirZ = dirZ;
+  float stepDirMag = dirMag;
+  if (!hasDir) {
+    const float moveX = pos[0] - prev[0];
+    const float moveZ = pos[2] - prev[2];
+    const float moved = horizontalLength(moveX, moveZ);
+    if (moved > 0.001f && moved < 0.60f) {
+      stepDirX = moveX / moved;
+      stepDirZ = moveZ / moved;
+      stepDirMag = 1.0f;
+    } else {
+      const float vSpeed = horizontalLength(velocity[0], velocity[2]);
+      if (vSpeed > 0.02f) {
+        stepDirX = velocity[0] / vSpeed;
+        stepDirZ = velocity[2] / vSpeed;
+        stepDirMag = 1.0f;
+      } else if (control.sprinting || control.jumping) {
+        float yaw = 0.0f;
+        float pitch = 0.0f;
+        if (readYawPitch(actor, yaw, pitch)) {
+          forwardFromYaw(yaw, stepDirX, stepDirZ);
+          stepDirMag = 1.0f;
+        }
+      }
+    }
+  }
+
   float outPos[3] = {pos[0], pos[1], pos[2]};
   float outVel[3] = {velocity[0], velocity[1], velocity[2]};
   bool changed = false;
   bool stepTeleport = false;
 
   if (inventoryMenuFresh()) {
-    changed = applyInventoryMovePost(actor, pos, prev, velocity, outPos,
-                                     outVel);
+    const double now = steadyMs();
+    if (now - static_cast<double>(
+                  g_lastInventoryApplyMs.load(std::memory_order_relaxed)) >=
+        45.0) {
+      changed = applyInventoryMovePost(actor, pos, prev, velocity, outPos,
+                                       outVel);
+      if (changed) {
+        g_lastInventoryApplyMs.store(static_cast<int64_t>(now),
+                                     std::memory_order_relaxed);
+      }
+    }
   } else if (g_flyEnabled.load(std::memory_order_relaxed)) {
     changed = applyFlyPost(actor, pos, prev, velocity, control, hasDir, dirX,
                            dirZ, dirMag, outPos, outVel);
   } else {
-    if (applyStepPost(actor, pos, prev, velocity, control, hasDir, dirX,
-                      dirZ, dirMag, outPos, outVel, stepTeleport)) {
+    if (applyStepPost(actor, pos, prev, velocity, control,
+                      stepDirMag > 0.01f, stepDirX, stepDirZ, stepDirMag,
+                      outPos, outVel, stepTeleport)) {
       changed = true;
     }
     if (!stepTeleport && g_speedEnabled.load(std::memory_order_relaxed)) {
@@ -1197,12 +1337,24 @@ bool initialize() {
       kClientInstanceUpdateSignature, kMinecraftLibrary);
   const uintptr_t localPlayerAddress = pl::memory::resolveSignature(
       kClientInstanceGetLocalPlayerSignature, kMinecraftLibrary);
-  if (!normalTickAddress || !clientUpdateAddress || !localPlayerAddress) {
-    logWarning("Unable to resolve required Minecraft signatures");
+  // Movement is driven by the shared ClientBridge hooks. Keep the module
+  // usable when one signature is missing: ClientBridge can still drive the
+  // frame fallback through ClientInstance::update.
+  if (!normalTickAddress && !clientUpdateAddress) {
+    logWarning("Unable to resolve normalTick/update signatures");
     return false;
   }
+  if (!normalTickAddress) {
+    logWarning("normalTick signature missing; frame fallback enabled");
+  }
+  if (!clientUpdateAddress) {
+    logWarning("ClientInstance::update signature missing");
+  }
+  if (!localPlayerAddress) {
+    logWarning("getLocalPlayer signature missing");
+  }
   g_normalTickAddress = normalTickAddress;
-  if (!g_getLocalPlayer) {
+  if (!g_getLocalPlayer && localPlayerAddress) {
     g_getLocalPlayer = reinterpret_cast<GetLocalPlayerFn>(localPlayerAddress);
   }
 
@@ -1230,6 +1382,10 @@ bool initialize() {
       dladdr(reinterpret_cast<void *>(normalTickAddress), &info) != 0) {
     gameBase = reinterpret_cast<uintptr_t>(info.dli_fbase);
   }
+  if (!gameBase && clientUpdateAddress &&
+      dladdr(reinterpret_cast<void *>(clientUpdateAddress), &info) != 0) {
+    gameBase = reinterpret_cast<uintptr_t>(info.dli_fbase);
+  }
   (void)gameBase;
 
   g_installed = true;
@@ -1252,6 +1408,9 @@ movementNativeSetContext(void *client, void *localPlayer, void *gameMode) {
   if (previous != localPlayer) {
     g_prevValid = false;
     g_stepNextLiftMs = 0.0f;
+    g_lastNormalTickMs.store(0, std::memory_order_relaxed);
+    g_lastInventoryApplyMs.store(0, std::memory_order_relaxed);
+    g_lastFallbackTickMs.store(0, std::memory_order_relaxed);
     g_inventoryMoveMenuOpen.store(false, std::memory_order_relaxed);
     g_inventoryMoveRight.store(0.0f, std::memory_order_relaxed);
     g_inventoryMoveForward.store(0.0f, std::memory_order_relaxed);
@@ -1270,7 +1429,14 @@ movementNativePreTick(void *actor) {
 
 extern "C" __attribute__((visibility("default"))) void
 movementNativePostTick(void *actor) {
+  g_lastNormalTickMs.store(static_cast<int64_t>(steadyMs()),
+                           std::memory_order_relaxed);
   applyPostTick(actor);
+}
+
+extern "C" __attribute__((visibility("default"))) void
+movementNativeFrame(void *localPlayer) {
+  applyFrame(localPlayer);
 }
 
 #define JNI_MOVEMENT_PREFIX(call) \
@@ -1394,6 +1560,7 @@ JNI_MOVEMENT_PREFIX(nativeSetInventoryMoveEnabled)(JNIEnv *, jclass,
                                                    jboolean enabled) {
   g_inventoryMoveEnabled.store(enabled == JNI_TRUE, std::memory_order_relaxed);
   g_prevValid = false;
+  g_lastInventoryApplyMs.store(0, std::memory_order_relaxed);
   if (enabled != JNI_TRUE) {
     g_inventoryMoveMenuOpen.store(false, std::memory_order_relaxed);
     g_inventoryMoveRight.store(0.0f, std::memory_order_relaxed);
@@ -1422,6 +1589,7 @@ extern "C" JNIEXPORT void JNICALL
 JNI_MOVEMENT_PREFIX(nativeSetInventoryMoveMenuOpen)(JNIEnv *, jclass,
                                                     jboolean open) {
   g_inventoryMoveMenuOpen.store(open == JNI_TRUE, std::memory_order_relaxed);
+  g_lastInventoryApplyMs.store(0, std::memory_order_relaxed);
   g_inventoryMoveMenuMs.store(
       std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::steady_clock::now().time_since_epoch())

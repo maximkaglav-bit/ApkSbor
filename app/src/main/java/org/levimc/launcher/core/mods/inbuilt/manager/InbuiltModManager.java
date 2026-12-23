@@ -219,8 +219,8 @@ public class InbuiltModManager {
     private static final boolean DEFAULT_TRIGGER_BOT_HUMANIZATION = true;
     private static final int DEFAULT_TRIGGER_BOT_INTERVAL = 520;
     private static final int DEFAULT_TRIGGER_BOT_INTERVAL_JITTER = 50;
-    private static final int DEFAULT_TRIGGER_BOT_CPS_MIN = 1;
-    private static final int DEFAULT_TRIGGER_BOT_CPS_MAX = 2;
+    private static final int DEFAULT_TRIGGER_BOT_CPS_MIN = 10;
+    private static final int DEFAULT_TRIGGER_BOT_CPS_MAX = 12;
     private static final boolean DEFAULT_TRIGGER_BOT_RANDOMIZE = true;
     private static final boolean DEFAULT_TRIGGER_BOT_AUTO_JUMP = false;
     private static final int DEFAULT_TRIGGER_BOT_SKIP_CHANCE = 0;
@@ -229,7 +229,7 @@ public class InbuiltModManager {
     private static final int DEFAULT_GYRO_SENSITIVITY = 100;
     private static final int DEFAULT_GYRO_DEADZONE = 5;
     private static final String KEY_TUNING_REVISION = "tuning_revision";
-    private static final int TUNING_REVISION = 10;
+    private static final int TUNING_REVISION = 11;
     private static final String KEY_FOV_360_REVISION = "fov_360_revision";
     private static final String KEY_SHORTCUT_REVISION = "shortcut_revision";
     private static final String KEY_ONYX_DEFAULTS_REVISION = "onyx_defaults_revision";
@@ -328,6 +328,8 @@ public class InbuiltModManager {
                 .putInt(KEY_TRIGGER_BOT_INTERVAL, DEFAULT_TRIGGER_BOT_INTERVAL)
                 .putInt(KEY_TRIGGER_BOT_INTERVAL_JITTER, DEFAULT_TRIGGER_BOT_INTERVAL_JITTER)
                 .putInt(KEY_TRIGGER_BOT_SKIP_CHANCE, DEFAULT_TRIGGER_BOT_SKIP_CHANCE)
+                .putInt(KEY_TRIGGER_BOT_CPS_MIN, DEFAULT_TRIGGER_BOT_CPS_MIN)
+                .putInt(KEY_TRIGGER_BOT_CPS_MAX, DEFAULT_TRIGGER_BOT_CPS_MAX)
                 .putInt(KEY_SPEED_MODE, DEFAULT_SPEED_MODE)
                 .putBoolean(KEY_SPEED_AUTO_SPRINT, DEFAULT_SPEED_AUTO_SPRINT)
                 .putInt(KEY_TUNING_REVISION, TUNING_REVISION)
@@ -1291,23 +1293,23 @@ public class InbuiltModManager {
     }
 
     public int getTriggerBotCpsMin() {
-        return Math.max(1, Math.min(2,
+        return Math.max(1, Math.min(20,
                 prefs.getInt(KEY_TRIGGER_BOT_CPS_MIN, DEFAULT_TRIGGER_BOT_CPS_MIN)));
     }
 
     public void setTriggerBotCpsMin(int cps) {
         prefs.edit().putInt(KEY_TRIGGER_BOT_CPS_MIN,
-                Math.max(1, Math.min(2, cps))).apply();
+                Math.max(1, Math.min(20, cps))).apply();
     }
 
     public int getTriggerBotCpsMax() {
-        return Math.max(getTriggerBotCpsMin(), Math.min(2,
+        return Math.max(getTriggerBotCpsMin(), Math.min(20,
                 prefs.getInt(KEY_TRIGGER_BOT_CPS_MAX, DEFAULT_TRIGGER_BOT_CPS_MAX)));
     }
 
     public void setTriggerBotCpsMax(int cps) {
         prefs.edit().putInt(KEY_TRIGGER_BOT_CPS_MAX,
-                Math.max(1, Math.min(2, cps))).apply();
+                Math.max(1, Math.min(20, cps))).apply();
     }
 
     public boolean isTriggerBotRandomize() {
