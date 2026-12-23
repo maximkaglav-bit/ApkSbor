@@ -415,8 +415,6 @@ private:
   // chosen body part instead of parking on the near hitbox surface.
   Vec3 getTargetPoint(void *actor, TargetBone bone,
                       bool preferCenter = false) const;
-  Vec3 jitteredAimPoint(void *actor, const Vec3 &base, TargetBone bone);
-  Vec3 randomHitPoint(void *actor, const Vec3 &hitPoint);
   Angles calculateAnglesToPoint(const Vec3 &point) const;
   void findTargetInternal(void *player, const Settings &settings,
                           bool actorsAlreadyFilled = false);
@@ -434,8 +432,6 @@ private:
   // reusable ballistic (open-loop) saccade planner used for both the primary
   // acquisition and corrective saccades during tracking.
   void driftAimSession();
-  bool planSaccade(float errYaw, float errPitch, float errMag, float tempo,
-                   bool primary);
   // Per-session human profile: distributions (not only the seed) must differ
   // between launches, otherwise long-run statistics become a fingerprint.
   void resetSessionProfile();
@@ -572,7 +568,6 @@ private:
   int m_clickBurstLeft = 0;
   int64_t m_lastMissSkipAt = 0;
   void *m_hitDepthActor = nullptr;
-  float m_hitDepthBias = 0.5f;
   // v7 target switching hesitation.
   void *m_hesitateActor = nullptr;
   int64_t m_switchHesitateUntil = 0;
@@ -588,7 +583,6 @@ private:
   float m_sessBurstiness = 0.45f;
   float m_sessCpsBias = 0.0f;
   float m_sessSwitchScale = 1.0f;
-  float m_sessMouseStep = 0.085f;
   float m_faWantFatigue = 1.0f;
   float m_faFatigue = 1.0f;
   int64_t m_faNextFatigueAt = 0;
@@ -604,31 +598,13 @@ private:
   int m_sessAuthT2Lo = 11, m_sessAuthT2Hi = 24;
   int m_sessAuthT3Lo = 25, m_sessAuthT3Hi = 44;
   int m_sessAuthMaxAge = 72;
-  float m_sessDriftTol = 1.5f;
-  float m_sessClickDouble = 0.09f;
-  float m_sessClickExtra = 0.08f;
-  float m_sessBurstLenLo = 2.0f, m_sessBurstLenHi = 6.0f;
-  float m_sessBurstPauseLo = 150.0f, m_sessBurstPauseHi = 520.0f;
-  float m_sessRestProb = 0.16f;
-  float m_sessBlinkProb = 0.42f;
-  float m_sessSlipProbBig = 0.10f;
-  float m_sessSlipTau = 0.24f;
-  float m_sessGainNoiseSig = 0.05f;
   float m_sessPlacementAmp = 0.70f;
-  float m_sessPlacementPitchMix = 0.24f;
   float m_sessApproachCurve = 0.05f;
-  float m_sessSaccadeProb = 0.62f;
-  float m_sessSaccadeShape = 0.34f;
-  float m_sessOvershootProb = 0.36f;
-  float m_sessOvershootLo = 0.02f;
-  float m_sessOvershootHi = 0.075f;
   float m_sessFrameCapRate = 470.0f;
   float m_sessFrameCapBonus = 4.0f;
   float m_sessDzEnterLo = 0.12f;
   float m_sessDzEnterHi = 0.30f;
-  float m_sessMissBase = 0.021f;
   float m_sessNearTieProb = 0.18f;
-  float m_sessSwitchGateMs = 30.0f;
   float m_sessJerkTauLo = 0.010f;
   float m_sessJerkTauHi = 0.024f;
   float m_sessSpeedJitter = 0.08f;
@@ -638,33 +614,47 @@ private:
   float m_sessPlaceBase = 0.55f;
   float m_sessFatigueStart = 1.04f;
   float m_sessFatigueHalfSec = 420.0f;
-  float m_sessGainNoiseTauLo = 0.035f;
-  float m_sessGainNoiseTauHi = 0.090f;
-  float m_sessSaccPeakCap = 980.0f;
-  float m_sessSaccT0 = 0.034f;
-  float m_sessSaccTPerDeg = 0.0019f;
-  float m_sessRestLoMs = 70.0f;
-  float m_sessRestHiMs = 240.0f;
-  float m_sessDropDurLoMs = 45.0f;
-  float m_sessDropDurHiMs = 130.0f;
   float m_sessInattProb = 0.025f;
   float m_sessNearTieBand = 1.35f;
   float m_sessReactionFloor = 52.0f;
   float m_sessReactionCeil = 380.0f;
   float m_sessAuthTail = 1.0f;
-  float m_sessSaccOvershoot = 0.045f;
-  float m_sessSaccHypo = 0.965f;
-  float m_sessSaccArc = 0.055f;
-  float m_sessMicroProb = 0.35f;
   float m_sessPauseGapLo = 900.0f;
   float m_sessPauseGapHi = 3400.0f;
-  float m_sessPauseDropProb = 0.18f;
   float m_sessInattLoMs = 260.0f;
   float m_sessInattHiMs = 620.0f;
-  float m_sessClickRhythmZ = 1.0f;
-  int64_t m_sessMouseGridDriftAt = 0;
   float m_sessTickCapDeg = 34.0f;
-  float m_sessEngGridScale = 1.0f;
+  // v15 session-drawn gates and geometry. These are sampled once per enable
+  // (plus mild drift at engagement boundaries) so no constant cut point or
+  // body-part fraction repeats as a fixed fingerprint across sessions.
+  float m_sessKaAuthMaxAgeMs = 85.0f;
+  float m_sessKaAuthDriftDeg = 2.0f;
+  float m_sessKaAimErrGate = 8.5f;
+  float m_sessKaSpeedGate = 170.0f;
+  float m_sessKaWallMargin = 0.02f;
+  float m_sessKaAngleWeight = 0.85f;
+  float m_sessKaDistWeight = 4.0f;
+  float m_sessKaAttentionWeight = 1.8f;
+  float m_sessKaHoldBase = 13.0f;
+  float m_sessKaAimOffRange = 0.22f;
+  float m_sessKaHeadProb = 0.28f;
+  float m_sessKaChestProb = 0.84f;
+  float m_sessKaCpsCeil = 8.2f;
+  int m_sessMissForceLo = 26;
+  int m_sessMissForceSpan = 24;
+  int m_sessCandidateCap = 12;
+  float m_sessDirectHitDeg = 1.5f;
+  float m_sessHysteresisScale = 1.0f;
+  float m_sessLockMinAngle = 4.5f;
+  float m_sessNearRangeFrac = 0.82f;
+  float m_sessLowHealth = 6.0f;
+  float m_sessReactLapseProb = 0.08f;
+  float m_sessPeriphAngle = 40.0f;
+  float m_sessHeadInset = 0.22f;
+  float m_sessHeadFrac = 0.12f;
+  float m_sessUpperChestFrac = 0.84f;
+  float m_sessLowerChestFrac = 0.62f;
+  float m_sessLegsFrac = 0.26f;
   // v9: target attention / lock flexibility and aim-point placement.
   float m_sessAttnNoise = 1.2f;
   float m_sessStickiness = 0.50f;
@@ -673,6 +663,18 @@ private:
   float m_sessLockAdvLo = 4.0f;
   float m_sessLockAdvHi = 9.0f;
   float m_sessConeScale = 1.0f;
+  float m_sessConeSoftFrac = 0.76f;
+  float m_sessConePenalty = 2.4f;
+  float m_sessPointVelTau = 0.085f;
+  float m_sessPointVelGate = 30.0f;
+  float m_sessLeadClamp = 0.12f;
+  float m_sessLeadScale = 1.0f;
+  uint64_t m_sessTieSalt = 0;
+  float m_sessAngleDistBonus = 0.22f;
+  float m_sessDistWeight = 6.0f;
+  float m_sessEccWeight = 0.35f;
+  float m_sessPriorityMarginScale = 1.0f;
+  float m_sessScoreNoiseScale = 1.0f;
   // Manual click coordination. A manual swing must not overlap a module
   // attack, and the aim controller must stop moving the camera for a short
   // window so the rotation the server already has stays the rotation of the
@@ -684,7 +686,6 @@ private:
   int64_t m_manualHoldUntilMs = 0;
   // Per-attack micro-delay after the auth-input commit so hits do not always
   // land on the first frame following a packet.
-  int m_authFireDelayMs = 0;
 
   bool m_hasLocal = false;
 
@@ -696,6 +697,7 @@ private:
   int m_frameCounter = 0;
   int m_stickyLeft = 0;
   int m_targetGrace = 0;
+  int m_targetGraceDraw = 0;
   int64_t m_lastJitterMs = 0;
   // Humanization state.
   int64_t m_aimEngageAtMs = 0;
@@ -723,9 +725,6 @@ private:
   // gliding slowly inside the hitbox instead of pinning its geometric centre.
   void *m_bodyOffActor = nullptr;
   float m_bodyOffX = 0.0f, m_bodyOffY = 0.0f, m_bodyOffZ = 0.0f;
-  float m_bodyWantX = 0.0f, m_bodyWantY = 0.0f, m_bodyWantZ = 0.0f;
-  float m_bodyOffTau = 1.0f;
-  int64_t m_nextBodyOffAt = 0;
 
   // Вертикальная скорость точки прицеливания: короткий упреждающий сдвиг,
   // чтобы EMA не отставала от прыжка/падения цели.
@@ -1101,10 +1100,6 @@ private:
   // v7 fast-aim hand model state (all degrees / seconds).
   float m_faBiasYaw = 0.0f;
   float m_faBiasPitch = 0.0f;
-  float m_faWantBiasYaw = 0.0f;
-  float m_faWantBiasPitch = 0.0f;
-  float m_faBiasTau = 1.1f;
-  int64_t m_faNextBiasAt = 0;
   float m_faWanderYaw = 0.0f, m_faWanderPitch = 0.0f;
   float m_faPostureYaw = 0.0f, m_faPosturePitch = 0.0f;
   float m_faJitYaw = 0.0f, m_faJitPitch = 0.0f;
@@ -1118,7 +1113,6 @@ private:
   float m_faOverYaw = 0.0f, m_faOverPitch = 0.0f;
   int64_t m_faOverUntil = 0;
   float m_faOverTau = 0.16f;
-  float m_faGainMod = 1.0f, m_faWantGainMod = 1.0f;
   int64_t m_faNextGainAt = 0;
   int64_t m_faNextRetuneAt = 0;
   float m_faDzEnter = 0.30f, m_faDzExit = 0.90f;
@@ -1138,8 +1132,7 @@ private:
   float m_faFrameCapBonus = 4.0f;
   float m_faSaccadePeakCap = 980.0f;
   float m_faGainNoise = 1.0f;
-  float m_faGainNoiseTau = 0.06f;
-  float m_faGainNoiseSig = 0.05f;
+  float m_faGainMod = 1.0f;
   float m_faArcAngle = 0.0f;
   float m_faTickCapScale = 0.92f;
   bool m_faSaccadeActive = false;
@@ -1155,6 +1148,9 @@ private:
   float m_faCorrThresh = 0.55f;
   float m_faPursuitGain = 0.75f;
   float m_faPursuitArc = 0.0f;
+  float m_faCurveSpan = 8.0f;
+  float m_faArcShape = 1.0f;
+  float m_faArcPhase = 1.5f;
   float m_faTrackLagS = 0.03f;
   float m_faCorePrevYaw = 0.0f, m_faCorePrevPitch = 0.0f;
   int64_t m_faCorePrevMs = 0;
@@ -1171,8 +1167,15 @@ private:
   float m_faAccelCap = 11000.0f;
   float m_faJerkCap = 300000.0f;
   float m_faAccTau = 0.028f;
-  float m_faTickCapJitter = 1.0f;
   float m_faCoreTau = 0.055f;
+  float m_faSpeedCeiling = 980.0f;
+  float m_faSpeedFloor = 110.0f;
+  float m_faRestErr = 0.02f;
+  float m_faStabRate = 28.0f;
+  float m_faStabGate = 0.7f;
+  float m_faCurvMax = 0.24f;
+  float m_faVelDeadLo = 1.0f;
+  float m_faTickSafety = 0.92f;
   float m_faLastEmitYaw = 0.0f, m_faLastEmitPitch = 0.0f;
   int64_t m_faLastEmitAt = 0;
   int64_t m_faNextDriftAt = 0;
