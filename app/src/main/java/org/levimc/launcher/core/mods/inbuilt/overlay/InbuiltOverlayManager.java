@@ -409,8 +409,10 @@ public class InbuiltOverlayManager {
 
         if (enabled) {
             boolean existed = modOverlayMap.containsKey(modId);
+            boolean dedicatedVisual = ModIds.TARGET_ESP.equals(modId)
+                    || ModIds.NAME_TAGS.equals(modId);
             try {
-                if (!existed) showModOverlay(modId);
+                if (!existed || dedicatedVisual) showModOverlay(modId);
             } catch (RuntimeException ignored) {
                 modActiveStates.put(modId, false);
                 return;
@@ -1628,6 +1630,27 @@ public class InbuiltOverlayManager {
         }
     }
 
+    private void syncPersistentVisualOverlays(InbuiltModManager manager) {
+        if (manager.isNameTagsEnabled()) {
+            if (nameTagsOverlay == null) {
+                nameTagsOverlay = new NameTagsOverlay(activity);
+            }
+            nameTagsOverlay.setModuleEnabled(true);
+            nameTagsOverlay.show();
+        } else if (nameTagsOverlay != null) {
+            nameTagsOverlay.setModuleEnabled(false);
+        }
+        if (manager.isTargetEspEnabled()) {
+            if (targetEspOverlay == null) {
+                targetEspOverlay = new TargetEspOverlay(activity);
+            }
+            targetEspOverlay.setModuleEnabled(true);
+            targetEspOverlay.show();
+        } else if (targetEspOverlay != null) {
+            targetEspOverlay.setModuleEnabled(false);
+        }
+    }
+
     public void refreshRuntimeVisibility() {
         lastVisibilityStateHash = Long.MIN_VALUE;
         tick();
@@ -1643,12 +1666,7 @@ public class InbuiltOverlayManager {
 
     private void tickInternal() {
         InbuiltModManager manager = InbuiltModManager.getInstance(activity);
-        if (nameTagsOverlay != null) {
-            nameTagsOverlay.setModuleEnabled(manager.isNameTagsEnabled());
-        }
-        if (targetEspOverlay != null) {
-            targetEspOverlay.setModuleEnabled(manager.isTargetEspEnabled());
-        }
+        syncPersistentVisualOverlays(manager);
         boolean isPauseOnly = manager.isPauseMenuOnly();
         boolean isPauseOpen = org.levimc.launcher.preloader.PreloaderInput.isPauseMenuOpen();
         boolean isHudScreenOpen = org.levimc.launcher.preloader.PreloaderInput.isHudScreenOpen();

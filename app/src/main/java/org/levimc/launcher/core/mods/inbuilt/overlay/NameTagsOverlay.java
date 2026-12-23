@@ -36,58 +36,82 @@ public class NameTagsOverlay extends View {
     private static final String[] PIECES = {
             "helmet", "chestplate", "leggings", "boots"
     };
+    private static final String[] EMPTY_LABELS = new String[0];
     private static final int FRIEND_COLOR = 0xFF55FF66;
+    private static final int MAX_LABELS = 256;
+    private static final int MAX_NAME_LENGTH = 128;
+    private static final int MAX_OFFHAND_LENGTH = 96;
     private static final long POLL_INTERVAL_NANOS = 50_000_000L;
+    private static final long INIT_RETRY_MS = 2000L;
+    private static final long WAKE_INTERVAL_MS = 250L;
+    private static final long SHOW_RETRY_MS = 250L;
+    private static final int MAX_SHOW_ATTEMPTS = 80;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint nameFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint nameStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint hpPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint iconPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint haloPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint panelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Bitmap[][] armorIcons = new Bitmap[MATERIALS.length][PIECES.length];
+    private final boolean[][] armorAttempted = new boolean[MATERIALS.length][PIECES.length];
     private final Map<String, Bitmap> itemIcons = new HashMap<>();
     private final RectF iconRect = new RectF();
-    private final RectF haloRect = new RectF();
-    private final RectF panelRect = new RectF();
+    private final Label[] labels = new Label[MAX_LABELS];
+    private final int[] fieldStarts = new int[9];
+    private final int[] fieldEnds = new int[9];
     private final ColorFilter leatherFilter =
             new PorterDuffColorFilter(0xFFA0643C, PorterDuff.Mode.MULTIPLY);
     private final ColorFilter otherFilter =
             new PorterDuffColorFilter(0xFF8B8F98, PorterDuff.Mode.MULTIPLY);
-    private final ColorFilter shadowFilter =
-            new PorterDuffColorFilter(0xC8000000, PorterDuff.Mode.SRC_IN);
+
     private float density = 1f;
     private int nameColor = 0xFF4E83FF;
     private int nameSize = 11;
     private int armorSize = 15;
-    private int nameBlur = 4;
-    private int nameBlurColor = 0xFF101018;
     private int nameOutlineColor = 0xFF0A0A12;
-    private int nameTagStyle;
+    private float armorIconPx = 15f;
+    private float iconGap = 1.3f;
+    private float hpBaselineOffset = 11f;
     private boolean showArmor = true;
     private boolean showOffhand = true;
     private boolean attached;
-    private volatile boolean showing;
-    private volatile boolean moduleEnabled = true;
-    private Label[] labels = new Label[0];
-    private String[] lastRawLabels = new String[0];
+    private boolean showPending;
     private boolean frameCallbackPosted;
+    private boolean paused;
+    private boolean initRequestPending;
+    private boolean initRetryScheduled;
+    private boolean nativeStateApplied;
+    private volatile boolean showing;
+    private volatile boolean moduleEnabled;
     private int showAttempts;
+    private int labelCount;
+    private int pollFailures;
     private long lastPollNanos;
+    private String[] lastRawLabels = EMPTY_LABELS;
 
     private static final class Label {
         float x;
         float y;
-        String name = "";
-        String offhand = "";
-        int armorMask;
-        boolean friend;
         float health;
+        int healthTenths = -1;
+        int healthTextTenths = -1;
+        int armorMask;
+        int armorIconCount;
+        boolean friend;
+        String entry = "";
+        int nameStart;
+        int nameEnd;
+        float nameWidth;
+        boolean nameWidthValid;
+        String offhand = "";
+        String offhandKey = "";
+        String healthText = "";
     }
 
     private final Runnable showRunnable = new Runnable() {
         @Override
         public void run() {
+            showPending = false;
             if (!showing || attached) return;
             if (!(getContext() instanceof Activity)) {
                 showing = false;
@@ -101,43 +125,44 @@ public class NameTagsOverlay extends View {
             try {
                 ViewGroup root = activity.findViewById(android.R.id.content);
                 if (root == null || !root.isAttachedToWindow()) {
-                    if (++showAttempts < 20) mainHandler.postDelayed(this, 250L);
-                    else showing = false;
+                    retryShow();
                     return;
                 }
-                if (getParent() != null) return;
+                if (getParent() != null) {
+                    if (!attached) retryShow();
+                    return;
+                }
                 FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
                         FrameLayout.LayoutParams.MATCH_PARENT,
                         FrameLayout.LayoutParams.MATCH_PARENT);
                 root.addView(NameTagsOverlay.this, params);
             } catch (RuntimeException ignored) {
-                showing = false;
+                retryShow();
             }
         }
     };
 
-    private boolean paused;
-
-    private final Runnable resumeRunnable = this::postFrameCallback;
+    private final Runnable wakeRunnable = this::postFrameCallback;
+    private final Runnable initRetryRunnable = () -> {
+        initRetryScheduled = false;
+        requestNativeInit();
+    };
 
     private final Choreographer.FrameCallback frameCallback = new Choreographer.FrameCallback() {
         @Override
         public void doFrame(long frameTimeNanos) {
             frameCallbackPosted = false;
-            if (!attached) return;
+            if (!attached || !moduleEnabled) return;
             if (!gameplayVisible()) {
                 if (!paused) {
                     paused = true;
-                    labels = new Label[0];
-                    lastRawLabels = new String[0];
-                    invalidate();
+                    clearVisualState();
                 }
-                mainHandler.removeCallbacks(resumeRunnable);
-                mainHandler.postDelayed(resumeRunnable, 300L);
+                scheduleWake();
                 return;
             }
             paused = false;
-            if (frameTimeNanos - lastPollNanos >= POLL_INTERVAL_NANOS) {
+            if (lastPollNanos == 0L || frameTimeNanos - lastPollNanos >= POLL_INTERVAL_NANOS) {
                 lastPollNanos = frameTimeNanos;
                 pollLabels();
             }
@@ -154,23 +179,39 @@ public class NameTagsOverlay extends View {
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         setElevation(90f);
         density = activity.getResources().getDisplayMetrics().density;
-        textPaint.setTextAlign(Paint.Align.LEFT);
-        textPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        Typeface typeface = Typeface.create("sans-serif-medium", Typeface.BOLD);
+        nameFillPaint.setStyle(Paint.Style.FILL);
+        nameFillPaint.setTextAlign(Paint.Align.CENTER);
+        nameFillPaint.setTypeface(typeface);
+        nameStrokePaint.setStyle(Paint.Style.STROKE);
+        nameStrokePaint.setStrokeJoin(Paint.Join.ROUND);
+        nameStrokePaint.setTextAlign(Paint.Align.CENTER);
+        nameStrokePaint.setTypeface(typeface);
+        hpPaint.setStyle(Paint.Style.FILL);
+        hpPaint.setTextAlign(Paint.Align.CENTER);
+        hpPaint.setTypeface(typeface);
         iconPaint.setFilterBitmap(true);
         iconPaint.setDither(true);
-        haloPaint.setFilterBitmap(true);
-        haloPaint.setDither(true);
-        panelPaint.setStyle(Paint.Style.FILL);
-        borderPaint.setStyle(Paint.Style.STROKE);
-        borderPaint.setStrokeWidth(dp(1.2f));
+        for (int i = 0; i < MAX_LABELS; i++) {
+            labels[i] = new Label();
+        }
+        InbuiltModManager manager = InbuiltModManager.getInstance(getContext());
+        moduleEnabled = manager.isNameTagsEnabled();
         loadConfig();
     }
 
     public void applyConfigurationChanges() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post(this::applyConfigurationChanges);
+            return;
+        }
         loadConfig();
-        lastRawLabels = new String[]{};
-        pollLabels();
+        if (attached && moduleEnabled && gameplayVisible()) {
+            lastPollNanos = 0L;
+            pollLabels();
+        }
         invalidate();
+        if (attached) postFrameCallback();
     }
 
     private void loadConfig() {
@@ -178,11 +219,29 @@ public class NameTagsOverlay extends View {
         nameColor = manager.getNameTagColor();
         nameSize = manager.getNameTagSize();
         armorSize = manager.getNameTagArmorSize();
-        nameBlur = 0;
         nameOutlineColor = manager.getNameTagOutlineColor();
-        nameTagStyle = manager.getNameTagStyle();
         showArmor = manager.isNameTagShowArmor();
         showOffhand = manager.isNameTagShowOffhand();
+        configurePaints();
+        invalidateLabelMetrics();
+    }
+
+    private void configurePaints() {
+        float namePx = nameSize * density;
+        nameFillPaint.setTextSize(namePx);
+        nameStrokePaint.setTextSize(namePx);
+        nameStrokePaint.setStrokeWidth(Math.max(2f, nameSize * 0.16f) * density);
+        nameStrokePaint.setColor(nameOutlineColor);
+        hpPaint.setTextSize(Math.max(8f, nameSize * 0.82f) * density);
+        armorIconPx = Math.max(8, armorSize) * density;
+        iconGap = 1.3f * density;
+        hpBaselineOffset = dp(11f) + namePx * 0.15f;
+    }
+
+    private void invalidateLabelMetrics() {
+        for (int i = 0; i < labelCount; i++) {
+            labels[i].nameWidthValid = false;
+        }
     }
 
     public void show() {
@@ -190,10 +249,21 @@ public class NameTagsOverlay extends View {
             mainHandler.post(this::show);
             return;
         }
-        if (showing) return;
+        if (showing && (attached || showPending)) return;
         showing = true;
+        showPending = true;
         showAttempts = 0;
+        mainHandler.removeCallbacks(showRunnable);
         mainHandler.postDelayed(showRunnable, 100L);
+    }
+
+    private void retryShow() {
+        if (++showAttempts < MAX_SHOW_ATTEMPTS) {
+            showPending = true;
+            mainHandler.postDelayed(showRunnable, SHOW_RETRY_MS);
+        } else {
+            showing = false;
+        }
     }
 
     public void hide() {
@@ -202,15 +272,21 @@ public class NameTagsOverlay extends View {
             return;
         }
         showing = false;
+        showPending = false;
         attached = false;
+        paused = false;
+        nativeStateApplied = false;
+        initRetryScheduled = false;
+        frameCallbackPosted = false;
         mainHandler.removeCallbacks(showRunnable);
-        mainHandler.removeCallbacks(resumeRunnable);
+        mainHandler.removeCallbacks(wakeRunnable);
+        mainHandler.removeCallbacks(initRetryRunnable);
         try {
             Choreographer.getInstance().removeFrameCallback(frameCallback);
         } catch (RuntimeException ignored) {
         }
-        frameCallbackPosted = false;
-        EspMod.setNameTags(false);
+        if (EspMod.isInitialized()) EspMod.setNameTags(false);
+        clearVisualState();
         try {
             if (getParent() instanceof ViewGroup) {
                 ((ViewGroup) getParent()).removeView(this);
@@ -220,20 +296,33 @@ public class NameTagsOverlay extends View {
     }
 
     public void setModuleEnabled(boolean enabled) {
-        if (moduleEnabled == enabled) return;
-        moduleEnabled = enabled;
-        EspMod.setNameTags(enabled);
-        if (enabled) {
-            if (attached) postFrameCallback();
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post(() -> setModuleEnabled(enabled));
             return;
         }
-        Runnable clear = () -> {
-            labels = new Label[0];
-            lastRawLabels = new String[0];
-            invalidate();
-        };
-        if (Looper.myLooper() == Looper.getMainLooper()) clear.run();
-        else mainHandler.post(clear);
+        if (moduleEnabled == enabled) {
+            if (enabled && attached && EspMod.isInitialized() && !nativeStateApplied) {
+                applyNativeState();
+                lastPollNanos = 0L;
+                postFrameCallback();
+            }
+            return;
+        }
+        moduleEnabled = enabled;
+        nativeStateApplied = false;
+        if (!enabled) {
+            if (EspMod.isInitialized()) EspMod.setNameTags(false);
+            mainHandler.removeCallbacks(wakeRunnable);
+            clearVisualState();
+            return;
+        }
+        if (attached) {
+            paused = false;
+            lastPollNanos = 0L;
+            if (EspMod.isInitialized()) applyNativeState();
+            else requestNativeInit();
+            postFrameCallback();
+        }
     }
 
     @Override
@@ -241,56 +330,112 @@ public class NameTagsOverlay extends View {
         super.onAttachedToWindow();
         attached = true;
         showing = true;
+        showPending = false;
+        paused = false;
+        nativeStateApplied = false;
+        clearVisualState();
         loadConfig();
         InbuiltModManager manager = InbuiltModManager.getInstance(getContext());
         moduleEnabled = manager.isNameTagsEnabled();
-        EspMod.initializeAsync(ok -> mainHandler.post(() -> {
-            if (!attached || !ok) return;
-            // NameTags живут на скане ESP; фиксируем те же 100 блоков,
-            // иначе лимит остаётся от старого значения (32) и ники
-            // пропадают раньше, чем боксы.
-            EspMod.setRange(100.0f);
-            EspMod.setNameTags(moduleEnabled);
-            updateSurfaceSize(getWidth(), getHeight());
-            postFrameCallback();
-        }));
         updateSurfaceSize(getWidth(), getHeight());
+        requestNativeInit();
+        lastPollNanos = 0L;
         postFrameCallback();
     }
 
     @Override
     protected void onDetachedFromWindow() {
         attached = false;
+        paused = false;
         frameCallbackPosted = false;
+        nativeStateApplied = false;
+        initRetryScheduled = false;
+        showPending = false;
         mainHandler.removeCallbacks(showRunnable);
-        mainHandler.removeCallbacks(resumeRunnable);
+        mainHandler.removeCallbacks(wakeRunnable);
+        mainHandler.removeCallbacks(initRetryRunnable);
         try {
             Choreographer.getInstance().removeFrameCallback(frameCallback);
         } catch (RuntimeException ignored) {
         }
+        if (EspMod.isInitialized()) EspMod.setNameTags(false);
         super.onDetachedFromWindow();
+    }
+
+    private void requestNativeInit() {
+        if (!attached) return;
+        if (EspMod.isInitialized()) {
+            applyNativeState();
+            return;
+        }
+        if (initRequestPending || initRetryScheduled) return;
+        initRequestPending = true;
+        try {
+            EspMod.initializeAsync(ok -> mainHandler.post(() -> {
+                initRequestPending = false;
+                if (!attached) return;
+                if (ok && EspMod.isInitialized()) {
+                    applyNativeState();
+                    lastPollNanos = 0L;
+                    postFrameCallback();
+                } else {
+                    scheduleInitRetry();
+                }
+            }));
+        } catch (RuntimeException ignored) {
+            initRequestPending = false;
+            scheduleInitRetry();
+        }
+    }
+
+    private void scheduleInitRetry() {
+        if (!attached || initRetryScheduled) return;
+        initRetryScheduled = true;
+        mainHandler.postDelayed(initRetryRunnable, INIT_RETRY_MS);
+    }
+
+    private void applyNativeState() {
+        if (!attached || !EspMod.isInitialized()) return;
+        // NameTags use the same ESP scan; keep the 100 block range used by
+        // the previous implementation so names do not disappear earlier than boxes.
+        EspMod.setRange(100.0f);
+        int w = getWidth();
+        int h = getHeight();
+        if (w > 0 && h > 0) EspMod.setNameTagScreenSize(w, h);
+        EspMod.setNameTags(moduleEnabled && showing);
+        nativeStateApplied = true;
     }
 
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
+        if (oldw > 0 && oldh > 0 && (w != oldw || h != oldh)) {
+            clearVisualState();
+        }
         updateSurfaceSize(w, h);
+        lastPollNanos = 0L;
+        if (attached) postFrameCallback();
     }
 
     private void updateSurfaceSize(int w, int h) {
-        if (w > 0 && h > 0) {
+        if (w > 0 && h > 0 && EspMod.isInitialized()) {
             EspMod.setNameTagScreenSize(w, h);
         }
     }
 
     private void postFrameCallback() {
-        if (frameCallbackPosted || !attached) return;
+        if (frameCallbackPosted || !attached || !moduleEnabled) return;
         try {
             frameCallbackPosted = true;
             Choreographer.getInstance().postFrameCallback(frameCallback);
         } catch (RuntimeException ignored) {
             frameCallbackPosted = false;
         }
+    }
+
+    private void scheduleWake() {
+        mainHandler.removeCallbacks(wakeRunnable);
+        mainHandler.postDelayed(wakeRunnable, WAKE_INTERVAL_MS);
     }
 
     private boolean gameplayVisible() {
@@ -302,70 +447,214 @@ public class NameTagsOverlay extends View {
         return hudOpen && !pauseOpen && !menuOpen && !modMenu;
     }
 
+    private void clearVisualState() {
+        labelCount = 0;
+        lastRawLabels = EMPTY_LABELS;
+        pollFailures = 0;
+        invalidate();
+    }
+
     private void pollLabels() {
-        String[] next = new String[0];
-        if (moduleEnabled && gameplayVisible() && EspMod.isInitialized()) {
+        String[] next = null;
+        boolean failed = false;
+        if (moduleEnabled && attached && gameplayVisible() && EspMod.isInitialized()) {
             try {
-                String[] nativeLabels = EspMod.getNameTags();
-                if (nativeLabels != null) next = nativeLabels;
+                next = EspMod.getNameTags();
             } catch (Throwable ignored) {
-                next = new String[0];
+                failed = true;
             }
+        }
+        if (failed) {
+            if (++pollFailures >= 3) clearVisualState();
+            return;
+        }
+        pollFailures = 0;
+        if (next == null) {
+            if (labelCount != 0 || lastRawLabels.length != 0) {
+                labelCount = 0;
+                lastRawLabels = EMPTY_LABELS;
+                invalidate();
+            }
+            return;
         }
         if (!Arrays.equals(lastRawLabels, next)) {
             lastRawLabels = next;
-            labels = parseLabels(next);
+            labelCount = parseLabels(next);
             invalidate();
         }
     }
 
-    private Label[] parseLabels(String[] raw) {
-        ArrayList<Label> parsed = new ArrayList<>(raw.length);
-        for (String entry : raw) {
-            if (entry == null) continue;
-            String[] parts = entry.split("\t", -1);
-            if (parts.length < 3) continue;
-            try {
-                Label label = new Label();
-                label.x = Float.parseFloat(parts[0]);
-                label.y = Float.parseFloat(parts[1]);
-                if (parts.length >= 9) {
-                    label.armorMask = (int) Long.parseLong(parts[5].trim(), 16);
-                    label.friend = "1".equals(parts[6].trim());
-                    label.offhand = parts[7];
-                    label.name = parts[8];
-                    try {
-                        label.health = Float.parseFloat(parts[4].trim());
-                    } catch (NumberFormatException ignored) {
-                        label.health = 0.0f;
-                    }
-                } else if (parts.length >= 7) {
-                    label.armorMask = (int) Long.parseLong(parts[5].trim(), 16);
-                    label.name = parts[6];
-                } else if (parts.length >= 6) {
-                    label.name = parts[5];
-                } else if (parts.length >= 5) {
-                    label.name = parts[4];
-                } else {
-                    label.name = parts[3];
-                }
-                if (label.name.isEmpty()) continue;
-                parsed.add(label);
-            } catch (NumberFormatException ignored) {
+    private int parseLabels(String[] raw) {
+        int count = 0;
+        int limit = Math.min(raw.length, MAX_LABELS);
+        for (int i = 0; i < limit; i++) {
+            String entry = raw[i];
+            if (entry == null || entry.length() < 3) continue;
+            if (parseInto(labels[count], entry)) count++;
+        }
+        return count;
+    }
+
+    private boolean parseInto(Label label, String entry) {
+        int len = entry.length();
+        int fieldCount = 0;
+        int start = 0;
+        for (int i = 0; i < len && fieldCount < 8; i++) {
+            if (entry.charAt(i) == '\t') {
+                fieldStarts[fieldCount] = start;
+                fieldEnds[fieldCount] = i;
+                fieldCount++;
+                start = i + 1;
             }
         }
-        return parsed.toArray(new Label[0]);
+        fieldStarts[fieldCount] = start;
+        fieldEnds[fieldCount] = len;
+        fieldCount++;
+        if (fieldCount < 4) return false;
+
+        double x = parseDecimal(entry, fieldStarts[0], fieldEnds[0]);
+        double y = parseDecimal(entry, fieldStarts[1], fieldEnds[1]);
+        if (!Double.isFinite(x) || !Double.isFinite(y)) return false;
+        float fx = (float) x;
+        float fy = (float) y;
+        if (!Float.isFinite(fx) || !Float.isFinite(fy)) return false;
+        int viewW = getWidth();
+        int viewH = getHeight();
+        if (viewW > 0 && (fx < -128f || fx > viewW + 128f)) return false;
+        if (viewH > 0 && (fy < -128f || fy > viewH + 128f)) return false;
+
+        int nameField;
+        int armorMask = 0;
+        boolean friend = false;
+        int healthTenths = -1;
+        int offStart = 0;
+        int offEnd = 0;
+        if (fieldCount >= 9) {
+            nameField = 8;
+            double health = parseDecimal(entry, fieldStarts[4], fieldEnds[4]);
+            if (Double.isFinite(health) && health > 0.0 && health <= 1_000_000.0) {
+                healthTenths = (int) Math.round(health * 10.0);
+            }
+            long mask = parseHexUnsigned(entry, fieldStarts[5], fieldEnds[5]);
+            if (mask >= 0L) armorMask = (int) mask;
+            double friendValue = parseDecimal(entry, fieldStarts[6], fieldEnds[6]);
+            friend = friendValue > 0.5;
+            offStart = fieldStarts[7];
+            offEnd = fieldEnds[7];
+        } else if (fieldCount >= 7) {
+            nameField = 6;
+            long mask = parseHexUnsigned(entry, fieldStarts[5], fieldEnds[5]);
+            if (mask >= 0L) armorMask = (int) mask;
+        } else if (fieldCount == 6) {
+            nameField = 5;
+        } else if (fieldCount == 5) {
+            nameField = 4;
+        } else {
+            nameField = 3;
+        }
+
+        int nameStart = fieldStarts[nameField];
+        int nameEnd = fieldEnds[nameField];
+        int nameLen = nameEnd - nameStart;
+        if (nameLen <= 0) return false;
+        if (nameLen > MAX_NAME_LENGTH) nameEnd = nameStart + MAX_NAME_LENGTH;
+        int stableNameLen = nameEnd - nameStart;
+        boolean sameName = label.nameWidthValid
+                && (label.nameEnd - label.nameStart) == stableNameLen
+                && label.entry.regionMatches(label.nameStart, entry, nameStart, stableNameLen);
+
+        int offLen = offEnd - offStart;
+        boolean sameOffhand = offLen >= 0
+                && label.offhand.length() == offLen
+                && (offLen == 0 || entry.regionMatches(offStart, label.offhand, 0, offLen));
+        if (!sameOffhand) {
+            String rawOffhand = offLen > 0 && offLen <= MAX_OFFHAND_LENGTH
+                    ? entry.substring(offStart, offEnd) : "";
+            label.offhand = rawOffhand;
+            label.offhandKey = itemKey(rawOffhand);
+        }
+
+        label.x = fx;
+        label.y = fy;
+        label.armorMask = armorMask;
+        label.armorIconCount = countArmorIcons(armorMask);
+        label.friend = friend;
+        if (label.healthTenths != healthTenths) {
+            label.healthTenths = healthTenths;
+            label.healthTextTenths = -1;
+        }
+        label.entry = entry;
+        label.nameStart = nameStart;
+        label.nameEnd = nameEnd;
+        if (!sameName) label.nameWidthValid = false;
+        return true;
+    }
+
+    private static double parseDecimal(String s, int start, int end) {
+        int i = start;
+        while (i < end && s.charAt(i) <= ' ') i++;
+        while (end > i && s.charAt(end - 1) <= ' ') end--;
+        if (i >= end) return Double.NaN;
+        boolean negative = false;
+        char c = s.charAt(i);
+        if (c == '-' || c == '+') {
+            negative = c == '-';
+            i++;
+        }
+        double value = 0.0;
+        int digits = 0;
+        while (i < end) {
+            c = s.charAt(i);
+            if (c < '0' || c > '9') break;
+            value = value * 10.0 + (c - '0');
+            digits++;
+            i++;
+        }
+        if (i < end && s.charAt(i) == '.') {
+            i++;
+            double scale = 0.1;
+            while (i < end) {
+                c = s.charAt(i);
+                if (c < '0' || c > '9') break;
+                value += (c - '0') * scale;
+                scale *= 0.1;
+                digits++;
+                i++;
+            }
+        }
+        if (digits == 0 || i != end || !Double.isFinite(value)) return Double.NaN;
+        return negative ? -value : value;
+    }
+
+    private static long parseHexUnsigned(String s, int start, int end) {
+        int i = start;
+        while (i < end && s.charAt(i) <= ' ') i++;
+        while (end > i && s.charAt(end - 1) <= ' ') end--;
+        if (i >= end) return -1L;
+        long value = 0L;
+        int digits = 0;
+        for (; i < end; i++) {
+            char c = s.charAt(i);
+            int d;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+            else return -1L;
+            if (digits >= 8) return -1L;
+            value = (value << 4) | d;
+            digits++;
+        }
+        return digits == 0 ? -1L : value;
     }
 
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        if (!moduleEnabled || labels.length == 0) return;
+        if (!moduleEnabled || labelCount == 0 || getWidth() <= 0 || getHeight() <= 0) return;
         try {
-            applyTextStyle();
-            for (Label label : labels) {
+            for (int i = 0; i < labelCount; i++) {
                 try {
-                    drawLabel(canvas, label);
+                    drawLabel(canvas, labels[i]);
                 } catch (Throwable ignored) {
                 }
             }
@@ -373,80 +662,52 @@ public class NameTagsOverlay extends View {
         }
     }
 
-    private void applyTextStyle() {
-        textPaint.setTextSize(nameSize * density);
-        textPaint.clearShadowLayer();
-    }
-
     private void drawLabel(Canvas canvas, Label label) {
-        final float iconSize = Math.max(8, armorSize) * density;
-        final float iconGap = 1.3f * density;
-        final float nameWidth = textPaint.measureText(label.name);
-        final int iconCount = countArmorIcons(label.armorMask);
-        final Bitmap item = showOffhand ? itemIcon(label.offhand) : null;
+        if (!label.nameWidthValid) {
+            label.nameWidth = nameFillPaint.measureText(
+                    label.entry, label.nameStart, label.nameEnd);
+            label.nameWidthValid = true;
+        }
+        final float nameWidth = label.nameWidth;
         final float baseline = label.y;
-        final float centerY = baseline + (textPaint.ascent() + textPaint.descent()) * 0.5f;
+        final float centerY = baseline + (nameFillPaint.ascent() + nameFillPaint.descent()) * 0.5f;
 
-        // Иконки брони — сверху, по центру над ником.
-        if (iconCount > 0) {
-            final float iconsWidth = iconCount * iconSize + (iconCount - 1) * iconGap;
+        if (showArmor && label.armorIconCount > 0) {
+            final float iconsWidth = label.armorIconCount * armorIconPx
+                    + (label.armorIconCount - 1) * iconGap;
             final float ix = label.x - iconsWidth * 0.5f;
-            final float iy = baseline + textPaint.ascent() - dp(4f) - iconSize;
-            drawArmorRow(canvas, label.armorMask, iconCount, ix, iy,
-                    iconSize, iconGap);
+            final float iy = baseline + nameFillPaint.ascent() - dp(4f) - armorIconPx;
+            drawArmorRow(canvas, label.armorMask, label.armorIconCount, ix, iy);
         }
 
-        // Ник — ровно по центру цели, с аккуратной обводкой.
-        textPaint.setTextAlign(Paint.Align.CENTER);
-        textPaint.setStyle(Paint.Style.STROKE);
-        textPaint.setStrokeWidth(Math.max(2f, nameSize * 0.16f) * density);
-        textPaint.setStrokeJoin(Paint.Join.ROUND);
-        textPaint.setColor(nameOutlineColor);
-        canvas.drawText(label.name, label.x, baseline, textPaint);
-        textPaint.setStyle(Paint.Style.FILL);
-        textPaint.setColor(label.friend ? FRIEND_COLOR : nameColor);
-        canvas.drawText(label.name, label.x, baseline, textPaint);
+        canvas.drawText(label.entry, label.nameStart, label.nameEnd,
+                label.x, baseline, nameStrokePaint);
+        nameFillPaint.setColor(label.friend ? FRIEND_COLOR : nameColor);
+        canvas.drawText(label.entry, label.nameStart, label.nameEnd,
+                label.x, baseline, nameFillPaint);
 
-        // HP врага под ником.
-        if (label.health > 0.0f) {
-            final String hpText = String.format(java.util.Locale.US, "HP %.1f", label.health);
-            final float oldSize = textPaint.getTextSize();
-            textPaint.setTextSize(Math.max(8.0f, nameSize * 0.82f) * density);
-            textPaint.setTextAlign(Paint.Align.CENTER);
-            textPaint.setStyle(Paint.Style.FILL);
-            textPaint.setColor(label.friend ? FRIEND_COLOR : 0xFFFF5A5A);
-            canvas.drawText(hpText, label.x, baseline + dp(11f) + oldSize * 0.15f, textPaint);
-            textPaint.setTextSize(oldSize);
+        if (label.healthTenths >= 0) {
+            ensureHealthText(label);
+            hpPaint.setColor(label.friend ? FRIEND_COLOR : 0xFFFF5A5A);
+            canvas.drawText(label.healthText, label.x, baseline + hpBaselineOffset, hpPaint);
         }
-        textPaint.setTextAlign(Paint.Align.LEFT);
 
-        // Офф-хенд предмет — слева от ника.
-        if (item != null) {
-            final float ix = label.x - nameWidth * 0.5f - dp(3f) - iconSize;
-            iconRect.set(ix, centerY - iconSize * 0.5f,
-                    ix + iconSize, centerY + iconSize * 0.5f);
-            drawIcon(canvas, item, iconRect, null);
+        if (showOffhand && !label.offhandKey.isEmpty()) {
+            Bitmap item = itemIcon(label.offhandKey);
+            if (item != null) {
+                final float ix = label.x - nameWidth * 0.5f - dp(3f) - armorIconPx;
+                iconRect.set(ix, centerY - armorIconPx * 0.5f,
+                        ix + armorIconPx, centerY + armorIconPx * 0.5f);
+                drawIcon(canvas, item, iconRect, null);
+            }
         }
     }
 
-
-    private void drawPanel(Canvas canvas, float minX, float minY,
-                           float maxX, float maxY, boolean friend) {
-        // Фон name tag полностью прозрачный — виден только ник и иконки.
-    }
-
-    private void drawBrackets(Canvas canvas, RectF rect, int accent) {
-        borderPaint.setColor(accent);
-        borderPaint.setStrokeWidth(dp(1.6f));
-        float length = Math.min(dp(10f), rect.width() * 0.22f);
-        canvas.drawLine(rect.left, rect.top, rect.left + length, rect.top, borderPaint);
-        canvas.drawLine(rect.left, rect.top, rect.left, rect.top + length, borderPaint);
-        canvas.drawLine(rect.right, rect.top, rect.right - length, rect.top, borderPaint);
-        canvas.drawLine(rect.right, rect.top, rect.right, rect.top + length, borderPaint);
-        canvas.drawLine(rect.left, rect.bottom, rect.left + length, rect.bottom, borderPaint);
-        canvas.drawLine(rect.left, rect.bottom, rect.left, rect.bottom - length, borderPaint);
-        canvas.drawLine(rect.right, rect.bottom, rect.right - length, rect.bottom, borderPaint);
-        canvas.drawLine(rect.right, rect.bottom, rect.right, rect.bottom - length, borderPaint);
+    private static void ensureHealthText(Label label) {
+        if (label.healthTextTenths == label.healthTenths) return;
+        int tenths = label.healthTenths;
+        label.healthText = "HP " + (tenths / 10) + "." + (char) ('0' + (tenths % 10));
+        label.healthTextTenths = tenths;
     }
 
     private int countArmorIcons(int mask) {
@@ -457,57 +718,31 @@ public class NameTagsOverlay extends View {
         return count;
     }
 
-    private void drawArmorRow(Canvas canvas, int mask, int count, float cursor,
-                              float top, float iconSize, float gap) {
-        if (mask != 0) {
-            for (int slot = 0; slot < 4; slot++) {
-                int material = (mask >>> (slot * 8)) & 0xFF;
-                if (material == 0) continue;
-                Bitmap icon = armorIcon(material, slot);
-                if (icon != null) {
-                    iconRect.set(cursor, top, cursor + iconSize, top + iconSize);
-                    drawIcon(canvas, icon, iconRect,
-                            material == 1 ? leatherFilter
-                                    : material == 9 ? otherFilter : null);
-                }
-                cursor += iconSize + gap;
-            }
-            return;
-        }
-        for (int i = 0; i < count; i++) {
-            Bitmap icon = armorIcon(3, i);
+    private void drawArmorRow(Canvas canvas, int mask, int count,
+                              float cursor, float top) {
+        for (int slot = 0; slot < 4; slot++) {
+            int material = (mask >>> (slot * 8)) & 0xFF;
+            if (material == 0) continue;
+            Bitmap icon = armorIcon(material, slot);
             if (icon != null) {
-                iconRect.set(cursor, top, cursor + iconSize, top + iconSize);
-                drawIcon(canvas, icon, iconRect, otherFilter);
+                iconRect.set(cursor, top, cursor + armorIconPx, top + armorIconPx);
+                drawIcon(canvas, icon, iconRect,
+                        material == 1 ? leatherFilter
+                                : material == 9 ? otherFilter : null);
             }
-            cursor += iconSize + gap;
+            cursor += armorIconPx + iconGap;
+            if (--count <= 0) break;
         }
     }
 
-    private void drawIcon(Canvas canvas, Bitmap bitmap, RectF dst,
-                          ColorFilter filter) {
-        if (nameBlur > 0) {
-            float radius = Math.max(1f, nameBlur * 0.32f) * density;
-            haloPaint.setColorFilter(shadowFilter);
-            haloPaint.setAlpha(170);
-            for (int i = 0; i < 4; i++) {
-                float dx = i == 0 ? -radius : i == 1 ? radius : 0f;
-                float dy = i == 2 ? -radius : i == 3 ? radius : 0f;
-                haloRect.set(dst);
-                haloRect.offset(dx, dy);
-                canvas.drawBitmap(bitmap, null, haloRect, haloPaint);
-            }
-            haloPaint.setAlpha(255);
-            haloPaint.setColorFilter(null);
-        }
+    private void drawIcon(Canvas canvas, Bitmap bitmap, RectF dst, ColorFilter filter) {
         iconPaint.setColorFilter(filter);
         canvas.drawBitmap(bitmap, null, dst, iconPaint);
         iconPaint.setColorFilter(null);
     }
 
-    private Bitmap itemIcon(String raw) {
-        String key = itemKey(raw);
-        if (key.isEmpty()) return null;
+    private Bitmap itemIcon(String key) {
+        if (key == null || key.isEmpty()) return null;
         if (itemIcons.containsKey(key)) return itemIcons.get(key);
         Bitmap bitmap = null;
         try {
@@ -526,15 +761,15 @@ public class NameTagsOverlay extends View {
         return bitmap;
     }
 
-    private String itemKey(String raw) {
+    private static String itemKey(String raw) {
         if (raw == null) return "";
         String key = raw.trim().toLowerCase(Locale.US).replace(' ', '_');
         int colon = key.indexOf(':');
         if (colon >= 0) key = key.substring(colon + 1);
-        return key;
+        return key.length() > 64 ? "" : key;
     }
 
-    private String[] itemCandidates(String key) {
+    private static String[] itemCandidates(String key) {
         ArrayList<String> out = new ArrayList<>();
         out.add(key);
         if (key.endsWith("_bucket")) {
@@ -596,8 +831,8 @@ public class NameTagsOverlay extends View {
                 slot < 0 || slot >= PIECES.length) {
             return null;
         }
-        Bitmap cached = armorIcons[material][slot];
-        if (cached != null) return cached;
+        if (armorAttempted[material][slot]) return armorIcons[material][slot];
+        armorAttempted[material][slot] = true;
         Bitmap bitmap = null;
         try {
             int resource = getResources().getIdentifier(

@@ -1122,9 +1122,19 @@ private:
   float m_faJerkCap = 300000.0f;
   float m_faAccTau = 0.028f;
   float m_faTickCapJitter = 1.0f;
+  float m_faCoreTau = 0.055f;
   float m_faLastEmitYaw = 0.0f, m_faLastEmitPitch = 0.0f;
   int64_t m_faLastEmitAt = 0;
   int64_t m_faNextDriftAt = 0;
+  // v12 slow within-session drift: tracking gain, feed-forward bias, response
+  // time, micro-adjustment cadence and target-point travel. These change on
+  // tens-of-seconds timescales, never between frames, so they add long-session
+  // variety without tremor.
+  float m_sessAimGainScale = 1.0f;
+  float m_sessFFBias = 0.88f;
+  float m_sessAccTauScale = 1.0f;
+  float m_sessMicroTempo = 1.0f;
+  float m_sessPointTravelScale = 1.0f;
 
   // ---- Killaura v2: natural visible aim, click and crit model ----
   struct KaV2State {

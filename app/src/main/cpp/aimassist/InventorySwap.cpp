@@ -135,7 +135,9 @@ constexpr uintptr_t kItemStackCount = 0x22;
 // with fresh net ids. Submission is event-driven on that snapshot arrival;
 // this timeout is only the fallback for a server that sends no fresh snapshot,
 // so the request does not go out with previous stack ids while one is in flight.
-constexpr int64_t kOpenSettleMs = 15;
+constexpr int64_t kOpenSettleMs = 60;
+constexpr int64_t kScanRetryIntervalMs = 40;
+constexpr int kMaxSwapRetries = 2;
 constexpr int64_t kOpenAckTimeoutMs = 3000;
 constexpr int64_t kScanWaitMs = 1500;
 constexpr int64_t kServerIdTimeoutMs = 2000;
@@ -183,11 +185,20 @@ struct PendingSwap {
   bool cancelled = false;
   bool ownsScreen = false;
   bool openAcknowledged = false;
+  bool openFallbackUsed = false;
   bool packetOnly = false;
   bool scanOnly = false;
   bool rescanAfterAck = false;
+  bool timedOut = false;
   int retries = 0;
   int response = -1;
+  std::string sourceItemId;
+  int64_t settleSince = 0;
+  int64_t lastScanAt = 0;
+  uint64_t scanSeq = 0;
+  uint64_t freshBaseSeq = 0;
+  uint64_t submittedSnapshotSeq = 0;
+  bool scanned = false;
   SlotResult firstResult{};
   SlotResult secondResult{};
 };
@@ -286,6 +297,13 @@ int64_t nowMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
+}
+
+int32_t allocateRequestId() {
+  const int32_t id = g_nextRequest;
+  g_nextRequest -= 2;
+  if (g_nextRequest < -2000000000) g_nextRequest = -1500000001;
+  return id;
 }
 
 void disarmSprintHoldLocked(const char *reason) {
@@ -1242,16 +1260,35 @@ const char *aliasesForItem(const std::string &canonical) {
   return nullptr;
 }
 
+std::string compactWord(const std::string &normalized) {
+  std::string out;
+  out.reserve(normalized.size());
+  for (const char c : normalized) {
+    if (c != ' ') out.push_back(c);
+  }
+  return out;
+}
+
+struct SearchVariant {
+  std::string text;
+  std::string compact;
+  std::vector<std::string> words;
+};
+
 struct SearchQuery {
-  std::vector<std::string> variants;
+  std::vector<SearchVariant> variants;
 };
 
 void addSearchVariant(SearchQuery &query, const std::string &variant) {
   if (variant.empty()) return;
-  for (const std::string &existing : query.variants) {
-    if (existing == variant) return;
+  for (const SearchVariant &existing : query.variants) {
+    if (existing.text == variant) return;
   }
-  query.variants.push_back(variant);
+  SearchVariant compiled;
+  compiled.text = variant;
+  compiled.compact = compactWord(variant);
+  compiled.words = splitWords(variant);
+  query.variants.push_back(std::move(compiled));
 }
 
 SearchQuery makeSearchQuery(const std::string &input) {
@@ -1293,15 +1330,6 @@ bool containsWholeWords(const std::string &candidate,
   const std::string hay = " " + candidate + " ";
   const std::string needle = " " + query + " ";
   return hay.find(needle) != std::string::npos;
-}
-
-std::string compactWord(const std::string &normalized) {
-  std::string out;
-  out.reserve(normalized.size());
-  for (const char c : normalized) {
-    if (c != ' ') out.push_back(c);
-  }
-  return out;
 }
 
 int boundedEditDistance(const std::string &a, const std::string &b,
@@ -1353,8 +1381,12 @@ int wordScore(const std::string &query, const std::string &candidate) {
 int scoreNormalizedText(const std::string &candidate,
                         const SearchQuery &query) {
   if (candidate.empty() || query.variants.empty()) return 0;
+  const std::string compactCandidate = compactWord(candidate);
+  std::vector<std::string> candidateWords;
+  bool wordsReady = false;
   int best = 0;
-  for (const std::string &wanted : query.variants) {
+  for (const SearchVariant &variant : query.variants) {
+    const std::string &wanted = variant.text;
     if (wanted.empty()) continue;
     int score = 0;
     if (candidate == wanted) {
@@ -1368,23 +1400,23 @@ int scoreNormalizedText(const std::string &candidate,
                containsWholeWords(candidate, wanted)) {
       score = 790;
     } else {
-      const std::string compactCandidate = compactWord(candidate);
-      const std::string compactWanted = compactWord(wanted);
-      if (compactWanted.size() >= 4 &&
-          compactCandidate == compactWanted) {
+      if (variant.compact.size() >= 4 &&
+          compactCandidate == variant.compact) {
         score = 920;
-      } else if (compactWanted.size() >= 4 &&
-                 startsWith(compactCandidate, compactWanted)) {
+      } else if (variant.compact.size() >= 4 &&
+                 startsWith(compactCandidate, variant.compact)) {
         score = 810;
       }
     }
-    if (score == 0) {
-      const std::vector<std::string> wantedWords = splitWords(wanted);
-      const std::vector<std::string> candidateWords = splitWords(candidate);
-      if (wantedWords.size() >= 1 && candidateWords.size() >= 1) {
+    if (score == 0 && !variant.words.empty()) {
+      if (!wordsReady) {
+        candidateWords = splitWords(candidate);
+        wordsReady = true;
+      }
+      if (!candidateWords.empty()) {
         int total = 0;
         bool allMatched = true;
-        for (const std::string &wantedWord : wantedWords) {
+        for (const std::string &wantedWord : variant.words) {
           if (wantedWord.size() < 2) {
             allMatched = false;
             break;
@@ -1401,21 +1433,28 @@ int scoreNormalizedText(const std::string &candidate,
           total += bestWord;
         }
         if (allMatched) {
-          score = 560 + total / std::max<size_t>(1, wantedWords.size()) / 2;
-          if (wantedWords.size() == candidateWords.size()) score += 12;
+          score = 560 + total / std::max<size_t>(1, variant.words.size()) / 2;
+          if (variant.words.size() == candidateWords.size()) score += 12;
         }
       }
     }
-    best = std::max(best, score);
+    if (score > best) best = score;
+    if (best == 1000) break;
   }
   return best;
 }
 
-int scoreSearchText(const std::string &text, const SearchQuery &query,
-                    int weightPermille = 1000) {
-  const int score = scoreNormalizedText(normalizeName(text), query);
+int scoreNormalizedSearchText(const std::string &normalized,
+                              const SearchQuery &query,
+                              int weightPermille = 1000) {
+  const int score = scoreNormalizedText(normalized, query);
   if (score <= 0) return 0;
   return score * std::clamp(weightPermille, 0, 1000) / 1000;
+}
+
+int scoreSearchText(const std::string &text, const SearchQuery &query,
+                    int weightPermille = 1000) {
+  return scoreNormalizedSearchText(normalizeName(text), query, weightPermille);
 }
 
 int scoreAliasText(const std::string &canonical, const SearchQuery &query) {
@@ -1429,6 +1468,7 @@ int scoreAliasText(const std::string &canonical, const SearchQuery &query) {
         end ? std::string(line, static_cast<size_t>(end - line))
             : std::string(line);
     best = std::max(best, scoreSearchText(value, query));
+    if (best == 1000) break;
     line = end ? end + 1 : nullptr;
   }
   return best;
@@ -1436,9 +1476,11 @@ int scoreAliasText(const std::string &canonical, const SearchQuery &query) {
 
 int scoreItemIdentifier(const std::string &raw, const SearchQuery &query) {
   int best = scoreSearchText(raw, query);
+  if (best == 1000) return best;
   const std::string canonical = canonicalItemId(raw);
   if (!canonical.empty()) {
     best = std::max(best, scoreSearchText(canonical, query));
+    if (best == 1000) return best;
     best = std::max(best, scoreAliasText(canonical, query));
   }
   return best;
@@ -1571,16 +1613,13 @@ std::string stackUserData(const void *stack) {
 int scoreLocalStack(const void *stack, const SearchQuery &query) {
   if (!stack || query.variants.empty()) return 0;
   const uintptr_t base = reinterpret_cast<uintptr_t>(stack);
-  const std::string identifier = gameecs::stackItemName(base);
-  const std::string descriptionId =
-      itemIdentifier(const_cast<void *>(stack));
+  uintptr_t item = 0;
+  if (!aimbot::mem::read(base + kItemStackItem, item) || !item) return 0;
+  int best = scoreItemIdentifier(gameecs::stackItemName(base), query);
+  if (best == 1000) return best;
   const std::string tag = stackUserData(stack);
-  const std::string display = tag.empty() ? std::string{} : nbtDisplayName(tag);
-  int best = scoreItemIdentifier(identifier, query);
-  if (descriptionId != identifier) {
-    best = std::max(best, scoreItemIdentifier(descriptionId, query));
-  }
   if (!tag.empty()) {
+    const std::string display = nbtDisplayName(tag);
     best = std::max(best, scoreSearchText(tag, query, 760));
     best = std::max(best, scoreSearchText(display, query));
   }
@@ -1813,7 +1852,10 @@ void parseItemRegistry(void *packet) {
       def.runtimeId = runtimeId;
     }
     extractRegistryText(element, def.text);
-    if (!def.text.empty()) ++withText;
+    if (!def.text.empty()) {
+      def.text = normalizeName(def.text);
+      if (!def.text.empty()) ++withText;
+    }
     std::string key = canonicalItemId(def.name);
     if (key.empty()) key = normalizeName(def.name);
     if (key.empty()) continue;
@@ -1861,15 +1903,19 @@ const RegistryDef *registryDefForName(const std::string &name) {
 int scoreServerStack(const ServerStack &entry, const SearchQuery &query) {
   if (!entry.present || query.variants.empty()) return 0;
   int best = scoreItemIdentifier(entry.name, query);
+  if (best == 1000) return best;
   best = std::max(best, scoreSearchText(entry.displayName, query));
+  if (best == 1000) return best;
   if (!entry.userData.empty()) {
     const std::string display = nbtDisplayName(entry.userData);
     best = std::max(best, scoreSearchText(display, query));
+    if (best == 1000) return best;
     best = std::max(best, scoreSearchText(entry.userData, query, 680));
   }
   if (const RegistryDef *def = registryDefForName(entry.name)) {
     best = std::max(best, scoreItemIdentifier(def->name, query));
-    best = std::max(best, scoreSearchText(def->text, query, 950));
+    if (best == 1000) return best;
+    best = std::max(best, scoreNormalizedSearchText(def->text, query, 950));
   }
   return best;
 }
@@ -2429,7 +2475,7 @@ bool suppressIncomingOpen(void *packet) {
       if (g_pending.active && g_pending.ownsScreen &&
           !g_pending.openAcknowledged) {
         g_pending.openAcknowledged = true;
-        g_pending.started = now;
+        g_pending.settleSince = now;
         diagLog(kTag,
                 "hidden open acknowledged t=%lldms snapshotsSinceOpen=%llu",
                 static_cast<long long>(g_pending.begunAt
@@ -2789,14 +2835,27 @@ bool submitPendingRequestLocked() {
       task.secondNet = secondSnap->netId;
       if (secondSnap->count > 0) task.secondCount = secondSnap->count;
     }
-    if (task.kind == Pending::On && firstSnap && firstSnap->present &&
-        !g_pendingSide.empty()) {
-      const std::string &key =
-          g_pendingSide == "A" ? g_itemA : g_itemB;
-      if (!key.empty() && !serverStackHasFragment(*firstSnap, key)) {
-        diagLog(kTag, "submit: source slot no longer matches %s",
-                key.c_str());
-        return false;
+    if (task.kind == Pending::On && firstSnap && firstSnap->present) {
+      bool identityVerified = false;
+      if (!task.sourceItemId.empty()) {
+        std::string currentId = canonicalItemId(firstSnap->name);
+        if (currentId.empty()) currentId = normalizeName(firstSnap->name);
+        if (!currentId.empty()) {
+          if (currentId != task.sourceItemId) {
+            diagLog(kTag, "submit: source slot item changed %s -> %s",
+                    task.sourceItemId.c_str(), currentId.c_str());
+            return false;
+          }
+          identityVerified = true;
+        }
+      }
+      if (!identityVerified && !g_pendingSide.empty()) {
+        const std::string &key = g_pendingSide == "A" ? g_itemA : g_itemB;
+        if (!key.empty() && !serverStackHasFragment(*firstSnap, key)) {
+          diagLog(kTag, "submit: source slot no longer matches %s",
+                  key.c_str());
+          return false;
+        }
       }
     }
   }
@@ -2959,6 +3018,7 @@ bool submitPendingRequestLocked() {
       task.openAcknowledged && task.started > 0 ? submitAt - task.started : -1;
   task.submitted = true;
   task.submittedAt = submitAt;
+  task.submittedSnapshotSeq = g_snapshotSequence;
   const bool sent = sendToServer(g_session.sender, packet);
   if (!sent) {
     task.submitted = false;
@@ -2993,9 +3053,11 @@ bool submitPendingRequestLocked() {
 // has been refreshed, so a slot move or a fresh relog is picked up without
 // asking the player to open the inventory manually.
 bool findConfiguredSourceLocked(void *player, void *inventory, int &source,
-                                std::string &side, bool logMiss = true) {
+                                std::string &side, bool logMiss = true,
+                                bool *fromServer = nullptr) {
   source = -1;
   side.clear();
+  if (fromServer) *fromServer = false;
   const SearchQuery queryA = makeSearchQuery(g_itemA);
   const SearchQuery queryB = makeSearchQuery(g_itemB);
   const bool haveA = !g_itemA.empty() && !queryA.variants.empty();
@@ -3037,9 +3099,16 @@ bool findConfiguredSourceLocked(void *player, void *inventory, int &source,
           (score == best.score && i < best.slot)) {
         best = Match{i, score, true};
       }
+      if (score >= 1000) break;
     }
     if (inventory) {
-      for (int i = 0; i < static_cast<int>(kMaxSlots); ++i) {
+      // A later local stack can only improve the result or win a tie at a
+      // lower slot. Once the server already gave an exact match at slot N,
+      // only local slots below N can change the chosen slot.
+      const int localLimit = best.score >= 1000 && best.server
+                                 ? best.slot
+                                 : static_cast<int>(kMaxSlots);
+      for (int i = 0; i < localLimit; ++i) {
         if (i == exclude) continue;
         void *candidate = itemAt(inventory, i);
         if (!candidate) continue;
@@ -3049,6 +3118,7 @@ bool findConfiguredSourceLocked(void *player, void *inventory, int &source,
             (score == best.score && i < best.slot)) {
           best = Match{i, score, false};
         }
+        if (score >= 1000) break;
       }
     }
     return best;
@@ -3074,6 +3144,7 @@ bool findConfiguredSourceLocked(void *player, void *inventory, int &source,
   if (chosen.slot >= 0) {
     source = chosen.slot;
     side = chosenKey;
+    if (fromServer) *fromServer = chosen.server;
     const std::string &key = chosenKey == "A" ? g_itemA : g_itemB;
     if (chosen.server) {
       const ServerStack &entry = g_serverInv[chosen.slot];
@@ -3111,14 +3182,24 @@ bool findConfiguredSourceLocked(void *player, void *inventory, int &source,
 // first click without opening the inventory by hand.
 bool resolveScanLocked(PendingSwap &task) {
   if (!task.scanOnly && !task.rescanAfterAck) return true;
+  const int64_t now = nowMs();
+  if (task.scanned && task.scanSeq == g_snapshotSequence &&
+      now - task.lastScanAt < kScanRetryIntervalMs) {
+    if (now - task.started >= kScanWaitMs) task.response = 254;
+    return false;
+  }
+  task.scanned = true;
+  task.scanSeq = g_snapshotSequence;
+  task.lastScanAt = now;
   int source = -1;
   std::string side;
+  bool sourceFromServer = false;
   if (!findConfiguredSourceLocked(task.player, task.inventory, source, side,
-                                  false)) {
+                                  false, &sourceFromServer)) {
     // The full InventoryContent snapshot can arrive a frame or two after the
     // ContainerOpen ack. Keep waiting briefly before declaring the item gone.
     if ((task.scanOnly || task.rescanAfterAck) &&
-        nowMs() - task.started < kScanWaitMs) {
+        now - task.started < kScanWaitMs) {
       return false;
     }
     task.response = 254;
@@ -3143,6 +3224,18 @@ bool resolveScanLocked(PendingSwap &task) {
   const ServerStack *destSnap = &g_serverOffhand;
   void *sourceStack = task.inventory ? itemAt(task.inventory, source) : nullptr;
   void *destStack = const_cast<void *>(offhandItem(task.player));
+  std::string identity;
+  if (sourceFromServer && sourceSnap && sourceSnap->present) {
+    identity = sourceSnap->name;
+  }
+  if (identity.empty() && sourceStack) {
+    identity = gameecs::stackItemName(reinterpret_cast<uintptr_t>(sourceStack));
+  }
+  if (identity.empty() && sourceSnap && sourceSnap->present) {
+    identity = sourceSnap->name;
+  }
+  task.sourceItemId = canonicalItemId(identity);
+  if (task.sourceItemId.empty()) task.sourceItemId = normalizeName(identity);
   int32_t firstNet = sourceSnap && sourceSnap->present ? sourceSnap->netId : 0;
   int32_t secondNet = destSnap && destSnap->present ? destSnap->netId : 0;
   int32_t localNet = 0;
@@ -3171,9 +3264,45 @@ bool resolveScanLocked(PendingSwap &task) {
   return true;
 }
 
+bool beginPendingRetryLocked(const char *reason) {
+  auto &task = g_pending;
+  if (!task.active || !task.packetOnly || task.cancelled || task.timedOut ||
+      task.retries >= kMaxSwapRetries || !g_session.open) {
+    return false;
+  }
+  const int64_t now = nowMs();
+  const int32_t oldRequest = task.request;
+  const uint64_t sentSnapshotSeq = task.submittedSnapshotSeq;
+  if (task.submitted) retireRequest(oldRequest, now);
+  ++task.retries;
+  task.request = allocateRequestId();
+  diagLog(kTag,
+          "retry %d/%d: %s req=%d -> %d sentSnap=%llu nowSnap=%llu",
+          task.retries, kMaxSwapRetries, reason, oldRequest, task.request,
+          static_cast<unsigned long long>(sentSnapshotSeq),
+          static_cast<unsigned long long>(g_snapshotSequence));
+  task.submitted = false;
+  task.submittedAt = 0;
+  task.response = -1;
+  task.timedOut = false;
+  task.firstResult = SlotResult{};
+  task.secondResult = SlotResult{};
+  task.sourceItemId.clear();
+  task.freshBaseSeq = std::max(task.freshBaseSeq, sentSnapshotSeq);
+  task.started = now;
+  task.settleSince = now;
+  // On rebuilds the source from the configured item; Off keeps the selected
+  // offhand and destination slot and only refreshes their stack ids.
+  task.scanOnly = task.kind == Pending::On;
+  task.rescanAfterAck = false;
+  task.scanned = false;
+  task.lastScanAt = 0;
+  task.scanSeq = 0;
+  return true;
+}
+
 void finishPendingLocked(const char *reason) {
   auto &task = g_pending;
-  restoreSprintHoldLocked("finish begin");
   if (task.response == 254) {
     diagLog(kTag, "finish: refreshed snapshot has no configured item");
     g_lastResult.store(-1, std::memory_order_relaxed);
@@ -3201,11 +3330,11 @@ void finishPendingLocked(const char *reason) {
     return;
   }
   bool accepted = false;
+  const int64_t now = nowMs();
   const bool timedOut =
-      task.submitted
-          ? (nowMs() - task.submittedAt >= kResponseTimeoutMs &&
-             task.response < 0)
-          : false;
+      task.timedOut ||
+      (task.submitted && task.response < 0 &&
+       now - task.submittedAt >= kResponseTimeoutMs);
   if (task.packetOnly) {
     accepted = task.response == 0;
   } else if (task.response == 0 && task.firstResult.present &&
@@ -3219,24 +3348,14 @@ void finishPendingLocked(const char *reason) {
                  task.secondResult.count == expectedSecond;
     }
   }
-  if (!accepted && task.packetOnly && task.kind == Pending::On &&
-      task.response > 0 && task.response != 255 && task.retries == 0 &&
+  if (!accepted && task.packetOnly && task.response > 0 &&
+      task.response != 255 && !task.cancelled && !timedOut &&
       g_session.open) {
-    // The server rejected the request because at least one stack id was stale.
-    // A fresh container snapshot is normally already here by the time the
-    // rejection comes back, so resubmit once with the refreshed ids while the
-    // hidden window is still open.
-    if (task.submitted) retireRequest(task.request, nowMs());
-    diagLog(kTag, "finish: retrying rejected swap with refreshed snapshot");
-    ++task.retries;
-    task.submitted = false;
-    task.submittedAt = 0;
-    task.response = -1;
-    // The rejection usually means the scanned slot was stale (the player
-    // moved the stack, or the server had already rotated the item ids).
-    // Rebuild the request from the snapshot instead of resending old ids.
-    task.scanOnly = true;
-    return;
+    // A rejection means at least one stack id was stale. Retire this request
+    // id, allocate a fresh one, and rebuild from a snapshot newer than the one
+    // we sent. A server that sends no snapshot falls back after a short settle
+    // delay, so this can never spin on the same ids.
+    if (beginPendingRetryLocked("server rejected")) return;
   }
   void *first = nullptr;
   void *second = nullptr;
@@ -3408,12 +3527,13 @@ void finishPendingLocked(const char *reason) {
 // hotbar-only or main-inventory-only update must not mark an unrelated slot as
 // fresh and let a stale stack net id go out.
 bool snapshotFreshForTask(const PendingSwap &task) {
+  const uint64_t baseSeq =
+      std::max(g_session.openSnapshotSeq, task.freshBaseSeq);
   const auto slotFresh = [&](int slot) {
     return slot >= 0 && slot < static_cast<int>(g_invSlotSnapshotSeq.size()) &&
-           g_invSlotSnapshotSeq[slot] > g_session.openSnapshotSeq;
+           g_invSlotSnapshotSeq[slot] > baseSeq;
   };
-  const bool offhandFresh =
-      g_offhandSnapshotSeq > g_session.openSnapshotSeq;
+  const bool offhandFresh = g_offhandSnapshotSeq > baseSeq;
   const bool destOccupied =
       task.secondNet > 0 || task.secondCount > 0;
   if (task.kind == Pending::On) {
@@ -3460,39 +3580,56 @@ void advanceHiddenSession() {
   if (!task.submitted && task.response < 0) {
     if (task.packetOnly) {
       if (task.ownsScreen && !task.openAcknowledged) {
-        if (now - task.started < kOpenAckTimeoutMs) return;
-        diagLog(kTag, "direct open ack timeout, submitting without ack");
+        if (snapshotFreshForTask(task)) {
+          // A snapshot newer than the open proves the server processed it even
+          // when the matching ContainerOpen acknowledgement never arrives.
+          task.openFallbackUsed = true;
+          diagLog(kTag, "fresh snapshot before open ack, proceeding");
+        } else if (now - task.started < kOpenAckTimeoutMs) {
+          return;
+        } else {
+          task.openFallbackUsed = true;
+          diagLog(kTag, "direct open ack timeout, submitting without ack");
+        }
       }
       if (!resolveScanLocked(task)) {
         // response 254 means the refreshed snapshot still has no configured
         // item; finishPendingLocked turns that into the "not found" result.
-      } else if (task.ownsScreen && task.openAcknowledged &&
+      } else if (task.ownsScreen &&
+                 (task.openAcknowledged || task.openFallbackUsed) &&
                  !snapshotFreshForTask(task)) {
         // Resolved using old ids. Wait for the exact source/destination slots
         // to refresh; the timeout is only for servers that resend no snapshot.
-        if (now - task.started < kOpenSettleMs) return;
+        const int64_t settleAt =
+            task.settleSince > 0 ? task.settleSince : task.started;
+        if (now - settleAt < kOpenSettleMs) return;
+        const uint64_t baseSeq =
+            std::max(g_session.openSnapshotSeq, task.freshBaseSeq);
         const bool invSlotFresh =
             task.sourceSlot >= 0 &&
             task.sourceSlot <
                 static_cast<int>(g_invSlotSnapshotSeq.size()) &&
-            g_invSlotSnapshotSeq[task.sourceSlot] >
-                g_session.openSnapshotSeq;
+            g_invSlotSnapshotSeq[task.sourceSlot] > baseSeq;
         diagLog(kTag,
                 "snapshot settle fallback after %lldms slot=%d invSlotFresh=%d "
-                "offhandFresh=%d",
-                static_cast<long long>(now - task.started), task.sourceSlot,
+                "offhandFresh=%d retry=%d",
+                static_cast<long long>(now - settleAt), task.sourceSlot,
                 invSlotFresh ? 1 : 0,
-                g_offhandSnapshotSeq > g_session.openSnapshotSeq ? 1 : 0);
+                g_offhandSnapshotSeq > baseSeq ? 1 : 0, task.retries);
       } else if (!submitPendingRequestLocked()) {
-        task.response = 255;
+        if (!beginPendingRetryLocked("submit failed")) {
+          task.response = 255;
+        }
       }
     } else {
-    if (!task.openAcknowledged && now - task.started < kOpenAckTimeoutMs) {
+    if (!task.openAcknowledged && !task.openFallbackUsed &&
+        now - task.started < kOpenAckTimeoutMs) {
       return;
     }
-    if (!task.openAcknowledged) {
+    if (!task.openAcknowledged && !task.openFallbackUsed) {
       // Some servers never mirror the inventory ContainerOpen. The request is
       // valid on its own, so try it once instead of failing the whole feature.
+      task.openFallbackUsed = true;
       diagLog(kTag, "open ack timeout, submitting without ack");
     }
     void *first = task.kind == Pending::On
@@ -3555,6 +3692,7 @@ void advanceHiddenSession() {
     const int64_t started =
         task.submitted ? task.submittedAt : task.started;
     if (now - started < kResponseTimeoutMs) return;
+    task.timedOut = true;
     task.response = 255;
   }
   finishPendingLocked("terminal");
@@ -3697,9 +3835,7 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
   // direct swap; servers ignore ItemStackRequest with no inventory window.
   task.ownsScreen = sender != nullptr;
   task.packetOnly = packetOnly;
-  task.request = g_nextRequest;
-  g_nextRequest -= 2;
-  if (g_nextRequest < -2000000000) g_nextRequest = -1500000001;
+  task.request = allocateRequestId();
   if (kind == Pending::On) {
     uint8_t container = kContainerHotbar;
     uint8_t requestSlot = 0;
@@ -3741,6 +3877,7 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
   }
   task.started = nowMs();
   task.begunAt = task.started;
+  task.settleSince = task.started;
 
   g_pending = task;
   g_manualOpenUntil = 0;
@@ -3806,11 +3943,10 @@ bool beginScanRefresh(void *player, void *inventory) {
   task.packetOnly = true;
   task.scanOnly = true;
   task.ownsScreen = true;
-  task.request = g_nextRequest;
-  g_nextRequest -= 2;
-  if (g_nextRequest < -2000000000) g_nextRequest = -1500000001;
+  task.request = allocateRequestId();
   task.started = nowMs();
   task.begunAt = task.started;
+  task.settleSince = task.started;
 
   g_pending = task;
   g_manualOpenUntil = 0;
@@ -4151,7 +4287,7 @@ void probeHandle(int idx, void *self, void *networkIdentifier,
           }
           const bool snapshotUpdated = g_snapshotSequence != sequenceBefore;
           if (snapshotUpdated && g_pending.active && !g_pending.submitted &&
-              g_pending.openAcknowledged && g_pending.packetOnly &&
+              g_pending.packetOnly &&
               g_gameThread != std::thread::id{} &&
               std::this_thread::get_id() == g_gameThread) {
             // The required fresh snapshot just landed in this handler. Submit
@@ -4387,8 +4523,12 @@ void InventorySwap::update() {
     diagLog(kTag, "scan: selected slot=%d side=%s net=%d dest=offhand", source,
             targetSide.c_str(), srcNet);
     if (!beginPendingSwap(player, inventory, source, Pending::On, -2)) {
-      diagLog(kTag, "begin swap on failed slot=%d dest=offhand", source);
-      setError(-2);
+      diagLog(kTag, "begin swap on failed slot=%d dest=offhand; refreshing",
+              source);
+      if (!beginScanRefresh(player, inventory)) {
+        diagLog(kTag, "begin swap refresh could not start");
+        setError(-2);
+      }
     }
     return;
   }

@@ -480,6 +480,42 @@ bool writePreviousPosition(void *actor, const float position[3]) {
                    sizeof(float) * 3);
 }
 
+bool writeActorAabb(void *actor, const Aabb &box) {
+  if (!actor) return false;
+  const float widthX = box.maxX - box.minX;
+  const float height = box.maxY - box.minY;
+  const float widthZ = box.maxZ - box.minZ;
+  if (!std::isfinite(box.minX) || !std::isfinite(box.minY) ||
+      !std::isfinite(box.minZ) || !std::isfinite(box.maxX) ||
+      !std::isfinite(box.maxY) || !std::isfinite(box.maxZ)) {
+    return false;
+  }
+  if (widthX < 0.05f || widthX > 8.0f || height < 0.1f || height > 8.0f ||
+      widthZ < 0.05f || widthZ > 8.0f) {
+    return false;
+  }
+  uintptr_t component = 0;
+  if (!readPointer(reinterpret_cast<uintptr_t>(actor) +
+                       kActorAabbComponent,
+                   component)) {
+    return false;
+  }
+  if ((component & 3u) != 0) return false;
+  const float values[6] = {box.minX, box.minY, box.minZ,
+                           box.maxX, box.maxY, box.maxZ};
+  return safeWrite(component, values, sizeof(values));
+}
+
+bool commitTransform(void *actor, const float position[3],
+                     const float velocity[3], const Aabb *box,
+                     bool hasBox, bool syncPrevious) {
+  if (!writePosition(actor, position)) return false;
+  if (syncPrevious) writePreviousPosition(actor, position);
+  if (hasBox && box) writeActorAabb(actor, *box);
+  writeVelocity(actor, velocity[0], velocity[1], velocity[2]);
+  return true;
+}
+
 void localInputDir(void *actor, float &dirX, float &dirZ, float &magnitude) {
   dirX = 0.0f;
   dirZ = 0.0f;
@@ -552,6 +588,7 @@ float g_prevZ = 0.0f;
 void *g_prevPlayer = nullptr;
 uint64_t g_prevTick = 0;
 bool g_prevValid = false;
+bool g_inventoryMoveWasActive = false;
 
 float g_stepNextLiftMs = 0.0f;
 
@@ -663,7 +700,8 @@ bool applyFlyPost(void *actor, const float pos[3], const float prev[3],
 bool tryStepCandidate(void *actor, const float pos[3], float feetY,
                       const float velocity[3], float dirX, float dirZ,
                       float height, int maxSteps, float outPos[3],
-                      float outVel[3]) {
+                      float outVel[3], Aabb &outBox, bool &hasBox) {
+  hasBox = false;
   if (!std::isfinite(dirX) || !std::isfinite(dirZ)) return false;
   const float len = horizontalLength(dirX, dirZ);
   if (len < 0.01f) return false;
@@ -698,19 +736,29 @@ bool tryStepCandidate(void *actor, const float pos[3], float feetY,
   outPos[1] = pos[1] + delta;
   outPos[2] = static_cast<float>(frontZ) + 0.5f;
   Aabb currentBox{};
+  Aabb targetBox{};
   if (readActorAabb(actor, currentBox)) {
     const float dx = outPos[0] - pos[0];
     const float dz = outPos[2] - pos[2];
     const float boxHeight = currentBox.maxY - currentBox.minY;
-    Aabb targetBox = currentBox;
+    targetBox = currentBox;
     targetBox.minX += dx;
     targetBox.maxX += dx;
     targetBox.minZ += dz;
     targetBox.maxZ += dz;
     targetBox.minY = surfaceY + 0.001f;
     targetBox.maxY = targetBox.minY + boxHeight;
-    if (boxCollides(actor, targetBox)) return false;
+  } else {
+    constexpr float kPlayerHalfWidth = 0.3f;
+    constexpr float kPlayerHeight = 1.8f;
+    targetBox = {outPos[0] - kPlayerHalfWidth, surfaceY + 0.001f,
+                 outPos[2] - kPlayerHalfWidth, outPos[0] + kPlayerHalfWidth,
+                 surfaceY + 0.001f + kPlayerHeight,
+                 outPos[2] + kPlayerHalfWidth};
   }
+  if (boxCollides(actor, targetBox)) return false;
+  outBox = targetBox;
+  hasBox = true;
   const float hSpeed = horizontalLength(velocity[0], velocity[2]);
   const float keepSpeed = std::clamp(hSpeed, 0.18f, 0.28f);
   outVel[0] = dirX * keepSpeed;
@@ -722,9 +770,11 @@ bool tryStepCandidate(void *actor, const float pos[3], float feetY,
 bool applyStepPost(void *actor, const float pos[3], const float prev[3],
                    const float velocity[3], const PlayerControl &control,
                    bool hasDir, float dirX, float dirZ, float dirMag,
-                   float outPos[3], float outVel[3], bool &teleported) {
+                   float outPos[3], float outVel[3], Aabb &outBox,
+                   bool &hasBox, bool &teleported) {
   (void)prev;
   teleported = false;
+  hasBox = false;
   if (!g_stepEnabled.load(std::memory_order_relaxed)) return false;
   // Packet-backed sneak only. When the auth hook has not delivered a packet
   // yet, control.sneaking is forced false so an unverified ECS bit cannot
@@ -760,7 +810,8 @@ bool applyStepPost(void *actor, const float pos[3], const float prev[3],
 
   for (int i = 0; i < candidateCount; ++i) {
     if (tryStepCandidate(actor, pos, feetY, velocity, candidatesX[i],
-                         candidatesZ[i], height, maxSteps, outPos, outVel)) {
+                         candidatesZ[i], height, maxSteps, outPos, outVel,
+                         outBox, hasBox)) {
       g_stepNextLiftMs = static_cast<float>(now + 40.0);
       teleported = true;
       return true;
@@ -794,7 +845,9 @@ bool boxCollides(void *actor, const Aabb &box) {
 
 bool applyInventoryMovePost(void *actor, const float pos[3],
                             const float prev[3], const float velocity[3],
-                            float outPos[3], float outVel[3]) {
+                            float outPos[3], float outVel[3], Aabb &outBox,
+                            bool &hasBox) {
+  hasBox = false;
   if (!inventoryMenuFresh()) return false;
   float right = g_inventoryMoveRight.load(std::memory_order_relaxed);
   float forward = g_inventoryMoveForward.load(std::memory_order_relaxed);
@@ -856,9 +909,11 @@ bool applyInventoryMovePost(void *actor, const float pos[3],
   }
 
   const bool alreadyColliding = boxCollides(actor, box);
-  auto canMove = [&](float ox, float oz) {
+  auto canMoveTo = [&](float targetX, float targetZ) {
     if (alreadyColliding) return true;
     Aabb candidate = box;
+    const float ox = targetX - pos[0];
+    const float oz = targetZ - pos[2];
     candidate.minX += ox;
     candidate.maxX += ox;
     candidate.minZ += oz;
@@ -868,24 +923,37 @@ bool applyInventoryMovePost(void *actor, const float pos[3],
 
   float moveX = 0.0f;
   float moveZ = 0.0f;
-  if (canMove(dx, dz)) {
+  const float targetX = prev[0] + dx;
+  const float targetZ = prev[2] + dz;
+  if (canMoveTo(targetX, targetZ)) {
     moveX = dx;
     moveZ = dz;
-  } else if (canMove(dx, 0.0f)) {
+  } else if (canMoveTo(targetX, prev[2])) {
     moveX = dx;
-  } else if (canMove(0.0f, dz)) {
+  } else if (canMoveTo(prev[0], targetZ)) {
     moveZ = dz;
   }
 
   // Anchor to our own previous position and cancel horizontal engine motion:
   // when a container is open the vanilla input path is suppressed, so the
-  // module owns X/Z for the duration of the screen.
+  // module owns X/Z for the duration of the screen. The AABB is moved with the
+  // same delta so collision/physics keeps the new position instead of
+  // resolving against the old box.
   outPos[0] = prev[0] + moveX;
   outPos[1] = pos[1];
   outPos[2] = prev[2] + moveZ;
-  outVel[0] = 0.0f;
+  outVel[0] = moveX;
   outVel[1] = velocity[1];
-  outVel[2] = 0.0f;
+  outVel[2] = moveZ;
+
+  outBox = box;
+  const float shiftX = outPos[0] - pos[0];
+  const float shiftZ = outPos[2] - pos[2];
+  outBox.minX += shiftX;
+  outBox.maxX += shiftX;
+  outBox.minZ += shiftZ;
+  outBox.maxZ += shiftZ;
+  hasBox = true;
   return true;
 }
 
@@ -917,17 +985,23 @@ bool applyInventoryMoveFrame(void *actor) {
   }
   float outPos[3] = {pos[0], pos[1], pos[2]};
   float outVel[3] = {velocity[0], velocity[1], velocity[2]};
-  if (!applyInventoryMovePost(actor, pos, prev, velocity, outPos, outVel)) {
+  Aabb outBox{};
+  bool hasBox = false;
+  if (!applyInventoryMovePost(actor, pos, prev, velocity, outPos, outVel,
+                              outBox, hasBox)) {
     return false;
   }
-  writePosition(actor, outPos);
-  writeVelocity(actor, outVel[0], outVel[1], outVel[2]);
+  if (!commitTransform(actor, outPos, outVel, hasBox ? &outBox : nullptr,
+                       hasBox, true)) {
+    return false;
+  }
   g_prevX = outPos[0];
   g_prevY = outPos[1];
   g_prevZ = outPos[2];
   g_prevPlayer = actor;
   g_prevTick = g_tickCounter.load(std::memory_order_relaxed);
   g_prevValid = true;
+  g_inventoryMoveWasActive = true;
   g_lastInventoryApplyMs.store(static_cast<int64_t>(now),
                                std::memory_order_relaxed);
   return true;
@@ -994,6 +1068,12 @@ void applyPostTick(void *actor) {
 
   const PlayerControl control = readControl(actor);
   const bool inventoryMenu = inventoryMenuFresh();
+  if (!inventoryMenu && g_inventoryMoveWasActive) {
+    g_inventoryMoveWasActive = false;
+    velocity[0] = 0.0f;
+    velocity[2] = 0.0f;
+    writeVelocity(actor, 0.0f, velocity[1], 0.0f);
+  }
   float dirX = 0.0f;
   float dirZ = 0.0f;
   float dirMag = 0.0f;
@@ -1032,6 +1112,8 @@ void applyPostTick(void *actor) {
 
   float outPos[3] = {pos[0], pos[1], pos[2]};
   float outVel[3] = {velocity[0], velocity[1], velocity[2]};
+  Aabb targetBox{};
+  bool hasTargetBox = false;
   bool changed = false;
   bool stepTeleport = false;
 
@@ -1041,8 +1123,9 @@ void applyPostTick(void *actor) {
                   g_lastInventoryApplyMs.load(std::memory_order_relaxed)) >=
         kInventoryMoveTickMs) {
       changed = applyInventoryMovePost(actor, pos, prev, velocity, outPos,
-                                       outVel);
+                                       outVel, targetBox, hasTargetBox);
       if (changed) {
+        g_inventoryMoveWasActive = true;
         g_lastInventoryApplyMs.store(static_cast<int64_t>(now),
                                      std::memory_order_relaxed);
       }
@@ -1053,7 +1136,8 @@ void applyPostTick(void *actor) {
   } else {
     if (applyStepPost(actor, pos, prev, velocity, control,
                       stepDirMag > 0.01f, stepDirX, stepDirZ, stepDirMag,
-                      outPos, outVel, stepTeleport)) {
+                      outPos, outVel, targetBox, hasTargetBox,
+                      stepTeleport)) {
       changed = true;
     }
     if (!stepTeleport && g_speedEnabled.load(std::memory_order_relaxed)) {
@@ -1064,9 +1148,16 @@ void applyPostTick(void *actor) {
   }
 
   if (changed) {
-    writePosition(actor, outPos);
-    if (stepTeleport) writePreviousPosition(actor, outPos);
-    writeVelocity(actor, outVel[0], outVel[1], outVel[2]);
+    if (inventoryMenu || stepTeleport) {
+      changed = commitTransform(
+          actor, outPos, outVel,
+          hasTargetBox ? &targetBox : nullptr, hasTargetBox, true);
+    } else {
+      changed = writePosition(actor, outPos);
+      if (changed) {
+        writeVelocity(actor, outVel[0], outVel[1], outVel[2]);
+      }
+    }
   }
   g_prevX = changed ? outPos[0] : pos[0];
   g_prevY = changed ? outPos[1] : pos[1];
@@ -1413,6 +1504,7 @@ movementNativeSetContext(void *client, void *localPlayer, void *gameMode) {
   g_gameMode.store(gameMode, std::memory_order_release);
   if (previous != localPlayer) {
     g_prevValid = false;
+    g_inventoryMoveWasActive = false;
     g_stepNextLiftMs = 0.0f;
     g_lastNormalTickMs.store(0, std::memory_order_relaxed);
     g_lastInventoryApplyMs.store(0, std::memory_order_relaxed);
