@@ -1102,6 +1102,9 @@ void AimAssist::updateVisual(float dt) {
       m_faVelPitch *= holdDecay;
       m_faAccYaw *= holdDecay;
       m_faAccPitch *= holdDecay;
+      m_faCoreVelYaw *= holdDecay;
+      m_faCoreVelPitch *= holdDecay;
+      m_faCorePrevMs = 0;
       m_fastAimTurnApplied = false;
       m_velYaw = 0.0f;
       m_velPitch = 0.0f;
@@ -1129,7 +1132,7 @@ void AimAssist::updateVisual(float dt) {
                               -1000.0f, 1000.0f);
       const float vp = clampf((m_target.pitch - m_faCorePrevPitch) / cdt,
                               -800.0f, 800.0f);
-      const float ka = 1.0f - std::exp(-cdt / 0.085f);
+      const float ka = 1.0f - std::exp(-cdt / 0.055f);
       m_faCoreVelYaw += (vy - m_faCoreVelYaw) * ka;
       m_faCoreVelPitch += (vp - m_faCoreVelPitch) * ka;
     } else {
@@ -1142,12 +1145,12 @@ void AimAssist::updateVisual(float dt) {
         0.80f + 0.35f * (1.05f - clampf(m_faFatigue, 0.78f, 1.14f));
     const float lagYaw =
         settings.antiCheatMode
-            ? clampf(m_faCoreVelYaw * m_faTrackLagS * lagScale, -1.6f, 1.6f)
+            ? clampf(m_faCoreVelYaw * m_faTrackLagS * lagScale, -1.1f, 1.1f)
             : 0.0f;
     const float lagPitch =
         settings.antiCheatMode
             ? clampf(m_faCoreVelPitch * m_faTrackLagS * 1.15f * lagScale,
-                     -1.3f, 1.3f)
+                     -0.9f, 0.9f)
             : 0.0f;
     const float aimYaw = m_target.yaw - lagYaw + handYaw;
     const float aimPitch = m_target.pitch - lagPitch + handPitch;
@@ -3715,46 +3718,55 @@ bool AimAssist::readLocalSwing(bool &active, int32_t &ticks) const {
   return true;
 }
 
+void AimAssist::noteManualAttack(void *actor) {
+  (void)actor;
+  const int64_t now = nowMs();
+  // One manual attack can pass through more than one native attack wrapper;
+  // coalesce same-tick callbacks without suppressing genuine repeated clicks.
+  if (m_manualAttackMs != 0 && now >= m_manualAttackMs &&
+      now - m_manualAttackMs < 12) {
+    return;
+  }
+  m_manualAttackMs = now;
+  m_manualHoldUntilMs = now + randomInt(90, 165);
+  m_authFireDelayMs = 0;
+  // Cancel a queued module hit and keep the trigger/killaura off the manual
+  // swing's damage-immunity window: two attack transactions around one
+  // click are the classic "double hit / attack rate" anticheat marker.
+  m_triggerSinceActor = nullptr;
+  m_triggerSinceMs = 0;
+  // Do not duplicate the user's own click in the same 50 ms tick. TriggerBot
+  // otherwise follows its configured CPS schedule (no 500 ms floor).
+  const int64_t triggerResume = now + 50;
+  if (m_nextAttackAtMs < triggerResume) m_nextAttackAtMs = triggerResume;
+  // Killaura keeps its existing hurt-immunity spacing.
+  const int64_t resume = now + randomInt(520, 620);
+  if (m_kv.nextAttackAt < resume) m_kv.nextAttackAt = resume;
+  m_kv.dwellSince = 0;
+  static uint64_t s_manualLog = 0;
+  if ((++s_manualLog % 4) == 1) {
+    aimbot::diagLog(kTag,
+                    "manual attack detected; holding aim/attack %lldms "
+                    "(lastModule=%lldms)",
+                    static_cast<long long>(m_manualHoldUntilMs - now),
+                    static_cast<long long>(m_lastModuleAttackMs != 0
+                                               ? now - m_lastModuleAttackMs
+                                               : -1));
+  }
+}
+
 void AimAssist::updateManualAttackState(void *player, int64_t now) {
   (void)player;
+  (void)now;
   bool active = false;
   int32_t ticks = 0;
   if (!readLocalSwing(active, ticks)) {
     m_swingWasActive = false;
     return;
   }
-  // A swing started by the module (killaura/triggerbot) is tagged here; any
-  // other rising edge is the user's own click.
-  const bool ours =
-      m_lastModuleAttackMs != 0 && now - m_lastModuleAttackMs <= 80;
-  if (active && !m_swingWasActive && !ours) {
-    m_manualAttackMs = now;
-    m_manualHoldUntilMs = now + randomInt(90, 165);
-    m_authFireDelayMs = 0;
-    // Cancel a queued module hit and keep the trigger/killaura off the manual
-    // swing's damage-immunity window: two attack transactions around one
-    // click are the classic "double hit / attack rate" anticheat marker.
-    m_triggerSinceActor = nullptr;
-    m_triggerSinceMs = 0;
-    // Do not duplicate the user's own click in the same 50 ms tick. TriggerBot
-    // otherwise follows its configured CPS schedule (no 500 ms floor).
-    const int64_t triggerResume = now + 50;
-    if (m_nextAttackAtMs < triggerResume) m_nextAttackAtMs = triggerResume;
-    // Killaura keeps its existing hurt-immunity spacing.
-    const int64_t resume = now + randomInt(520, 620);
-    if (m_kv.nextAttackAt < resume) m_kv.nextAttackAt = resume;
-    m_kv.dwellSince = 0;
-    static uint64_t s_manualLog = 0;
-    if ((++s_manualLog % 4) == 1) {
-      aimbot::diagLog(kTag,
-                      "manual swing detected; holding aim/attack %lldms "
-                      "(lastModule=%lldms)",
-                      static_cast<long long>(m_manualHoldUntilMs - now),
-                      static_cast<long long>(m_lastModuleAttackMs != 0
-                                                 ? now - m_lastModuleAttackMs
-                                                 : -1));
-    }
-  }
+  // Diagnostic mirror only. Manual attacks are detected exactly at the native
+  // GameMode::attack boundary; a rising swing edge is not reliable at high CPS
+  // where module swings keep the player continuously swinging.
   m_swingWasActive = active;
   m_swingLastTicks = ticks;
 }
@@ -4451,92 +4463,94 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
         m_faFrameCapBonus * clampf((errMag - 8.0f) / 42.0f, 0.0f, 1.0f);
     const float tickCapNow =
         ac ? clampf(m_sessTickCapDeg * m_faTickCapScale * m_faTickCapJitter,
-                    12.0f, 36.0f)
+                    20.0f, 36.0f)
            : 1000.0f;
     // Smooth speed budget for the 20 Hz tick. Clipping the accumulated tick
     // angle hard caused a sawtooth inside the tick (fast frames, then zero
     // frames). Keeping normal velocity below 90% of the tick cap makes the
     // hard clamp a rare safety net instead of a visible stutter.
     const float tickSpeedCap =
-        ac ? tickCapNow * 20.0f * 0.90f : 4000.0f;
+        ac ? tickCapNow * 20.0f * 0.92f : 4000.0f;
 
     float stepYaw = 0.0f;
     float stepPitch = 0.0f;
     bool residualOverride = false;
     if (settings.legit) {
       if (ac) {
-        // v10: continuous, jerk-limited tracking instead of discrete saccades.
-        // The v9 model stopped and started: a ballistic saccade, then an
-        // intersaccadic pause, then a slow pursuit, then another saccade.
-        // Visually that is a staircase. Here angular acceleration is driven
-        // by a second-order critically damped controller with a slowly
-        // varying natural frequency, partial target-velocity feed-forward,
-        // smooth curvature, acceleration and jerk limits, and a soft deadzone.
-        // The result is one fluid motion with natural acceleration/deceleration
-        // and no hard start/stop steps or oscillation.
-        float effYaw = errYaw;
-        float effPitch = errPitch;
-        if (m_faResting) {
-          effYaw = 0.0f;
-          effPitch = 0.0f;
-        }
-
-        // Soft deadzone: gain falls smoothly to zero over a small band instead
-        // of latching hard. No sudden stop and no restart tremor at the edge.
-        const float dzLo = clampf(m_faDzEnter, 0.05f, 0.55f);
-        const float dzHi = clampf(std::max(m_faDzExit, dzLo + 0.10f), 0.18f,
-                                  0.95f);
-        float dzFactor = 1.0f;
-        if (errMag < dzHi) {
-          const float inner = dzLo * 0.25f;
-          const float t = clampf(
-              (errMag - inner) / std::max(0.05f, dzHi - inner), 0.0f, 1.0f);
-          dzFactor = t * t * (3.0f - 2.0f * t);
-        }
-        effYaw *= dzFactor;
-        effPitch *= dzFactor;
-
+        // v11: stable desired-velocity servo instead of the v10 second-order
+        // PD controller. The PD form needed large braking acceleration, but
+        // the acceleration/jerk caps delayed that braking until the crosshair
+        // had already flown past the target, then it reversed and repeated:
+        // a limit cycle that looked like spinning off a moving target. Here
+        // the desired angular velocity is built directly and actual velocity
+        // follows it with a bounded acceleration ramp; there is no position
+        // overshoot mode to oscillate. Feed-forward is partial, the error
+        // velocity is capped by a braking curve, and small resting offset,
+        // lag, curvature, jitter and timing variation stay human but quiet.
         const float tempo =
             clampf(m_faEngTempo, 0.75f, 1.35f) *
             clampf(m_sessSpeedScale, 0.80f, 1.25f);
-        const float omega = clampf(m_faOmega * tempo, 11.0f, 40.0f);
-        const float zeta = clampf(m_faZeta, 0.97f, 1.25f);
-        const float kp = omega * omega;
-        const float kd = 2.0f * zeta * omega;
+        const float gain =
+            clampf(m_faOmega * tempo, 18.0f, 56.0f);
+        const float accCap = clampf(
+            m_faAccelCap * clampf(m_faGainMod, 0.72f, 1.28f) * tempo,
+            6000.0f, 20000.0f);
+        const float brakeAcc = clampf(
+            accCap * clampf(m_faZeta, 0.25f, 0.48f), 2400.0f, 9000.0f);
+        const float accTau = clampf(m_faAccTau, 0.016f, 0.050f);
 
-        // Partial feed-forward of the target's angular velocity: never 100%,
-        // so the crosshair still trails a strafing target like a human hand.
-        const float ffGain =
-            clampf(m_faPursuitGain, 0.04f, 0.40f) *
-            clampf(m_faGainMod, 0.60f, 1.30f);
-        const float ffYaw = m_faCoreVelYaw * ffGain;
-        const float ffPitch = m_faCoreVelPitch * ffGain;
+        float dist = errMag;
+        float dirYaw = 0.0f;
+        float dirPitch = 0.0f;
+        if (dist > 1e-6f) {
+          dirYaw = errYaw / dist;
+          dirPitch = errPitch / dist;
+        }
 
-        float accYaw = kp * effYaw - kd * (m_faVelYaw - ffYaw);
-        float accPitch = kp * effPitch - kd * (m_faVelPitch - ffPitch);
+        // Tiny resting band (a few hundredths of a degree): stops the
+        // controller from chasing noise without latching or restart tremor.
+        const float restErr = clampf(m_faDzEnter * 0.18f, 0.02f, 0.08f);
+        float effDist = std::max(0.0f, dist - restErr);
+        if (m_faResting) {
+          effDist = 0.0f;
+        }
+        const float relMag = effDist > 1e-6f
+                                 ? std::min(effDist * gain,
+                                            std::sqrt(2.0f * brakeAcc * effDist))
+                                 : 0.0f;
 
-        // Smooth path curvature (OU driven in updateFastAimHand). Rotating
-        // the acceleration curves the trajectory continuously; it cannot
-        // introduce a step because the angle itself changes slowly.
-        const float curv = clampf(m_faPursuitArc, -0.30f, 0.30f);
+        // Smooth path curvature (OU driven in updateFastAimHand) rotates the
+        // relative closing velocity; constant feed-forward still carries the
+        // crosshair with the target so curvature never pulls it off.
+        const float curv = clampf(m_faPursuitArc, -0.25f, 0.25f);
         const float ca = std::cos(curv);
         const float sa = std::sin(curv);
-        const float rotYaw = accYaw * ca - accPitch * sa;
-        const float rotPitch = accYaw * sa + accPitch * ca;
-        accYaw = rotYaw;
-        accPitch = rotPitch;
+        const float relYaw = dirYaw * ca - dirPitch * sa;
+        const float relPitch = dirYaw * sa + dirPitch * ca;
 
-        const float accCap =
-            clampf(m_faAccelCap * clampf(m_faGainMod, 0.70f, 1.30f) * tempo,
-                   1800.0f, 14000.0f);
-        accYaw = clampf(accYaw, -accCap, accCap);
-        accPitch = clampf(accPitch, -accCap, accCap);
+        float ffGain =
+            clampf(m_faPursuitGain, 0.05f, 0.95f) *
+            clampf(m_faGainMod, 0.60f, 1.30f);
+        if (m_faResting) {
+          ffGain *= 0.5f;
+        }
+        const float vDesYaw = m_faCoreVelYaw * ffGain + relYaw * relMag;
+        const float vDesPitch = m_faCoreVelPitch * ffGain + relPitch * relMag;
 
-        // Jerk limit: acceleration can only change at a bounded rate, which
-        // removes the sharp velocity corners that read as jerky on camera.
+        // Velocity follows the desired value with an exact first-order step
+        // (stable even when a frame takes longer than accTau; a plain
+        // explicit Euler step at dt/tau > 1 overshoots and limit-cycles on
+        // low FPS). Acceleration is capped and jerk-limited, but the cap is
+        // high enough to reverse braking in ~2-4 frames at 60 FPS.
+        const float velAlpha = 1.0f - std::exp(-fastDt / accTau);
+        float accYaw = clampf((vDesYaw - m_faVelYaw) * velAlpha / fastDt,
+                              -accCap, accCap);
+        float accPitch =
+            clampf((vDesPitch - m_faVelPitch) * velAlpha / fastDt, -accCap,
+                   accCap);
         const float jerkLim =
-            clampf(m_faJerkCap * clampf(m_faGainMod, 0.75f, 1.25f),
-                   12000.0f, 160000.0f) *
+            clampf(m_faJerkCap * clampf(m_faGainMod, 0.80f, 1.20f),
+                   160000.0f, 460000.0f) *
             fastDt;
         m_faAccYaw += clampf(accYaw - m_faAccYaw, -jerkLim, jerkLim);
         m_faAccPitch += clampf(accPitch - m_faAccPitch, -jerkLim, jerkLim);
@@ -4556,9 +4570,9 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
 
         stepYaw = m_faVelYaw * fastDt;
         stepPitch = m_faVelPitch * fastDt;
+        const float stepCap = std::min(frameCap, vmax * fastDt);
         float stepMag =
             std::sqrt(stepYaw * stepYaw + stepPitch * stepPitch);
-        const float stepCap = std::min(frameCap, vmax * fastDt);
         if (stepMag > stepCap && stepMag > 1e-6f) {
           const float k = stepCap / stepMag;
           stepYaw *= k;
@@ -4566,22 +4580,6 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
           m_faVelYaw *= k;
           m_faVelPitch *= k;
           stepMag = stepCap;
-        }
-
-        // Do not fly far past the goal in one frame (prevents an overshoot
-        // oscillation); a small overshoot remains possible for naturalness.
-        if (errMag > 1e-6f && stepMag > 1e-6f) {
-          const float uy = errYaw / errMag;
-          const float up = errPitch / errMag;
-          const float along = stepYaw * uy + stepPitch * up;
-          const float maxAlong = errMag * 1.06f;
-          if (along > maxAlong && along > 1e-6f) {
-            const float k = maxAlong / along;
-            stepYaw *= k;
-            stepPitch *= k;
-            m_faVelYaw *= k;
-            m_faVelPitch *= k;
-          }
         }
 
         m_smoothStep = vmag;
@@ -4903,8 +4901,8 @@ void AimAssist::resetSessionProfile() {
   m_sessInattProb = randomFloat(0.012f, 0.04f);
   m_sessInattLoMs = randomFloat(220.0f, 340.0f);
   m_sessInattHiMs = m_sessInattLoMs + randomFloat(160.0f, 360.0f);
-  m_sessTickCapDeg = randomFloat(28.0f, 38.0f);
-  m_faTickCapScale = randomFloat(0.86f, 1.0f);
+  m_sessTickCapDeg = randomFloat(30.0f, 38.0f);
+  m_faTickCapScale = randomFloat(0.88f, 1.0f);
   // v9 target attention / lock flexibility. Human target choice is noisy and
   // sticky: they do not instantly swap to the mathematically best candidate,
   // and they do not stare at one target forever while another is much better.
@@ -4951,7 +4949,7 @@ void AimAssist::resetSessionProfile() {
   m_faDzExit = 0.90f;
   m_faNextCorrAt = 0;
   m_faCorrThresh = 0.55f;
-  m_faPursuitGain = 1.8f;
+  m_faPursuitGain = 0.75f;
   m_faPursuitArc = 0.0f;
   m_faTrackLagS = 0.03f;
   m_faCorePrevYaw = m_faCorePrevPitch = 0.0f;
@@ -4959,10 +4957,11 @@ void AimAssist::resetSessionProfile() {
   m_faCoreVelYaw = m_faCoreVelPitch = 0.0f;
   m_faVelYaw = m_faVelPitch = 0.0f;
   m_faAccYaw = m_faAccPitch = 0.0f;
-  m_faOmega = 22.0f;
-  m_faZeta = 1.05f;
-  m_faAccelCap = 6000.0f;
-  m_faJerkCap = 45000.0f;
+  m_faOmega = 36.0f;
+  m_faZeta = 0.36f;
+  m_faAccelCap = 11000.0f;
+  m_faJerkCap = 300000.0f;
+  m_faAccTau = 0.028f;
   m_faTickCapJitter = 1.0f;
   m_faLastEmitYaw = m_faLastEmitPitch = 0.0f;
   m_faLastEmitAt = 0;
@@ -5074,7 +5073,7 @@ void AimAssist::driftAimSession() {
          0.40f);
   toward(m_sessSwitchGateMs, randomFloat(22.0f, 46.0f), 18.0f, 54.0f, 0.18f,
          0.40f);
-  toward(m_sessTickCapDeg, randomFloat(28.0f, 38.0f), 25.0f, 42.0f, 0.20f,
+  toward(m_sessTickCapDeg, randomFloat(30.0f, 38.0f), 26.0f, 42.0f, 0.20f,
          0.42f);
   toward(m_sessReactBase, clampf(142.0f * std::exp(0.19f * gaussRandom()),
                                  104.0f, 212.0f),
@@ -5263,24 +5262,29 @@ void AimAssist::initFastAimHand(const Settings &settings, int64_t now,
   m_faNextCorrAt = engageAtMs;
   m_faCorrThresh = clampf(
       randomFloat(0.32f, 0.95f) * m_sessErrorScale, 0.22f, 1.25f);
-  // v10 continuous dynamics drawn per engagement: natural frequency controls
-  // speed, damping stays near critical so there is no ringing, acceleration
-  // and jerk caps keep velocity changes fluid.
-  m_faOmega = randomFloat(20.0f, 34.0f) *
+  // v11 desired-velocity servo drawn per engagement: tracking gain controls
+  // how quickly the error velocity closes, the braking fraction keeps stops
+  // smooth, and acceleration/jerk caps plus the response time constant keep
+  // velocity changes fluid. The jerk cap is high enough that acceleration can
+  // reverse within a couple of frames; the v10 low jerk cap made the
+  // second-order controller enter a braking limit cycle and spin off target.
+  m_faOmega = randomFloat(30.0f, 44.0f) *
               clampf(randomFloat(0.88f, 1.14f), 0.80f, 1.20f);
-  m_faZeta = randomFloat(0.99f, 1.18f);
-  m_faAccelCap = randomFloat(4200.0f, 9500.0f);
-  m_faJerkCap = randomFloat(32000.0f, 82000.0f);
+  m_faZeta = randomFloat(0.28f, 0.40f);
+  m_faAccelCap = randomFloat(9000.0f, 14000.0f);
+  m_faJerkCap = randomFloat(220000.0f, 380000.0f);
+  m_faAccTau = randomFloat(0.021f, 0.036f);
   m_faVelYaw = m_faVelPitch = 0.0f;
   m_faAccYaw = m_faAccPitch = 0.0f;
-  // Repurposed as partial feed-forward gain and smooth curvature angle.
-  // 55-88% of target velocity keeps tracking error to a few degrees while
-  // still trailing a strafing target (never a perfect zero-lag tracker).
-  m_faPursuitGain = randomFloat(0.55f, 0.88f);
+  // Partial feed-forward gain (68-82%) and smooth curvature angle. A moderate
+  // feed-forward avoids the lag caused by the old 0.40 clamp while leaving a
+  // human trailing error; the tracking gain closes the residual quickly and
+  // the explicit lag offset below keeps tracking slightly behind, not exact.
+  m_faPursuitGain = randomFloat(0.68f, 0.82f);
   m_faPursuitArc = randomFloat(-0.18f, 0.18f);
-  m_faTrackLagS = clampf(randomFloat(0.010f, 0.045f) *
+  m_faTrackLagS = clampf(randomFloat(0.008f, 0.038f) *
                              randomFloat(0.75f, 1.35f),
-                         0.006f, 0.060f);
+                         0.005f, 0.050f);
   m_faDzEnter = clampf(randomFloat(0.06f, 0.38f) *
                            std::sqrt(clampf(m_sessErrorScale, 0.7f, 1.5f)),
                        0.05f, 0.48f);

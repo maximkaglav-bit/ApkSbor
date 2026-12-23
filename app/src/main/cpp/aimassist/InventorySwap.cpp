@@ -639,75 +639,809 @@ bool isTotem(void *stack) {
       gameecs::stackItemName(reinterpret_cast<uintptr_t>(stack)));
 }
 
-// Userscript S(): strip Minecraft formatting, normalize case and ё, then
-// compare the entered fragment against localized/custom item names.
+// Item names come from several unrelated sources: the server's item
+// identifier (always English), a server-localized display name, custom NBT
+// text, the registry's component strings, or what the user typed in Russian.
+// Compare normalized semantic variants, not raw bytes: formatting stripped,
+// case folded, ё == е, punctuation == space, Cyrillic transliterated, common
+// Russian item terms translated to identifier words, and aliases for frequent
+// PvP names. Exact matches always outrank prefixes, which outrank fuzzy ones.
+constexpr int kMinSearchScore = 520;
+
+bool decodeUtf8At(const std::string &text, size_t &index, uint32_t &cp) {
+  if (index >= text.size()) return false;
+  const unsigned char first = static_cast<unsigned char>(text[index]);
+  if (first < 0x80) {
+    cp = first;
+    ++index;
+    return true;
+  }
+  size_t extra = 0;
+  uint32_t value = 0;
+  uint32_t minimum = 0;
+  if ((first & 0xE0) == 0xC0) {
+    extra = 1;
+    value = first & 0x1F;
+    minimum = 0x80;
+  } else if ((first & 0xF0) == 0xE0) {
+    extra = 2;
+    value = first & 0x0F;
+    minimum = 0x800;
+  } else if ((first & 0xF8) == 0xF0) {
+    extra = 3;
+    value = first & 0x07;
+    minimum = 0x10000;
+  } else {
+    return false;
+  }
+  if (index + extra >= text.size()) return false;
+  for (size_t i = 1; i <= extra; ++i) {
+    const unsigned char next =
+        static_cast<unsigned char>(text[index + i]);
+    if ((next & 0xC0) != 0x80) return false;
+    value = (value << 6) | (next & 0x3F);
+  }
+  if (value < minimum || value > 0x10FFFF ||
+      (value >= 0xD800 && value <= 0xDFFF)) {
+    return false;
+  }
+  cp = value;
+  index += extra + 1;
+  return true;
+}
+
+void appendUtf8(std::string &out, uint32_t cp) {
+  if (cp < 0x80) {
+    out.push_back(static_cast<char>(cp));
+  } else if (cp < 0x800) {
+    out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else if (cp < 0x10000) {
+    out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else {
+    out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  }
+}
+
+uint32_t lowerCodepoint(uint32_t cp) {
+  if (cp >= 'A' && cp <= 'Z') return cp + ('a' - 'A');
+  if (cp >= 0x0410 && cp <= 0x042F) return cp + 0x20;
+  if (cp == 0x0401 || cp == 0x0451) return 0x0435; // Ё/ё => е
+  if (cp >= 0x0400 && cp < 0x0410) return cp + 0x50;
+  if (cp >= 0x0460 && cp <= 0x0481) return cp + 1; // old Cyrillic pairs
+  return cp;
+}
+
 std::string normalizeName(const std::string &input) {
   std::string out;
   out.reserve(input.size());
+  bool pendingSpace = false;
+  const auto emitSpace = [&]() {
+    if (!out.empty()) pendingSpace = true;
+  };
+  const auto emitCodepoint = [&](uint32_t cp) {
+    if (pendingSpace && !out.empty()) out.push_back(' ');
+    pendingSpace = false;
+    appendUtf8(out, cp);
+  };
   for (size_t i = 0; i < input.size();) {
-    const unsigned char c = static_cast<unsigned char>(input[i]);
-    // UTF-8 section sign (U+00A7) followed by one formatting byte.
-    if (c == 0xC2 && i + 2 < input.size() &&
-        static_cast<unsigned char>(input[i + 1]) == 0xA7) {
-      i += 3;
+    const unsigned char first = static_cast<unsigned char>(input[i]);
+    if (first < 0x80) {
+      ++i;
+      if (first == '&' && i < input.size()) {
+        const char n = input[i];
+        const char l =
+            (n >= 'A' && n <= 'Z') ? static_cast<char>(n - 'A' + 'a') : n;
+        if ((n >= '0' && n <= '9') || (l >= 'a' && l <= 'f') ||
+            l == 'k' || l == 'o' || l == 'r' || l == 'x') {
+          ++i;
+          continue;
+        }
+      }
+      if (first >= '0' && first <= '9') {
+        if (pendingSpace && !out.empty()) out.push_back(' ');
+        pendingSpace = false;
+        out.push_back(static_cast<char>(first));
+      } else if ((first >= 'A' && first <= 'Z') ||
+                 (first >= 'a' && first <= 'z')) {
+        if (pendingSpace && !out.empty()) out.push_back(' ');
+        pendingSpace = false;
+        out.push_back(static_cast<char>(
+            first >= 'A' && first <= 'Z' ? first - 'A' + 'a' : first));
+      } else {
+        emitSpace();
+      }
       continue;
     }
-    // Legacy &0-&f, &k-&o, &r, &x formatting.
-    if (c == '&' && i + 1 < input.size()) {
-      const char n = input[i + 1];
-      const char l = (n >= 'A' && n <= 'Z') ? static_cast<char>(n - 'A' + 'a') : n;
-      if ((n >= '0' && n <= '9') || (l >= 'a' && l <= 'f') || l == 'k' ||
-          l == 'o' || l == 'r' || l == 'x') {
-        i += 2;
-        continue;
-      }
-    }
-    // Cyrillic А-Я => а-я, Ё => ё.
-    if (c == 0xD0 && i + 1 < input.size()) {
-      const unsigned char n = static_cast<unsigned char>(input[i + 1]);
-      if (n >= 0x90 && n <= 0x9F) {
-        out.push_back(static_cast<char>(0xD0));
-        out.push_back(static_cast<char>(n + 0x20));
-        i += 2;
-        continue;
-      }
-      if (n == 0x81) {
-        out.push_back(static_cast<char>(0xD1));
-        out.push_back(static_cast<char>(0x91));
-        i += 2;
-        continue;
-      }
-      if (n >= 0xA0 && n <= 0xAF) {
-        out.push_back(static_cast<char>(0xD1));
-        out.push_back(static_cast<char>(n - 0x20));
-        i += 2;
-        continue;
-      }
-    }
-    // ё => е, matching the userscript.
-    if (c == 0xD1 && i + 1 < input.size() &&
-        static_cast<unsigned char>(input[i + 1]) == 0x91) {
-      out.push_back(static_cast<char>(0xD0));
-      out.push_back(static_cast<char>(0xB5));
-      i += 2;
+    const size_t start = i;
+    uint32_t cp = 0;
+    if (!decodeUtf8At(input, i, cp)) {
+      i = start + 1;
+      emitSpace();
       continue;
     }
-    out.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a')
-                                       : static_cast<char>(c));
-    ++i;
+    // Minecraft section-sign formatting plus its one code point.
+    if (cp == 0x00A7) {
+      if (i < input.size()) {
+        size_t skip = i;
+        uint32_t ignored = 0;
+        if (decodeUtf8At(input, skip, ignored)) i = skip;
+      }
+      continue;
+    }
+    if (cp == 0x00A0 || (cp >= 0x2000 && cp <= 0x206F) || cp == 0x3000 ||
+        cp == 0xFEFF) {
+      emitSpace();
+      continue;
+    }
+    cp = lowerCodepoint(cp);
+    // Keep text (Cyrillic and other alphabets) for direct localized matching;
+    // emoji/symbol blocks become separators instead of polluting the tokens.
+    if (cp >= 0x80 && cp < 0x1F000) {
+      emitCodepoint(cp);
+    } else {
+      emitSpace();
+    }
   }
-  const size_t first = out.find_first_not_of(" \t\r\n");
-  if (first == std::string::npos) return "";
-  const size_t last = out.find_last_not_of(" \t\r\n");
-  return out.substr(first, last - first + 1);
+  return out;
 }
 
-bool textHasName(const std::string &text, const std::string &fragment) {
-  if (fragment.empty()) return false;
-  if (text.find(fragment) != std::string::npos) return true;
-  const std::string key = normalizeName(fragment);
-  if (key.empty()) return false;
-  return normalizeName(text).find(key) != std::string::npos;
+std::vector<std::string> splitWords(const std::string &normalized) {
+  std::vector<std::string> words;
+  size_t at = 0;
+  while (at < normalized.size()) {
+    while (at < normalized.size() && normalized[at] == ' ') ++at;
+    if (at >= normalized.size()) break;
+    size_t end = at;
+    while (end < normalized.size() && normalized[end] != ' ') ++end;
+    words.emplace_back(normalized.substr(at, end - at));
+    at = end;
+  }
+  return words;
+}
+
+std::string joinWords(const std::vector<std::string> &words) {
+  std::string out;
+  for (const std::string &word : words) {
+    if (word.empty()) continue;
+    if (!out.empty()) out.push_back(' ');
+    out += word;
+  }
+  return out;
+}
+
+bool startsWith(const std::string &text, const std::string &prefix) {
+  return prefix.size() <= text.size() &&
+         text.compare(0, prefix.size(), prefix) == 0;
+}
+
+bool hasCyrillic(const std::string &normalized) {
+  for (size_t i = 0; i < normalized.size();) {
+    uint32_t cp = 0;
+    if (!decodeUtf8At(normalized, i, cp)) return false;
+    if (cp >= 0x0400 && cp <= 0x052F) return true;
+  }
+  return false;
+}
+
+bool asciiOnly(const std::string &text) {
+  for (const unsigned char c : text) {
+    if (c >= 0x80) return false;
+  }
+  return true;
+}
+
+// Convert a query accidentally typed on the English layout while intending
+// Russian (for example "njntv" -> "тотем"). This is only an extra candidate;
+// a real English query remains intact and still matches normally.
+std::string keyboardLayoutToRussian(const std::string &input) {
+  if (!asciiOnly(input)) return {};
+  static const char *const lower[26] = {
+      "ф", "и", "с", "в", "у", "а", "п", "р", "ш", "о", "л", "д", "ь",
+      "т", "щ", "з", "й", "к", "ы", "е", "г", "м", "ц", "ч", "н", "я"};
+  std::string out;
+  out.reserve(input.size() * 2);
+  bool converted = false;
+  for (const unsigned char raw : input) {
+    const unsigned char c =
+        (raw >= 'A' && raw <= 'Z') ? raw - 'A' + 'a' : raw;
+    if (c >= 'a' && c <= 'z') {
+      out += lower[c - 'a'];
+      converted = true;
+      continue;
+    }
+    switch (c) {
+      case ',': out += "б"; converted = true; break;
+      case '.': out += "ю"; converted = true; break;
+      case ';': out += "ж"; converted = true; break;
+      case '\'': out += "э"; converted = true; break;
+      case '[': out += "х"; converted = true; break;
+      case ']': out += "ъ"; converted = true; break;
+      default: out.push_back(static_cast<char>(raw)); break;
+    }
+  }
+  return converted ? out : std::string{};
+}
+
+std::string keyboardLayoutToEnglish(const std::string &normalized) {
+  std::string out;
+  out.reserve(normalized.size());
+  bool converted = false;
+  for (size_t i = 0; i < normalized.size();) {
+    uint32_t cp = 0;
+    if (!decodeUtf8At(normalized, i, cp)) {
+      out.push_back(' ');
+      continue;
+    }
+    const char *latin = nullptr;
+    switch (cp) {
+      case 0x0439: latin = "q"; break;  case 0x0446: latin = "w"; break;
+      case 0x0443: latin = "e"; break;  case 0x043A: latin = "r"; break;
+      case 0x0435: latin = "t"; break;  case 0x043D: latin = "y"; break;
+      case 0x0433: latin = "u"; break;  case 0x0448: latin = "i"; break;
+      case 0x0449: latin = "o"; break;  case 0x0437: latin = "p"; break;
+      case 0x0445: latin = "["; break;  case 0x044A: latin = "]"; break;
+      case 0x0444: latin = "a"; break;  case 0x044B: latin = "s"; break;
+      case 0x0432: latin = "d"; break;  case 0x0430: latin = "f"; break;
+      case 0x043F: latin = "g"; break;  case 0x0440: latin = "h"; break;
+      case 0x043E: latin = "j"; break;  case 0x043B: latin = "k"; break;
+      case 0x0434: latin = "l"; break;  case 0x0436: latin = ";"; break;
+      case 0x044D: latin = "'"; break;  case 0x044F: latin = "z"; break;
+      case 0x0447: latin = "x"; break;  case 0x0441: latin = "c"; break;
+      case 0x043C: latin = "v"; break;  case 0x0438: latin = "b"; break;
+      case 0x0442: latin = "n"; break;  case 0x044C: latin = "m"; break;
+      case 0x0431: latin = ","; break;  case 0x044E: latin = "."; break;
+      default: break;
+    }
+    if (latin) {
+      out += latin;
+      converted = true;
+    } else {
+      appendUtf8(out, cp);
+    }
+  }
+  return converted ? normalizeName(out) : std::string{};
+}
+
+const char *transliterateCyrillic(uint32_t cp) {
+  switch (cp) {
+    case 0x0430: return "a";
+    case 0x0431: return "b";
+    case 0x0432: return "v";
+    case 0x0433: return "g";
+    case 0x0434: return "d";
+    case 0x0435: return "e";
+    case 0x0436: return "zh";
+    case 0x0437: return "z";
+    case 0x0438: return "i";
+    case 0x0439: return "y";
+    case 0x043A: return "k";
+    case 0x043B: return "l";
+    case 0x043C: return "m";
+    case 0x043D: return "n";
+    case 0x043E: return "o";
+    case 0x043F: return "p";
+    case 0x0440: return "r";
+    case 0x0441: return "s";
+    case 0x0442: return "t";
+    case 0x0443: return "u";
+    case 0x0444: return "f";
+    case 0x0445: return "kh";
+    case 0x0446: return "ts";
+    case 0x0447: return "ch";
+    case 0x0448: return "sh";
+    case 0x0449: return "shch";
+    case 0x044A: return "";
+    case 0x044B: return "y";
+    case 0x044C: return "";
+    case 0x044D: return "e";
+    case 0x044E: return "yu";
+    case 0x044F: return "ya";
+    default: return nullptr;
+  }
+}
+
+std::string transliterateName(const std::string &normalized) {
+  std::string out;
+  out.reserve(normalized.size());
+  for (size_t i = 0; i < normalized.size();) {
+    uint32_t cp = 0;
+    if (!decodeUtf8At(normalized, i, cp)) {
+      out.push_back(' ');
+      continue;
+    }
+    if (const char *latin = transliterateCyrillic(cp)) {
+      out += latin;
+    } else {
+      appendUtf8(out, cp);
+    }
+  }
+  return normalizeName(out);
+}
+
+struct SearchWord {
+  const char *ru;
+  const char *en;
+};
+
+// Short Russian words/inflections where a prefix rule would be ambiguous.
+const SearchWord kExactWords[] = {
+    {"из", ""},        {"с", ""},         {"со", ""},
+    {"в", ""},         {"во", ""},        {"на", ""},
+    {"для", ""},       {"и", ""},         {"или", ""},
+    {"к", ""},         {"ко", ""},        {"от", ""},
+    {"до", ""},        {"под", ""},       {"над", ""},
+    {"о", ""},         {"об", ""},        {"про", ""},
+    {"меч", "sword"},  {"меча", "sword"}, {"мечу", "sword"},
+    {"мечом", "sword"},{"мече", "sword"}, {"мечи", "sword"},
+    {"мечей", "sword"},{"мечам", "sword"},{"мечами", "sword"},
+    {"лук", "bow"},    {"лука", "bow"},   {"луку", "bow"},
+    {"луком", "bow"},  {"луке", "bow"},   {"луки", "bow"},
+    {"луков", "bow"},  {"щит", "shield"}, {"щита", "shield"},
+    {"щиту", "shield"},{"щитом", "shield"},{"щите", "shield"},
+    {"щиты", "shield"},{"щитов", "shield"},
+    {"энд", "end"},    {"енд", "end"},    {"край", "end"},
+    {"края", "end"},   {"краю", "end"},   {"краем", "end"},
+    {"крае", "end"},   {"воды", "water"}, {"воду", "water"},
+    {"водой", "water"},{"воде", "water"}, {"лавы", "lava"},
+    {"лаву", "lava"},  {"лавой", "lava"}, {"лаве", "lava"},
+    {"яб", "apple"},   {"голд", "golden"},{"голден", "golden"},
+    {"гап", "golden apple"}, {"гаппл", "golden apple"},
+    {"жп", "ender pearl"},   {"экристалл", "end crystal"},
+    {"анкор", "anchor"},     {"мейс", "mace"},
+    {"кросбоу", "crossbow"}, {"тридент", "trident"},
+    {"обс", "obsidian"},     {"обсик", "obsidian"},
+    {"незер", "netherite"},  {"нетер", "netherite"},
+    {"зач", "enchanted"},    {"чар", "enchanted"},
+    {"энч", "enchanted"},    {"ярл", "totem"},
+    {"тотем", "totem"},      {"тотема", "totem"},
+    {"тотему", "totem"},     {"тотемом", "totem"},
+    {"тотеме", "totem"},     {"тотемы", "totem"},
+    {"тотемов", "totem"},    {"ядро", "core"},
+    {"ядра", "core"},        {"ядру", "core"},
+    {"ядром", "core"},       {"ядер", "core"},
+};
+
+// Productive Russian stems. Every entry is at least four characters so short
+// unrelated words are not swallowed by a broad prefix rule.
+const SearchWord kStemWords[] = {
+    {"алмаз", "diamond"},    {"желез", "iron"},
+    {"золот", "golden"},     {"незерит", "netherite"},
+    {"дерев", "wooden"},     {"камен", "stone"},
+    {"медн", "copper"},      {"кожан", "leather"},
+    {"цепн", "chainmail"},   {"зачар", "enchanted"},
+    {"кирк", "pickaxe"},     {"лопат", "shovel"},
+    {"мотыг", "hoe"},        {"топор", "axe"},
+    {"булав", "mace"},       {"арбалет", "crossbow"},
+    {"трезуб", "trident"},   {"нагруд", "chestplate"},
+    {"кирас", "chestplate"}, {"понож", "leggings"},
+    {"понеж", "leggings"},   {"леггинс", "leggings"},
+    {"ботин", "boots"},      {"сапог", "boots"},
+    {"шлем", "helmet"},      {"черепаш", "turtle"},
+    {"черепах", "turtle"},   {"кольчуж", "chainmail"},
+    {"кольчуг", "chainmail"},{"липк", "sticky"},
+    {"спектральн", "spectral"},
+    {"элитр", "elytra"},     {"крист", "crystal"},
+    {"перл", "pearl"},       {"жемчуг", "pearl"},
+    {"эндер", "ender"},      {"обсидиан", "obsidian"},
+    {"плачущ", "crying"},    {"слезящ", "crying"},
+    {"якор", "anchor"},      {"возрожд", "respawn"},
+    {"светокам", "glowstone"},{"глоуст", "glowstone"},
+    {"паутин", "cobweb"},    {"динамит", "tnt"},
+    {"ведр", "bucket"},      {"ветр", "wind"},
+    {"заряд", "charge"},     {"ракет", "rocket"},
+    {"фейерверк", "firework"},{"зель", "potion"},
+    {"стрел", "arrow"},      {"бессмерт", "undying"},
+    {"яблок", "apple"},      {"морков", "carrot"},
+    {"картофел", "potato"},  {"свекл", "beetroot"},
+    {"пшениц", "wheat"},     {"семен", "seeds"},
+    {"говядин", "beef"},     {"свинин", "porkchop"},
+    {"куриц", "chicken"},    {"баранин", "mutton"},
+    {"кролик", "rabbit"},    {"треск", "cod"},
+    {"лосос", "salmon"},     {"гриб", "mushroom"},
+    {"тыкв", "pumpkin"},     {"арбуз", "melon"},
+    {"сахар", "sugar"},      {"бумаг", "paper"},
+    {"книг", "book"},        {"кост", "bone"},
+    {"перь", "feather"},     {"кож", "leather"},
+    {"шерст", "wool"},       {"стекл", "glass"},
+    {"глин", "clay"},        {"земл", "dirt"},
+    {"трав", "grass"},       {"песок", "sand"},
+    {"снег", "snow"},        {"уголь", "coal"},
+    {"руда", "ore"},         {"слиток", "ingot"},
+    {"самород", "nugget"},   {"порош", "powder"},
+    {"оскол", "shard"},      {"палк", "stick"},
+    {"кроват", "bed"},       {"лодк", "boat"},
+    {"вагонет", "minecart"}, {"рельс", "rail"},
+    {"наковал", "anvil"},    {"верстак", "crafting table"},
+    {"сундук", "chest"},     {"бочк", "barrel"},
+    {"воронк", "hopper"},    {"поршень", "piston"},
+    {"поршн", "piston"},     {"наблюдат", "observer"},
+    {"раздатчик", "dispenser"},{"выбрасыват", "dropper"},
+    {"факел", "torch"},      {"фонар", "lantern"},
+    {"свеч", "candle"},      {"костер", "campfire"},
+    {"печ", "furnace"},      {"коптиль", "smoker"},
+    {"шкаф", "cupboard"},    {"таблич", "sign"},
+    {"двер", "door"},        {"люк", "trapdoor"},
+    {"лестниц", "ladder"},   {"ступен", "stairs"},
+    {"плит", "slab"},        {"стен", "wall"},
+    {"забор", "fence"},      {"ворот", "gate"},
+    {"лоз", "vine"},         {"мох", "moss"},
+    {"цвет", "flower"},      {"роза", "rose"},
+    {"тюльпан", "tulip"},    {"орхиде", "orchid"},
+    {"подсолнух", "sunflower"},{"кувшин", "lily pad"},
+    {"бамбук", "bamboo"},    {"кактус", "cactus"},
+    {"тростник", "sugar cane"},{"водорос", "kelp"},
+    {"мед", "honey"},        {"молок", "milk"},
+    {"яйц", "egg"},          {"рыб", "fish"},
+    {"торт", "cake"},        {"печен", "cookie"},
+    {"хлеб", "bread"},       {"суп", "stew"},
+    {"мяс", "meat"},         {"утвар", "stew"},
+    {"чар", "enchanted"},    {"опыт", "experience"},
+    {"бутылоч", "bottle"},   {"бутылк", "bottle"},
+    {"звезд", "star"},       {"слез", "tear"},
+    {"дыхани", "breath"},    {"пластинк", "music disc"},
+    {"диск", "disc"},        {"карт", "map"},
+    {"компас", "compass"},   {"час", "clock"},
+    {"седл", "saddle"},      {"повод", "lead"},
+    {"бирк", "name tag"},    {"ножниц", "shears"},
+    {"огнив", "flint and steel"},{"удочк", "fishing rod"},
+    {"элитр", "elytra"},     {"крыл", "elytra"},
+    {"тотем", "totem"},      {"талисман", "totem"},
+    {"яблок", "apple"},      {"золот", "golden"},
+    {"тяжел", "heavy"},
+};
+
+const char *translateRussianToken(const std::string &token) {
+  for (const SearchWord &word : kExactWords) {
+    if (token == word.ru) return word.en;
+  }
+  const char *best = nullptr;
+  size_t bestLength = 0;
+  for (const SearchWord &word : kStemWords) {
+    const size_t length = std::strlen(word.ru);
+    if (length <= bestLength || !startsWith(token, word.ru)) continue;
+    best = word.en;
+    bestLength = length;
+  }
+  if (best) return best;
+  return nullptr;
+}
+
+std::string translateQueryWords(const std::string &normalized) {
+  std::string out;
+  for (const std::string &token : splitWords(normalized)) {
+    std::string mapped;
+    if (const char *translation = translateRussianToken(token)) {
+      mapped = translation;
+    } else if (hasCyrillic(token)) {
+      mapped = transliterateName(token);
+    } else {
+      mapped = token;
+    }
+    for (const std::string &part : splitWords(normalizeName(mapped))) {
+      if (!out.empty()) out.push_back(' ');
+      out += part;
+    }
+  }
+  return out;
+}
+
+std::string canonicalItemId(const std::string &raw) {
+  std::string source = raw;
+  const size_t colon = source.rfind(':');
+  if (colon != std::string::npos) source = source.substr(colon + 1);
+  std::vector<std::string> words = splitWords(normalizeName(source));
+  while (!words.empty() &&
+         (words.front() == "item" || words.front() == "block")) {
+    words.erase(words.begin());
+  }
+  if (!words.empty() && words.front() == "minecraft") {
+    words.erase(words.begin());
+  }
+  if (!words.empty() && words.back() == "name") words.pop_back();
+  return joinWords(words).empty() ? std::string{}
+                                   : [&]() {
+                                       std::string id = joinWords(words);
+                                       std::replace(id.begin(), id.end(), ' ',
+                                                    '_');
+                                       return id;
+                                     }();
+}
+
+struct ItemAlias {
+  const char *id;
+  const char *aliases; // one normalized phrase per line
+};
+
+const ItemAlias kItemAliases[] = {
+    {"totem_of_undying",
+     "тотем\nтотем бессмертия\nбессмертие\nтотемка\nталисман\n"
+     "totem\ntotem of undying\nundying\ntalisman"},
+    {"golden_apple",
+     "золотое яблоко\nголд яблоко\nголден яблоко\nзол яблоко\nголд яб\n"
+     "зол яб\nгаппл\nгап\ngapple\ngold apple\ngolden apple"},
+    {"enchanted_golden_apple",
+     "зачарованное золотое яблоко\nзачарованное яблоко\nзачар яблоко\n"
+     "чар яблоко\nэнч яблоко\nэнч голд яблоко\nзач голд яб\n"
+     "чародейское яблоко\nе яблоко\nе яблоко\nenchanted golden apple\n"
+     "enchanted apple\ne apple\negap\negapple\nnotch apple\nяблоко нотча"},
+    {"end_crystal",
+     "кристалл края\nкристалл энда\nэнд кристалл\nенд кристалл\nкристалл\n"
+     "экристалл\nend crystal"},
+    {"respawn_anchor", "якорь возрождения\nякорь\nреспавн анкор\nанкор\n"
+                       "respawn anchor"},
+    {"obsidian", "обсидиан\nобс\nобсик\nobsidian"},
+    {"heavy_core", "тяжелое ядро\nтяжелый сердечник\nхэви кор\n"
+                   "heavy core\nheavy_core"},
+    {"crying_obsidian", "плачущий обсидиан\nслезящийся обсидиан\n"
+                        "crying obsidian"},
+    {"glowstone", "светокамень\nсветящийся камень\nглоустоун\n"
+                  "глоу камень\nglowstone"},
+    {"glowstone_dust", "светопыль\nсветящаяся пыль\nсветокаменная пыль\n"
+                        "glowstone dust"},
+    {"wind_charge", "заряд ветра\nветряной заряд\nвинд заряд\nвинд чардж\n"
+                    "wind charge"},
+    {"mace", "булава\nмейс\nmace"},
+    {"ender_pearl", "жемчуг края\nэндер перл\nэндер жемчуг\nперл\nжп\n"
+                    "ender pearl\npearl"},
+    {"crossbow", "арбалет\nкросбоу\nсамострел\ncrossbow"},
+    {"bow", "лук\nбоу\nbow"},
+    {"trident", "трезубец\nтрезубцы\nтридент\ntrident"},
+    {"spectral_arrow", "спектральная стрела\nспектральные стрелы\n"
+                        "спектральная стрелка\nspectral arrow"},
+    {"elytra", "элитры\nэлитра\nкрылья\nelytra"},
+    {"firework_rocket", "фейерверк\nракета\nфейерверк ракета\nrocket"},
+    {"cobweb", "паутина\nвеб\ncobweb"},
+    {"tnt", "динамит\nтнт\ntnt"},
+    {"shield", "щит\nshield"},
+    {"enchanted_book", "зачарованная книга\nзачарованная книжка\n"
+                       "чар книга\nэнч книга\nenchanted book"},
+    {"enchanting_table", "стол зачарования\nстол зачаровывания\n"
+                         "стол чар\nчародейский стол\nenchanting table"},
+    {"ender_chest", "сундук края\nэнд сундук\nэндер сундук\n"
+                    "эндэр сундук\nender chest"},
+    {"sticky_piston", "липкий поршень\nsticky piston"},
+    {"glass_bottle", "стеклянная бутылка\nпустая бутылка\nglass bottle"},
+    {"turtle_helmet", "черепаший шлем\nшлем черепахи\nпанцирь черепахи\n"
+                      "turtle helmet"},
+    {"experience_bottle", "бутылочка опыта\nбутылка опыта\nпузырек опыта\n"
+                          "опыт\nбоп\nxp bottle\nexperience bottle"},
+    {"ominous_bottle", "зловещая бутылочка\nзловещая бутылка\n"
+                       "бутылочка зловещего знамения\n"
+                       "бутылка зловещего знамения\n"
+                       "ominous bottle\nbad omen bottle\nomnious bottle"},
+    {"splash_potion", "взрывное зелье\nсплэш зелье\nсплеш зелье\n"
+                      "splash potion"},
+    {"lingering_potion", "туманное зелье\nлингер зелье\nlingering potion"},
+    {"potion", "зелье\nбутылочка\npotion"},
+    {"cooked_beef", "стейк\nжареная говядина\nбифштекс\nsteak"},
+    {"golden_carrot", "золотая морковь\nзолотая морковка\nголден морковь\n"
+                      "golden carrot"},
+    {"netherite_sword", "незеритовый меч\nнезер меч\nнетеровый меч\n"
+                        "netherite sword"},
+    {"diamond_sword", "алмазный меч\nдайм меч\ndiamond sword"},
+    {"netherite_axe", "незеритовый топор\nнезер топор\nnetherite axe"},
+    {"diamond_axe", "алмазный топор\nдайм топор\ndiamond axe"},
+    {"lava_bucket", "ведро лавы\nлавоведро\nlava bucket"},
+    {"water_bucket", "ведро воды\nwater bucket"},
+    {"milk_bucket", "ведро молока\nmilk bucket"},
+    {"flint_and_steel", "огниво\nфлинт энд стил\nflint and steel"},
+    {"totem", "тотем\nбессмертие\ntotem"},
+};
+
+const char *aliasesForItem(const std::string &canonical) {
+  if (canonical.empty()) return nullptr;
+  for (const ItemAlias &entry : kItemAliases) {
+    if (canonical == entry.id) return entry.aliases;
+  }
+  return nullptr;
+}
+
+struct SearchQuery {
+  std::vector<std::string> variants;
+};
+
+void addSearchVariant(SearchQuery &query, const std::string &variant) {
+  if (variant.empty()) return;
+  for (const std::string &existing : query.variants) {
+    if (existing == variant) return;
+  }
+  query.variants.push_back(variant);
+}
+
+SearchQuery makeSearchQuery(const std::string &input) {
+  SearchQuery query;
+  std::vector<std::string> seeds;
+  const std::string raw = normalizeName(input);
+  if (!raw.empty()) seeds.push_back(raw);
+  const std::string canonicalSeed = normalizeName(canonicalItemId(input));
+  if (!canonicalSeed.empty() && canonicalSeed != raw) {
+    seeds.push_back(canonicalSeed);
+  }
+  if (asciiOnly(input)) {
+    const std::string laidOut = normalizeName(keyboardLayoutToRussian(input));
+    if (!laidOut.empty()) {
+      bool duplicate = false;
+      for (const std::string &seed : seeds) {
+        if (seed == laidOut) duplicate = true;
+      }
+      if (!duplicate) seeds.push_back(laidOut);
+    }
+  }
+  if (hasCyrillic(raw)) {
+    const std::string englishLayout = keyboardLayoutToEnglish(raw);
+    if (!englishLayout.empty()) seeds.push_back(englishLayout);
+  }
+  for (const std::string &seed : seeds) addSearchVariant(query, seed);
+  const size_t seedCount = seeds.size();
+  for (size_t i = 0; i < seedCount; ++i) {
+    const std::string &seed = seeds[i];
+    addSearchVariant(query, transliterateName(seed));
+    addSearchVariant(query, translateQueryWords(seed));
+  }
+  return query;
+}
+
+bool containsWholeWords(const std::string &candidate,
+                        const std::string &query) {
+  if (candidate.size() < query.size()) return false;
+  const std::string hay = " " + candidate + " ";
+  const std::string needle = " " + query + " ";
+  return hay.find(needle) != std::string::npos;
+}
+
+std::string compactWord(const std::string &normalized) {
+  std::string out;
+  out.reserve(normalized.size());
+  for (const char c : normalized) {
+    if (c != ' ') out.push_back(c);
+  }
+  return out;
+}
+
+int boundedEditDistance(const std::string &a, const std::string &b,
+                        int limit) {
+  if (a.empty()) return static_cast<int>(b.size());
+  if (b.empty()) return static_cast<int>(a.size());
+  std::vector<int> previous(b.size() + 1);
+  std::vector<int> current(b.size() + 1);
+  for (size_t j = 0; j <= b.size(); ++j) {
+    previous[j] = static_cast<int>(j);
+  }
+  for (size_t i = 1; i <= a.size(); ++i) {
+    current[0] = static_cast<int>(i);
+    int rowMin = current[0];
+    for (size_t j = 1; j <= b.size(); ++j) {
+      const int replace = previous[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1);
+      const int remove = previous[j] + 1;
+      const int insert = current[j - 1] + 1;
+      current[j] = std::min(replace, std::min(remove, insert));
+      rowMin = std::min(rowMin, current[j]);
+    }
+    if (rowMin > limit) return limit + 1;
+    previous.swap(current);
+  }
+  return previous[b.size()];
+}
+
+int wordScore(const std::string &query, const std::string &candidate) {
+  if (query.empty() || candidate.empty()) return 0;
+  if (query == candidate) return 100;
+  const size_t shorter = std::min(query.size(), candidate.size());
+  if (shorter >= 3 &&
+      (startsWith(query, candidate) || startsWith(candidate, query))) {
+    return 86;
+  }
+  if (query.size() >= 4 && candidate.size() >= 4) {
+    const size_t longest = std::max(query.size(), candidate.size());
+    const int limit = longest >= 8 ? 2 : 1;
+    if (static_cast<int>(std::abs(static_cast<int>(query.size()) -
+                                  static_cast<int>(candidate.size()))) <=
+            limit &&
+        boundedEditDistance(query, candidate, limit) <= limit) {
+      return 70;
+    }
+  }
+  return 0;
+}
+
+int scoreNormalizedText(const std::string &candidate,
+                        const SearchQuery &query) {
+  if (candidate.empty() || query.variants.empty()) return 0;
+  int best = 0;
+  for (const std::string &wanted : query.variants) {
+    if (wanted.empty()) continue;
+    int score = 0;
+    if (candidate == wanted) {
+      score = 1000;
+    } else if (wanted.size() >= 2 && startsWith(candidate, wanted)) {
+      score = candidate.size() > wanted.size() &&
+                      candidate[wanted.size()] == ' '
+                  ? 890
+                  : 780;
+    } else if (wanted.size() >= 3 &&
+               containsWholeWords(candidate, wanted)) {
+      score = 790;
+    } else {
+      const std::string compactCandidate = compactWord(candidate);
+      const std::string compactWanted = compactWord(wanted);
+      if (compactWanted.size() >= 4 &&
+          compactCandidate == compactWanted) {
+        score = 920;
+      } else if (compactWanted.size() >= 4 &&
+                 startsWith(compactCandidate, compactWanted)) {
+        score = 810;
+      }
+    }
+    if (score == 0) {
+      const std::vector<std::string> wantedWords = splitWords(wanted);
+      const std::vector<std::string> candidateWords = splitWords(candidate);
+      if (wantedWords.size() >= 1 && candidateWords.size() >= 1) {
+        int total = 0;
+        bool allMatched = true;
+        for (const std::string &wantedWord : wantedWords) {
+          if (wantedWord.size() < 2) {
+            allMatched = false;
+            break;
+          }
+          int bestWord = 0;
+          for (const std::string &candidateWord : candidateWords) {
+            bestWord = std::max(bestWord,
+                                wordScore(wantedWord, candidateWord));
+          }
+          if (bestWord == 0) {
+            allMatched = false;
+            break;
+          }
+          total += bestWord;
+        }
+        if (allMatched) {
+          score = 560 + total / std::max<size_t>(1, wantedWords.size()) / 2;
+          if (wantedWords.size() == candidateWords.size()) score += 12;
+        }
+      }
+    }
+    best = std::max(best, score);
+  }
+  return best;
+}
+
+int scoreSearchText(const std::string &text, const SearchQuery &query,
+                    int weightPermille = 1000) {
+  const int score = scoreNormalizedText(normalizeName(text), query);
+  if (score <= 0) return 0;
+  return score * std::clamp(weightPermille, 0, 1000) / 1000;
+}
+
+int scoreAliasText(const std::string &canonical, const SearchQuery &query) {
+  const char *aliases = aliasesForItem(canonical);
+  if (!aliases || !*aliases) return 0;
+  int best = 0;
+  const char *line = aliases;
+  while (line && *line) {
+    const char *end = std::strchr(line, '\n');
+    const std::string value =
+        end ? std::string(line, static_cast<size_t>(end - line))
+            : std::string(line);
+    best = std::max(best, scoreSearchText(value, query));
+    line = end ? end + 1 : nullptr;
+  }
+  return best;
+}
+
+int scoreItemIdentifier(const std::string &raw, const SearchQuery &query) {
+  int best = scoreSearchText(raw, query);
+  const std::string canonical = canonicalItemId(raw);
+  if (!canonical.empty()) {
+    best = std::max(best, scoreSearchText(canonical, query));
+    best = std::max(best, scoreAliasText(canonical, query));
+  }
+  return best;
 }
 
 // Read a libc++ std::string stored inline in a descriptor. Long strings keep
@@ -834,20 +1568,23 @@ std::string stackUserData(const void *stack) {
   return out;
 }
 
-bool stackHasFragment(const void *stack, const std::string &fragment) {
-  if (!stack || fragment.empty()) return false;
+int scoreLocalStack(const void *stack, const SearchQuery &query) {
+  if (!stack || query.variants.empty()) return 0;
   const uintptr_t base = reinterpret_cast<uintptr_t>(stack);
   const std::string identifier = gameecs::stackItemName(base);
-  if (textHasName(identifier, fragment)) return true;
-  if (textHasName(itemIdentifier(const_cast<void *>(stack)), fragment)) {
-    return true;
-  }
+  const std::string descriptionId =
+      itemIdentifier(const_cast<void *>(stack));
   const std::string tag = stackUserData(stack);
-  if (!tag.empty()) {
-    if (textHasName(tag, fragment)) return true;
-    if (textHasName(nbtDisplayName(tag), fragment)) return true;
+  const std::string display = tag.empty() ? std::string{} : nbtDisplayName(tag);
+  int best = scoreItemIdentifier(identifier, query);
+  if (descriptionId != identifier) {
+    best = std::max(best, scoreItemIdentifier(descriptionId, query));
   }
-  return false;
+  if (!tag.empty()) {
+    best = std::max(best, scoreSearchText(tag, query, 760));
+    best = std::max(best, scoreSearchText(display, query));
+  }
+  return best;
 }
 
 bool usableRegistryText(const std::string &text) {
@@ -1077,7 +1814,14 @@ void parseItemRegistry(void *packet) {
     }
     extractRegistryText(element, def.text);
     if (!def.text.empty()) ++withText;
-    parsed[normalizeName(def.name)] = std::move(def);
+    std::string key = canonicalItemId(def.name);
+    if (key.empty()) key = normalizeName(def.name);
+    if (key.empty()) continue;
+    const auto existing = parsed.find(key);
+    if (existing == parsed.end() || existing->second.text.empty() ||
+        !def.text.empty()) {
+      parsed[key] = std::move(def);
+    }
   }
   std::string sample;
   size_t shown = 0;
@@ -1099,28 +1843,42 @@ void parseItemRegistry(void *packet) {
           parsedCount, withText, sample.c_str());
 }
 
+const RegistryDef *registryDefForName(const std::string &name) {
+  if (name.empty()) return nullptr;
+  const std::string canonical = canonicalItemId(name);
+  if (!canonical.empty()) {
+    const auto byCanonical = g_itemRegistry.find(canonical);
+    if (byCanonical != g_itemRegistry.end()) return &byCanonical->second;
+  }
+  const std::string normalized = normalizeName(name);
+  if (!normalized.empty()) {
+    const auto byName = g_itemRegistry.find(normalized);
+    if (byName != g_itemRegistry.end()) return &byName->second;
+  }
+  return nullptr;
+}
+
+int scoreServerStack(const ServerStack &entry, const SearchQuery &query) {
+  if (!entry.present || query.variants.empty()) return 0;
+  int best = scoreItemIdentifier(entry.name, query);
+  best = std::max(best, scoreSearchText(entry.displayName, query));
+  if (!entry.userData.empty()) {
+    const std::string display = nbtDisplayName(entry.userData);
+    best = std::max(best, scoreSearchText(display, query));
+    best = std::max(best, scoreSearchText(entry.userData, query, 680));
+  }
+  if (const RegistryDef *def = registryDefForName(entry.name)) {
+    best = std::max(best, scoreItemIdentifier(def->name, query));
+    best = std::max(best, scoreSearchText(def->text, query, 950));
+  }
+  return best;
+}
+
 bool serverStackHasFragment(const ServerStack &entry,
                             const std::string &fragment) {
   if (!entry.present || fragment.empty()) return false;
-  if (textHasName(entry.name, fragment)) return true;
-  if (textHasName(entry.displayName, fragment)) return true;
-  std::string spaced = entry.name;
-  for (char &ch : spaced) {
-    if (ch == '_' || ch == ':' || ch == '.' || ch == '/') ch = ' ';
-  }
-  if (textHasName(spaced, fragment)) return true;
-  const std::string key = normalizeName(fragment);
-  if (key.empty()) return false;
-  if (!entry.userData.empty() &&
-      normalizeName(entry.userData).find(key) != std::string::npos) {
-    return true;
-  }
-  const auto it = g_itemRegistry.find(normalizeName(entry.name));
-  if (it != g_itemRegistry.end() &&
-      textHasName(it->second.text, fragment)) {
-    return true;
-  }
-  return false;
+  const SearchQuery query = makeSearchQuery(fragment);
+  return scoreServerStack(entry, query) >= kMinSearchScore;
 }
 
 // The script's name filter must never match a potion/crossbow: only stacks
@@ -2238,70 +2996,113 @@ bool findConfiguredSourceLocked(void *player, void *inventory, int &source,
                                 std::string &side, bool logMiss = true) {
   source = -1;
   side.clear();
-  const std::string fragA = g_itemA;
-  const std::string fragB = g_itemB;
-  if (fragA.empty() && fragB.empty()) {
+  const SearchQuery queryA = makeSearchQuery(g_itemA);
+  const SearchQuery queryB = makeSearchQuery(g_itemB);
+  const bool haveA = !g_itemA.empty() && !queryA.variants.empty();
+  const bool haveB = !g_itemB.empty() && !queryB.variants.empty();
+  if (!haveA && !haveB) {
     diagLog(kTag, "scan: no item names configured");
     return false;
   }
   void *offhand = const_cast<void *>(offhandItem(player));
-  const bool offA = stackHasFragment(offhand, fragA) ||
-                    serverStackHasFragment(g_serverOffhand, fragA);
-  const bool offB = stackHasFragment(offhand, fragB) ||
-                    serverStackHasFragment(g_serverOffhand, fragB);
-  const auto findKey = [&](const std::string &key, int exclude) -> int {
-    if (key.empty()) return -1;
+  const auto stackScore = [](const void *stack, const SearchQuery &query) {
+    return scoreLocalStack(stack, query);
+  };
+  const int offhandScoreA =
+      haveA ? std::max(stackScore(offhand, queryA),
+                       scoreServerStack(g_serverOffhand, queryA))
+            : 0;
+  const int offhandScoreB =
+      haveB ? std::max(stackScore(offhand, queryB),
+                       scoreServerStack(g_serverOffhand, queryB))
+            : 0;
+  const bool offA = offhandScoreA >= kMinSearchScore;
+  const bool offB = offhandScoreB >= kMinSearchScore;
+
+  struct Match {
+    int slot = -1;
+    int score = 0;
+    bool server = false;
+  };
+  const auto findBest = [&](const SearchQuery &query, int exclude) -> Match {
+    Match best;
+    if (query.variants.empty()) return best;
     for (int i = 0; i < static_cast<int>(g_serverInv.size()); ++i) {
       if (i == exclude) continue;
       const ServerStack &entry = g_serverInv[i];
       if (!entry.present) continue;
-      if (serverStackHasFragment(entry, key)) {
-        diagLog(kTag, "scan server slot=%d net=%d name=%s custom=%s key=%s", i,
-                entry.netId, entry.name.c_str(), entry.displayName.c_str(),
-                key.c_str());
-        return i;
+      const int score = scoreServerStack(entry, query);
+      if (score < kMinSearchScore) continue;
+      if (best.slot < 0 || score > best.score ||
+          (score == best.score && i < best.slot)) {
+        best = Match{i, score, true};
       }
     }
-    if (!inventory) return -1;
-    for (int i = 0; i < static_cast<int>(kMaxSlots); ++i) {
-      if (i == exclude) continue;
-      void *candidate = itemAt(inventory, i);
-      if (!candidate) continue;
-      if (stackHasFragment(candidate, key)) {
-        const std::string tag = stackUserData(candidate);
-        const std::string custom = nbtDisplayName(tag);
-        diagLog(kTag, "scan local slot=%d name=%s custom=%s taglen=%zu key=%s",
-                i, itemIdentifier(candidate).c_str(), custom.c_str(),
-                tag.size(), key.c_str());
-        return i;
+    if (inventory) {
+      for (int i = 0; i < static_cast<int>(kMaxSlots); ++i) {
+        if (i == exclude) continue;
+        void *candidate = itemAt(inventory, i);
+        if (!candidate) continue;
+        const int score = scoreLocalStack(candidate, query);
+        if (score < kMinSearchScore) continue;
+        if (best.slot < 0 || score > best.score ||
+            (score == best.score && i < best.slot)) {
+          best = Match{i, score, false};
+        }
       }
     }
-    return -1;
+    return best;
   };
 
   const bool preferB = (offA && !offB) || (!offB && g_lastSide == "A");
   const std::string order[2] = {preferB ? "B" : "A", preferB ? "A" : "B"};
+  Match chosen;
+  std::string chosenKey;
   for (int k = 0; k < 2; ++k) {
-    const std::string &key = order[k] == "A" ? fragA : fragB;
-    if (key.empty()) continue;
-    const bool already = order[k] == "A" ? offA : offB;
+    const bool isA = order[k] == "A";
+    if (!(isA ? haveA : haveB)) continue;
+    const bool already = isA ? offA : offB;
     if (already) continue;
-    const int found = findKey(key, -1);
-    if (found >= 0) {
-      source = found;
-      side = order[k];
-      break;
+    const Match found =
+        findBest(isA ? queryA : queryB, -1);
+    if (found.slot < 0) continue;
+    if (chosen.slot < 0 || found.score > chosen.score) {
+      chosen = found;
+      chosenKey = isA ? "A" : "B";
     }
   }
-  if (source < 0) {
-    if (logMiss) {
-      diagLog(kTag, "scan: no configured item to swap (offA=%d offB=%d)",
-              offA ? 1 : 0, offB ? 1 : 0);
-      dumpInventory(player, inventory);
+  if (chosen.slot >= 0) {
+    source = chosen.slot;
+    side = chosenKey;
+    const std::string &key = chosenKey == "A" ? g_itemA : g_itemB;
+    if (chosen.server) {
+      const ServerStack &entry = g_serverInv[chosen.slot];
+      diagLog(kTag,
+              "scan server slot=%d score=%d net=%d name=%s custom=%s key=%s",
+              chosen.slot, chosen.score, entry.netId, entry.name.c_str(),
+              entry.displayName.c_str(), key.c_str());
+    } else {
+      void *candidate = itemAt(inventory, chosen.slot);
+      const std::string identifier =
+          candidate ? itemIdentifier(candidate) : std::string{};
+      const std::string tag =
+          candidate ? stackUserData(candidate) : std::string{};
+      const std::string custom = tag.empty() ? std::string{} : nbtDisplayName(tag);
+      diagLog(kTag,
+              "scan local slot=%d score=%d name=%s custom=%s taglen=%zu key=%s",
+              chosen.slot, chosen.score, identifier.c_str(), custom.c_str(),
+              tag.size(), key.c_str());
     }
-    return false;
+    return true;
   }
-  return true;
+  if (logMiss) {
+    diagLog(kTag,
+            "scan: no configured item to swap (offA=%d offB=%d scoreA=%d "
+            "scoreB=%d)",
+            offA ? 1 : 0, offB ? 1 : 0, offhandScoreA, offhandScoreB);
+    dumpInventory(player, inventory);
+  }
+  return false;
 }
 
 // Rebuild a pending swap from the latest server snapshot. Called after the

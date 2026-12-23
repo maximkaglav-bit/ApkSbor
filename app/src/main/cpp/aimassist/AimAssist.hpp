@@ -346,6 +346,8 @@ public:
   // Touched attack path: final hit is sent as a real screen tap by Java,
   // native trigger still performs target/LOS/timing checks.
   void setExternalAttack(bool enabled);
+  // Настоящий удар игрока, замеченный хуком GameMode::attack (не наш вызов).
+  void noteManualAttack(void *actor);
   uint32_t consumeTapRequest();
   void notifyExternalTapResult(bool sent);
   bool isOnTarget() const;
@@ -1101,20 +1103,24 @@ private:
   // pursuit between them, tracking lag, tick-level variation and slow drift.
   int64_t m_faNextCorrAt = 0;
   float m_faCorrThresh = 0.55f;
-  float m_faPursuitGain = 1.8f;
+  float m_faPursuitGain = 0.75f;
   float m_faPursuitArc = 0.0f;
   float m_faTrackLagS = 0.03f;
   float m_faCorePrevYaw = 0.0f, m_faCorePrevPitch = 0.0f;
   int64_t m_faCorePrevMs = 0;
   float m_faCoreVelYaw = 0.0f, m_faCoreVelPitch = 0.0f;
-  // v10 continuous controller state (no discrete saccades): angular velocity
-  // and acceleration with jerk limiting, plus per-engagement dynamics.
+  // v11 continuous desired-velocity servo state (no discrete saccades and
+  // no second-order PD): angular velocity/acceleration with jerk limiting,
+  // plus per-engagement dynamics. m_faOmega is the tracking velocity gain
+  // (1/s), m_faZeta the braking-acceleration fraction, m_faAccTau the
+  // velocity-response time constant.
   float m_faVelYaw = 0.0f, m_faVelPitch = 0.0f;
   float m_faAccYaw = 0.0f, m_faAccPitch = 0.0f;
-  float m_faOmega = 22.0f;
-  float m_faZeta = 1.05f;
-  float m_faAccelCap = 6000.0f;
-  float m_faJerkCap = 45000.0f;
+  float m_faOmega = 36.0f;
+  float m_faZeta = 0.36f;
+  float m_faAccelCap = 11000.0f;
+  float m_faJerkCap = 300000.0f;
+  float m_faAccTau = 0.028f;
   float m_faTickCapJitter = 1.0f;
   float m_faLastEmitYaw = 0.0f, m_faLastEmitPitch = 0.0f;
   int64_t m_faLastEmitAt = 0;

@@ -566,6 +566,9 @@ std::atomic<uintptr_t> g_scanClient{0};
 std::atomic<uint64_t> g_tickCount{0};
 std::atomic<uint64_t> g_lastSwingTick{0};
 std::atomic<int> g_swingTriggers{0};
+// Ненулевой только на время attackActor(), чтобы хук GameMode::attack не
+// принял наш программный удар за ручной ввод игрока.
+thread_local int g_moduleAttackDepth = 0;
 
 // Хук на обработчик списка атак (0xce2c78c): каждый тик получает WeakPtr на
 // настоящий ClientInstance (arg2), лочит его и читает [ClientInstance+0xA08].
@@ -1424,6 +1427,13 @@ void *attackListDetour(void *a0, void *a1, void *a2, void *a3) {
 // Заодно ищем, по какому оффсету gm лежит в ClientInstance/LocalPlayer —
 // чтобы в будущем брать его без удара игрока.
 int attackImplDetour(void *gm, void *actor, int actionType, const void *pos) {
+  // The game calls this implementation for every attack, including the local
+  // player's manual taps. Module calls are bracketed by g_moduleAttackDepth;
+  // anything else with actionType Attack is the user's own transaction and
+  // must put TriggerBot/Killaura on hold before the next tick can fire.
+  if (g_moduleAttackDepth == 0 && actionType == offsets::kGameModeActionAttack) {
+    AimAssist::instance().noteManualAttack(actor);
+  }
   // Игра сама передаёт в 0x1009cba4 валидный GameMode (x0) при каждом ударе.
   // Доверяем ему напрямую: любые структурные проверки лишь отсекали настоящий
   // объект (поля Level/aux у разных режимов лежат иначе). Запоминаем x0 как
@@ -2249,37 +2259,44 @@ bool ClientBridge::attackActor(void *actor, const Vec3 &hitPoint) {
       mem::isGameAddress(reinterpret_cast<const void *>(slotFn));
   using VirtualAttackFn = int (*)(void *, void *, const Vec3 *);
   using ImplAttackFn = int (*)(void *, void *, int, const Vec3 *);
+  struct ModuleAttackScope {
+    ModuleAttackScope() { ++g_moduleAttackDepth; }
+    ~ModuleAttackScope() { --g_moduleAttackDepth; }
+  };
   int attackResult = 0;
-  if (haveSlot) {
-    if (logThis) {
-      aimbot::diagLog(
-          kTag,
-          "attack #%d gm=%p vt=%p slot%zu=%p actor=%p "
-          "hit=(%.2f,%.2f,%.2f)",
-          logIndex, gameMode, reinterpret_cast<void *>(vtable),
-          offsets::kGameModeAttackSlot,
-          reinterpret_cast<void *>(slotFn), actor,
-          static_cast<double>(hitPoint.x), static_cast<double>(hitPoint.y),
-          static_cast<double>(hitPoint.z));
+  {
+    ModuleAttackScope moduleAttack;
+    if (haveSlot) {
+      if (logThis) {
+        aimbot::diagLog(
+            kTag,
+            "attack #%d gm=%p vt=%p slot%zu=%p actor=%p "
+            "hit=(%.2f,%.2f,%.2f)",
+            logIndex, gameMode, reinterpret_cast<void *>(vtable),
+            offsets::kGameModeAttackSlot,
+            reinterpret_cast<void *>(slotFn), actor,
+            static_cast<double>(hitPoint.x), static_cast<double>(hitPoint.y),
+            static_cast<double>(hitPoint.z));
+      }
+      attackResult = reinterpret_cast<VirtualAttackFn>(slotFn)(
+          gameMode, actor, &hitPoint);
+    } else {
+      const uintptr_t attackFn =
+          gameBase + offsets::kGameModeAttackImplFileOffset;
+      if (logThis) {
+        aimbot::diagLog(
+            kTag,
+            "attack #%d gm=%p fallback impl=0x%zx action=%d actor=%p "
+            "hit=(%.2f,%.2f,%.2f)",
+            logIndex, gameMode,
+            static_cast<size_t>(offsets::kGameModeAttackImplFileOffset),
+            offsets::kGameModeActionAttack, actor,
+            static_cast<double>(hitPoint.x), static_cast<double>(hitPoint.y),
+            static_cast<double>(hitPoint.z));
+      }
+      attackResult = reinterpret_cast<ImplAttackFn>(attackFn)(
+          gameMode, actor, offsets::kGameModeActionAttack, &hitPoint);
     }
-    attackResult = reinterpret_cast<VirtualAttackFn>(slotFn)(
-        gameMode, actor, &hitPoint);
-  } else {
-    const uintptr_t attackFn =
-        gameBase + offsets::kGameModeAttackImplFileOffset;
-    if (logThis) {
-      aimbot::diagLog(
-          kTag,
-          "attack #%d gm=%p fallback impl=0x%zx action=%d actor=%p "
-          "hit=(%.2f,%.2f,%.2f)",
-          logIndex, gameMode,
-          static_cast<size_t>(offsets::kGameModeAttackImplFileOffset),
-          offsets::kGameModeActionAttack, actor,
-          static_cast<double>(hitPoint.x), static_cast<double>(hitPoint.y),
-          static_cast<double>(hitPoint.z));
-    }
-    attackResult = reinterpret_cast<ImplAttackFn>(attackFn)(
-        gameMode, actor, offsets::kGameModeActionAttack, &hitPoint);
   }
   if (attackResult == 0) {
     if (logThis) {
@@ -2341,8 +2358,9 @@ bool ClientBridge::swingHand() {
   safeRead(p + offsets::kPlayerSwingState, stateBefore);
   // 0xaf60d78 = LocalPlayer::swing: вызывает базовый Actor::swing и при
   // успешном старте рассылает событие взмаха через [LocalPlayer+0x7c0].
+  // Call sites (0xfa8cbf8, 0x95b07c4, 0xf42a1d8): w1=swing source, w2=0.
   int started = reinterpret_cast<SwingFn>(swingFn)(
-      swingPlayer, 0, offsets::kActorSwingSourceAttack);
+      swingPlayer, offsets::kActorSwingSourceAttack, 0);
   int32_t counterAfter = 0;
   uint16_t stateAfter = 0;
   safeRead(p + offsets::kPlayerSwingTicks, counterAfter);

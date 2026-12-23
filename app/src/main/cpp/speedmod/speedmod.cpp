@@ -83,8 +83,6 @@ constexpr float kStepMaxDeltaPerTick = 0.25f;
 constexpr float kStepLookahead = 0.55f;
 constexpr float kEyeHeight = 1.62f;
 constexpr float kInventoryMoveTickMs = 50.0f;
-constexpr float kInventoryMoveMinNormalSpeed = 0.02f;
-constexpr float kInventoryMoveMaxNormalSpeed = 0.45f;
 constexpr float kVanillaWalkSpeedPerTick = kVanillaGroundSpeed * 0.77f;
 constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
 
@@ -150,7 +148,6 @@ std::atomic_bool g_inventoryMoveMenuOpen{false};
 std::atomic<int64_t> g_inventoryMoveMenuMs{0};
 std::atomic<float> g_inventoryMoveRight{0.0f};
 std::atomic<float> g_inventoryMoveForward{0.0f};
-std::atomic<float> g_inventoryMoveNormalSpeed{0.0f};
 
 std::atomic_bool g_debug{false};
 
@@ -435,8 +432,8 @@ bool readActorAabb(void *actor, Aabb &out) {
   return true;
 }
 
-bool playerFeetY(void *actor, const float pos[3], float &feetY,
-                 float &eyeOffset) {
+bool playerFeetY(void *actor, const float pos[3], float &feetY) {
+  const float stateEyeFeet = pos[1] - kEyeHeight;
   Aabb aabb{};
   if (readActorAabb(actor, aabb)) {
     const float height = aabb.maxY - aabb.minY;
@@ -451,14 +448,16 @@ bool playerFeetY(void *actor, const float pos[3], float &feetY,
     if (height >= 0.5f && height <= 3.0f && width >= 0.1f &&
         width <= 2.0f && dx * dx + dz * dz <= 1.0f &&
         std::fabs(dy) <= 2.0f) {
-      feetY = aabb.minY;
-      eyeOffset = pos[1] - aabb.minY;
-      return true;
+      // Reject a stale AABB that is not vertically aligned with StateVector.
+      if (std::fabs(aabb.minY - stateEyeFeet) <= 0.35f ||
+          std::fabs(aabb.minY - pos[1]) <= 0.35f) {
+        feetY = aabb.minY;
+        return true;
+      }
     }
   }
   // LocalPlayer StateVector position is eye-level (1.62 blocks above feet).
-  feetY = pos[1] - kEyeHeight;
-  eyeOffset = kEyeHeight;
+  feetY = stateEyeFeet;
   return false;
 }
 
@@ -662,8 +661,8 @@ bool applyFlyPost(void *actor, const float pos[3], const float prev[3],
 }
 
 bool tryStepCandidate(void *actor, const float pos[3], float feetY,
-                      float eyeOffset, const float velocity[3], float dirX,
-                      float dirZ, float height, int maxSteps, float outPos[3],
+                      const float velocity[3], float dirX, float dirZ,
+                      float height, int maxSteps, float outPos[3],
                       float outVel[3]) {
   if (!std::isfinite(dirX) || !std::isfinite(dirZ)) return false;
   const float len = horizontalLength(dirX, dirZ);
@@ -696,20 +695,20 @@ bool tryStepCandidate(void *actor, const float pos[3], float feetY,
   }
 
   outPos[0] = static_cast<float>(frontX) + 0.5f;
-  outPos[1] = surfaceY + eyeOffset;
+  outPos[1] = pos[1] + delta;
   outPos[2] = static_cast<float>(frontZ) + 0.5f;
   Aabb currentBox{};
   if (readActorAabb(actor, currentBox)) {
     const float dx = outPos[0] - pos[0];
-    const float dy = outPos[1] - pos[1];
     const float dz = outPos[2] - pos[2];
+    const float boxHeight = currentBox.maxY - currentBox.minY;
     Aabb targetBox = currentBox;
     targetBox.minX += dx;
     targetBox.maxX += dx;
-    targetBox.minY += dy;
-    targetBox.maxY += dy;
     targetBox.minZ += dz;
     targetBox.maxZ += dz;
+    targetBox.minY = surfaceY + 0.001f;
+    targetBox.maxY = targetBox.minY + boxHeight;
     if (boxCollides(actor, targetBox)) return false;
   }
   const float hSpeed = horizontalLength(velocity[0], velocity[2]);
@@ -734,8 +733,7 @@ bool applyStepPost(void *actor, const float pos[3], const float prev[3],
   if (!hasDir || dirMag < 0.05f) return false;
 
   float feetY = 0.0f;
-  float eyeOffset = 0.0f;
-  playerFeetY(actor, pos, feetY, eyeOffset);
+  playerFeetY(actor, pos, feetY);
   if (!standingOnGround(actor, pos, feetY, velocity, control.onGround)) {
     return false;
   }
@@ -761,9 +759,8 @@ bool applyStepPost(void *actor, const float pos[3], const float prev[3],
   addCandidate(dirX, dirZ);
 
   for (int i = 0; i < candidateCount; ++i) {
-    if (tryStepCandidate(actor, pos, feetY, eyeOffset, velocity,
-                         candidatesX[i], candidatesZ[i], height, maxSteps,
-                         outPos, outVel)) {
+    if (tryStepCandidate(actor, pos, feetY, velocity, candidatesX[i],
+                         candidatesZ[i], height, maxSteps, outPos, outVel)) {
       g_stepNextLiftMs = static_cast<float>(now + 40.0);
       teleported = true;
       return true;
@@ -832,14 +829,7 @@ bool applyInventoryMovePost(void *actor, const float pos[3],
       if (len > 0.001f) {
         dirX /= len;
         dirZ /= len;
-        float speed = g_inventoryMoveNormalSpeed.load(
-            std::memory_order_relaxed);
-        if (!std::isfinite(speed) ||
-            speed < kInventoryMoveMinNormalSpeed ||
-            speed > kInventoryMoveMaxNormalSpeed) {
-          speed = kVanillaWalkSpeedPerTick;
-        }
-        const float step = speed * magnitude;
+        const float step = kVanillaWalkSpeedPerTick * magnitude;
         dx = dirX * step;
         dz = dirZ * step;
       }
@@ -951,14 +941,18 @@ void applyFrame(void *actor) {
     g_localPlayer.store(actor, std::memory_order_release);
     localPlayer = actor;
   }
-  if (inventoryMenuFresh()) {
-    applyInventoryMoveFrame(localPlayer);
-    return;
-  }
   const double now = steadyMs();
   const int64_t lastNormal =
       g_lastNormalTickMs.load(std::memory_order_relaxed);
-  if (lastNormal == 0 || now - static_cast<double>(lastNormal) > 150.0) {
+  const bool normalTickAlive =
+      lastNormal != 0 && now - static_cast<double>(lastNormal) <= 150.0;
+  if (inventoryMenuFresh()) {
+    // normalTick owns post-tick movement when it is running. Only fall back
+    // to the frame driver when the game stops ticking the local player.
+    if (!normalTickAlive) applyInventoryMoveFrame(localPlayer);
+    return;
+  }
+  if (!normalTickAlive) {
     if (now - static_cast<double>(
                   g_lastFallbackTickMs.load(std::memory_order_relaxed)) >=
         45.0) {
@@ -1000,16 +994,6 @@ void applyPostTick(void *actor) {
 
   const PlayerControl control = readControl(actor);
   const bool inventoryMenu = inventoryMenuFresh();
-  if (!inventoryMenu && !g_flyEnabled.load(std::memory_order_relaxed) &&
-      !g_speedEnabled.load(std::memory_order_relaxed)) {
-    const float movedX = pos[0] - prev[0];
-    const float movedZ = pos[2] - prev[2];
-    const float moved = horizontalLength(movedX, movedZ);
-    if (moved > kInventoryMoveMinNormalSpeed &&
-        moved < kInventoryMoveMaxNormalSpeed) {
-      g_inventoryMoveNormalSpeed.store(moved, std::memory_order_relaxed);
-    }
-  }
   float dirX = 0.0f;
   float dirZ = 0.0f;
   float dirMag = 0.0f;
@@ -1436,7 +1420,6 @@ movementNativeSetContext(void *client, void *localPlayer, void *gameMode) {
     g_inventoryMoveMenuOpen.store(false, std::memory_order_relaxed);
     g_inventoryMoveRight.store(0.0f, std::memory_order_relaxed);
     g_inventoryMoveForward.store(0.0f, std::memory_order_relaxed);
-    g_inventoryMoveNormalSpeed.store(0.0f, std::memory_order_relaxed);
   }
 }
 
@@ -1452,8 +1435,10 @@ movementNativePreTick(void *actor) {
 
 extern "C" __attribute__((visibility("default"))) void
 movementNativePostTick(void *actor) {
-  g_lastNormalTickMs.store(static_cast<int64_t>(steadyMs()),
-                           std::memory_order_relaxed);
+  if (actor && actor == g_localPlayer.load(std::memory_order_relaxed)) {
+    g_lastNormalTickMs.store(static_cast<int64_t>(steadyMs()),
+                             std::memory_order_relaxed);
+  }
   applyPostTick(actor);
 }
 
@@ -1588,7 +1573,6 @@ JNI_MOVEMENT_PREFIX(nativeSetInventoryMoveEnabled)(JNIEnv *, jclass,
     g_inventoryMoveMenuOpen.store(false, std::memory_order_relaxed);
     g_inventoryMoveRight.store(0.0f, std::memory_order_relaxed);
     g_inventoryMoveForward.store(0.0f, std::memory_order_relaxed);
-    g_inventoryMoveNormalSpeed.store(0.0f, std::memory_order_relaxed);
   }
 }
 
@@ -1615,12 +1599,9 @@ JNI_MOVEMENT_PREFIX(nativeSetInventoryMoveMenuOpen)(JNIEnv *, jclass,
   const bool nowOpen = open == JNI_TRUE;
   const bool wasOpen = g_inventoryMoveMenuOpen.exchange(
       nowOpen, std::memory_order_relaxed);
-  if (nowOpen != wasOpen) {
-    g_lastInventoryApplyMs.store(0, std::memory_order_relaxed);
-    if (!nowOpen) {
-      g_inventoryMoveRight.store(0.0f, std::memory_order_relaxed);
-      g_inventoryMoveForward.store(0.0f, std::memory_order_relaxed);
-    }
+  if (!nowOpen && wasOpen) {
+    g_inventoryMoveRight.store(0.0f, std::memory_order_relaxed);
+    g_inventoryMoveForward.store(0.0f, std::memory_order_relaxed);
   }
   g_inventoryMoveMenuMs.store(
       std::chrono::duration_cast<std::chrono::milliseconds>(
