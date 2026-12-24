@@ -198,6 +198,9 @@ void *playerAuthInputWriteDetour(void *packet, void *a1, void *a2, void *a3) {
   // Killaura owns the whole packet when active: exact script spoof + attack.
   const bool killauraHandled =
       aimReady && packet && AimAssist::instance().handleKillauraPacket(packet);
+  if (aimReady && packet && !killauraHandled) {
+    AimAssist::instance().handleAimAssistPacket(packet);
+  }
   bool silentWrote = false;
   const bool silentRaw = g_silentAimActive.load(std::memory_order_relaxed);
   const int64_t silentSetAt = g_silentAimSetMs.load(std::memory_order_relaxed);

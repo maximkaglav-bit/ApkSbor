@@ -332,6 +332,9 @@ public:
   // PlayerAuthInput packet hook. Returns true when the Killaura script path
   // owns this packet (so the generic silent-aim path must not touch it).
   bool handleKillauraPacket(void *packet);
+  // Keeps the auxiliary rotation fields in PlayerAuthInput consistent with
+  // the rotation actually serialized by the game. Does not rewrite `rot`.
+  bool handleAimAssistPacket(void *packet);
   // Final rotation actually serialized in a successfully written
   // PlayerAuthInput. Synthetic is true when killaura/silent-aim rewrote it.
   void commitAuthRotation(float yaw, float pitch, bool synthetic);
@@ -428,8 +431,6 @@ private:
                        float targetYaw, float targetPitch);
   void updateFastAimHand(const Settings &settings, float dt, int64_t now,
                          float &offYaw, float &offPitch);
-  bool touchDragActive(int64_t now, float errMag, float coneDeg) const;
-  float touchAssistMaxSpeed(float strengthScale) const;
   // v9: slow within-session drift of aiming distribution shapes, and a
   // reusable ballistic (open-loop) saccade planner used for both the primary
   // acquisition and corrective saccades during tracking.
@@ -1147,6 +1148,7 @@ private:
   int64_t m_faNextRestAt = 0, m_faRestUntil = 0;
   bool m_faResting = false;
   int64_t m_faNextBlinkAt = 0, m_faBlinkUntil = 0;
+  float m_faBlinkKeep = 0.15f;
   float m_faBlinkYaw = 0.0f, m_faBlinkPitch = 0.0f;
   float m_faBlinkWantYaw = 0.0f, m_faBlinkWantPitch = 0.0f;
   // v8 fast motor: per-engagement tempo, open-loop primary saccade (skewed
@@ -1222,9 +1224,9 @@ private:
   float m_faFrameCapMin = 4.2f;
   float m_faFrameCapMax = 16.5f;
   float m_faReactScale = 1.0f;
-  // v22 touch-driven aim assist. The camera is only helped while the local
-  // player is actually dragging the screen (notified from PojavControls), so
-  // all assisted rotation is causally attached to real finger movement.
+  // Last touch look delta from PojavControls and the measured real camera
+  // step. Kept only for diagnostics and humanization context: the autonomous
+  // controller must keep working when the screen is not touched.
   std::atomic<int64_t> m_lastLookInputMs{0};
   bool m_prevFrameViewValid = false;
   float m_prevFrameYaw = 0.0f;
@@ -1234,10 +1236,6 @@ private:
   float m_userStepYaw = 0.0f;
   float m_userStepPitch = 0.0f;
   float m_userLookSpeed = 0.0f;
-  float m_faTouchCone = 38.0f;
-  bool m_faTouchPulse = false;
-  int64_t m_faTouchPulseUntil = 0;
-  float m_faTouchPulseGain = 1.0f;
   uint64_t m_faAuthSeqSeen = 0;
   float m_faLastEmitYaw = 0.0f, m_faLastEmitPitch = 0.0f;
   int64_t m_faLastEmitAt = 0;
