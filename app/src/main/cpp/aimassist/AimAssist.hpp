@@ -755,6 +755,13 @@ private:
         m_faPointNoiseTauZ = 1.0f;
   float m_faPointNoiseSigmaX = 0.40f, m_faPointNoiseSigmaY = 0.24f,
         m_faPointNoiseSigmaZ = 0.40f;
+  // v27: slow gaze/tracking error, independent from aim-point placement.
+  // A human hand never holds the exact target angle; this OU offset gives
+  // the crosshair a realistic, slowly wandering error of roughly 0.5-1.5 deg
+  // instead of a near-perfect lock.
+  float m_faGazeYaw = 0.0f, m_faGazePitch = 0.0f;
+  float m_faGazeTau = 2.0f;
+  float m_faGazeSigmaYaw = 0.55f, m_faGazeSigmaPitch = 0.32f;
   // v26: while one target is held continuously, the point centre, chest
   // zone, radii and OU parameters are redrawn at random intervals and glide
   // to the new target. No fixed timer and no frozen per-engagement point.
