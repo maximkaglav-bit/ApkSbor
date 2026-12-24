@@ -5672,9 +5672,17 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
   const float frameCap =
       clampf(200.0f * h, 4.0f, 9.0f) +
       2.5f * clampf((errMag - 10.0f) / 50.0f, 0.0f, 1.0f);
-  const float maxStep = std::min(
+  float maxStep = std::min(
       settings.maxDegPerSecond * (0.5f + 0.5f * strengthScale) * m_motorScale * h,
       frameCap);
+  if (acSmooth) {
+    // The smooth path shares the fast path's server-tick speed envelope so
+    // it cannot outrun the 20 Hz rotation budget and cause correction snaps.
+    const float acTickCap =
+        clampf(m_sessTickCapDeg * m_faTickCapScale * 0.96f, 20.0f, 32.5f) *
+        clampf(m_faTickSafety, 0.925f, 0.970f) / 0.075f;
+    maxStep = std::min(maxStep, acTickCap * h);
+  }
   const float stepMag =
       std::sqrt(stepYaw * stepYaw + stepPitch * stepPitch);
   if (stepMag > maxStep && stepMag > 1e-6f) {
