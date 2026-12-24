@@ -561,8 +561,14 @@ private:
   float m_triggerCpsBias = 0.0f;
   float m_triggerJitterScale = 1.0f;
   float m_triggerReactionScale = 1.0f;
-  float m_triggerOffsetScale = 1.0f;
-  float m_triggerDepthBias = 0.5f;
+  // v28 normal-hit envelope: reach cap, burst pauses, skipped ticks and
+  // occasional empty swings. These are owned by the game thread.
+  float m_triggerReachLimit = 2.88f;
+  int m_triggerHitsSinceMiss = 0;
+  int m_triggerMissForceAfter = 20;
+  int m_triggerBurstLeft = 0;
+  int64_t m_triggerPauseUntilMs = 0;
+  int64_t m_triggerDeferUntilMs = 0;
   int64_t m_lastSwitchMs = 0;
   // v7 click rhythm / miss / hit-point history.
   int m_clickBurstLeft = 0;
