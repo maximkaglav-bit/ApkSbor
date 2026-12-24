@@ -847,6 +847,7 @@ void AimAssist::updateVisual(float dt) {
       updateVerticalMotion(localBounds.min.y, nowMs());
     }
   }
+  m_localOnGround = gameecs::hasOnGround(player);
 
   const Settings settings = getSettings();
 
@@ -968,8 +969,11 @@ void AimAssist::updateVisual(float dt) {
   // камеру качаться вверх-вниз на каждом прыжке и выносила луч за хитбокс.
   if (m_zoneActor != m_target.actor) {
     m_zoneActor = m_target.actor;
+    // Lower chest centre. It reduces the angular pitch swing during jumps
+    // (less "nodding" when the local player or the target leaves the ground)
+    // while staying far inside the hitbox.
     m_zoneFrac = clampf(
-        0.795f * std::exp(0.055f * gaussRandom()), 0.73f, 0.83f);
+        0.68f * std::exp(0.05f * gaussRandom()), 0.62f, 0.74f);
     m_bodyOffActor = m_target.actor;
     const float bodyTravel =
         clampf(m_sessPointTravelScale, 0.80f, 1.25f);
@@ -980,62 +984,27 @@ void AimAssist::updateVisual(float dt) {
       return sign * mag;
     };
     m_bodyOffX = clampf(drawBodyOff(0.085f), -0.10f, 0.10f);
-    m_bodyOffY = clampf(drawBodyOff(0.025f), -0.030f, 0.030f);
+    m_bodyOffY = clampf(drawBodyOff(0.020f), -0.024f, 0.024f);
     m_bodyOffZ = clampf(drawBodyOff(0.085f), -0.10f, 0.10f);
     m_faPointOriginMs = nowMs();
-    const float bandsXZ[4][2] = {
-        {0.20f, 0.46f}, {0.52f, 1.02f}, {1.12f, 2.15f}, {2.35f, 4.10f}};
-    const float baseWeightXZ[4] = {0.48f, 0.29f, 0.16f, 0.07f};
-    auto drawFreq = [&](float lo, float hi) -> float {
-      const float sign = randomFloat(0.0f, 1.0f) < 0.5f ? -1.0f : 1.0f;
-      return sign * std::exp(randomFloat(std::log(lo), std::log(hi)));
-    };
-    float wx[4]{}, wz[4]{};
-    float sumX = 0.0f, sumZ = 0.0f;
-    for (int i = 0; i < 4; ++i) {
-      m_faPointWX[i] = drawFreq(bandsXZ[i][0], bandsXZ[i][1]);
-      m_faPointWZ[i] = drawFreq(bandsXZ[i][0], bandsXZ[i][1]);
-      m_faPointPX[i] = randomFloat(0.0f, 6.2831853f);
-      m_faPointPZ[i] = randomFloat(0.0f, 6.2831853f);
-      wx[i] = std::max(
-          0.015f, baseWeightXZ[i] * std::exp(0.22f * gaussRandom()));
-      wz[i] = std::max(
-          0.015f, baseWeightXZ[i] * std::exp(0.22f * gaussRandom()));
-      sumX += wx[i];
-      sumZ += wz[i];
-    }
-    for (int i = 0; i < 4; ++i) {
-      m_faPointAX[i] = wx[i] / sumX;
-      m_faPointAZ[i] = wz[i] / sumZ;
-    }
-    const float bandsY[2][2] = {{0.46f, 1.08f}, {1.22f, 2.55f}};
-    const float baseWeightY[2] = {0.68f, 0.32f};
-    float wy[2]{};
-    float sumY = 0.0f;
-    for (int i = 0; i < 2; ++i) {
-      m_faPointWY[i] = drawFreq(bandsY[i][0], bandsY[i][1]);
-      m_faPointPY[i] = randomFloat(0.0f, 6.2831853f);
-      wy[i] = std::max(
-          0.02f, baseWeightY[i] * std::exp(0.22f * gaussRandom()));
-      sumY += wy[i];
-    }
-    for (int i = 0; i < 2; ++i) m_faPointAY[i] = wy[i] / sumY;
-    m_faPointWarpWX =
-        (randomFloat(0.0f, 1.0f) < 0.5f ? -1.0f : 1.0f) *
-        randomFloat(0.10f, 0.30f);
-    m_faPointWarpBetaX = randomFloat(0.5f, 1.5f);
-    m_faPointWarpPX = randomFloat(0.0f, 6.2831853f);
-    m_faPointWarpWZ =
-        (randomFloat(0.0f, 1.0f) < 0.5f ? -1.0f : 1.0f) *
-        randomFloat(0.10f, 0.30f);
-    m_faPointWarpBetaZ = randomFloat(0.5f, 1.5f);
-    m_faPointWarpPZ = randomFloat(0.0f, 6.2831853f);
+    // v25 stochastic aim-point placement. A smooth OU process has no fixed
+    // frequency; the old sum of sines repeated a recognisable pattern on
+    // long tracks and changed the point in a mechanically periodic way.
+    m_faPointNoiseX = clampf(gaussRandom() * 0.42f, -1.05f, 1.05f);
+    m_faPointNoiseY = clampf(gaussRandom() * 0.24f, -0.80f, 0.80f);
+    m_faPointNoiseZ = clampf(gaussRandom() * 0.42f, -1.05f, 1.05f);
+    m_faPointNoiseTauX = randomFloat(0.55f, 1.80f);
+    m_faPointNoiseTauY = randomFloat(0.90f, 2.40f);
+    m_faPointNoiseTauZ = randomFloat(0.55f, 1.80f);
+    m_faPointNoiseSigmaX = randomFloat(0.28f, 0.50f);
+    m_faPointNoiseSigmaY = randomFloat(0.14f, 0.30f);
+    m_faPointNoiseSigmaZ = randomFloat(0.28f, 0.50f);
     m_faPointRadiusX = clampf(
-        0.118f * std::exp(0.30f * gaussRandom()) * bodyTravel, 0.045f, 0.170f);
+        0.112f * std::exp(0.30f * gaussRandom()) * bodyTravel, 0.042f, 0.165f);
     m_faPointRadiusZ = clampf(
-        0.118f * std::exp(0.30f * gaussRandom()) * bodyTravel, 0.045f, 0.170f);
+        0.112f * std::exp(0.30f * gaussRandom()) * bodyTravel, 0.042f, 0.165f);
     m_faPointRadiusY = clampf(
-        0.022f * std::exp(0.30f * gaussRandom()) * bodyTravel, 0.009f, 0.036f);
+        0.010f * std::exp(0.30f * gaussRandom()) * bodyTravel, 0.004f, 0.016f);
     // New engagement: start the deadzone unlatch so the first correction is
     // not swallowed by the previous target's latch.
     m_deadzoneHit = false;
@@ -1059,31 +1028,12 @@ void AimAssist::updateVisual(float dt) {
       float offY = m_bodyOffY;
       float offZ = m_bodyOffZ;
       if (settings.randomAimPoint && m_faPointOriginMs != 0) {
-        const double age = std::max(
-            0.0, static_cast<double>(nowMs() - m_faPointOriginMs) * 0.001);
-        const double tx =
-            age + m_faPointWarpBetaX *
-                      std::sin(m_faPointWarpWX * age + m_faPointWarpPX);
-        const double tz =
-            age + m_faPointWarpBetaZ *
-                      std::sin(m_faPointWarpWZ * age + m_faPointWarpPZ);
-        double nx = 0.0, nz = 0.0, ny = 0.0;
-        for (int i = 0; i < 4; ++i) {
-          nx += static_cast<double>(m_faPointAX[i]) *
-                std::sin(static_cast<double>(m_faPointPX[i]) +
-                         static_cast<double>(m_faPointWX[i]) * tx);
-          nz += static_cast<double>(m_faPointAZ[i]) *
-                std::sin(static_cast<double>(m_faPointPZ[i]) +
-                         static_cast<double>(m_faPointWZ[i]) * tz);
-        }
-        for (int i = 0; i < 2; ++i) {
-          ny += static_cast<double>(m_faPointAY[i]) *
-                std::sin(static_cast<double>(m_faPointPY[i]) +
-                         static_cast<double>(m_faPointWY[i]) * age);
-        }
-        offX += m_faPointRadiusX * static_cast<float>(nx);
-        offY += m_faPointRadiusY * static_cast<float>(ny);
-        offZ += m_faPointRadiusZ * static_cast<float>(nz);
+        offX += m_faPointRadiusX *
+                clampf(m_faPointNoiseX, -1.25f, 1.25f);
+        offY += m_faPointRadiusY *
+                clampf(m_faPointNoiseY, -1.25f, 1.25f);
+        offZ += m_faPointRadiusZ *
+                clampf(m_faPointNoiseZ, -1.25f, 1.25f);
       }
       const float limXZ = std::max(0.0f, 0.5f - edgeXZ);
       goalPoint.x = cx + softLimitDelta(offX, limXZ, limXZ) * bw;
@@ -1267,7 +1217,7 @@ void AimAssist::updateVisual(float dt) {
       float vy = clampf(shortestDelta(m_faCorePrevYaw, m_target.yaw) / cdt,
                         -1000.0f, 1000.0f);
       float vp = clampf((m_target.pitch - m_faCorePrevPitch) / cdt,
-                        -800.0f, 800.0f);
+                        -240.0f, 240.0f);
       // v15 continuous sub-degree attenuation: no hard zero band, so tiny
       // real target motion is never snapped away and no threshold is fixed.
       const float coreMag = std::sqrt(vy * vy + vp * vp);
@@ -1276,10 +1226,21 @@ void AimAssist::updateVisual(float dt) {
           std::max(1.0e-4f, coreMag + clampf(m_faVelDeadLo, 0.55f, 1.80f));
       vy *= coreGate;
       vp *= coreGate;
+      // v25: vertical velocity is measured through a much slower filter and
+      // is damped while the local player is airborne. Jump arcs are not a
+      // predictable straight-line motion; feeding them forward only adds
+      // overshoot and a nod when the player leaves and touches the ground.
+      const float localAirFF = std::max(
+          m_localOnGround ? 0.0f : 1.0f,
+          clampf(std::fabs(m_vertVel) / 2.5f, 0.0f, 1.0f));
+      vp *= 1.0f - 0.35f * localAirFF;
       const float ka = 1.0f - std::exp(
                               -cdt / clampf(m_faCoreTau, 0.038f, 0.095f));
+      const float kaP =
+          1.0f - std::exp(-cdt /
+                          clampf(m_faCoreTau * 1.5f, 0.060f, 0.140f));
       m_faCoreVelYaw += (vy - m_faCoreVelYaw) * ka;
-      m_faCoreVelPitch += (vp - m_faCoreVelPitch) * ka;
+      m_faCoreVelPitch += (vp - m_faCoreVelPitch) * kaP;
     } else {
       m_faCoreVelYaw = m_faCoreVelPitch = 0.0f;
     }
@@ -5358,8 +5319,25 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
             std::max(ffBase, clampf(m_faRestFF, 0.86f, 0.98f));
         const float ffGain =
             ffBase + (ffRest - ffBase) * (1.0f - restBlend);
+        // v25: vertical tracking is deliberately slower and better damped
+        // than yaw. A jump makes the target pitch change quickly in both
+        // directions; matching that arc with the yaw tuning made the camera
+        // nod up and down. Pitch gets a lower error gain, a lower ceiling and
+        // much less velocity feed-forward, and while the local player is
+        // airborne those reductions grow further. The crosshair still stays
+        // inside the hitbox, it just trails a jump smoothly like a hand.
+        const float airF = std::max(
+            m_localOnGround ? 0.0f : 1.0f,
+            clampf(std::fabs(m_vertVel) / 2.5f, 0.0f, 1.0f));
+        const float pitchGainScale =
+            m_faPitchGainScale * (1.0f - 0.18f * airF);
+        const float pitchSpeedMul =
+            m_faPitchSpeedScale * (1.0f - 0.14f * airF);
+        const float pitchFF =
+            m_faPitchFFScale * (1.0f - 0.50f * airF);
         float vDesYaw = m_faCoreVelYaw * ffGain + relYaw * relMag;
-        float vDesPitch = m_faCoreVelPitch * ffGain + relPitch * relMag;
+        float vDesPitch = m_faCoreVelPitch * ffGain * pitchFF +
+                          relPitch * relMag * pitchGainScale;
         const double axisAge =
             m_faPointOriginMs != 0
                 ? std::max(0.0, static_cast<double>(corrNow -
@@ -5368,20 +5346,11 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
                 : 0.0;
         const float pointAgeMs =
             static_cast<float>(axisAge * 1000.0);
-        const float axisYaw = clampf(
-            m_faAxisYaw *
-                (1.0f + m_faAxisYawModAmp *
-                            static_cast<float>(
-                                std::sin(static_cast<double>(m_faAxisYawModP) +
-                                         axisAge * m_faAxisYawModW))),
-            0.90f, 1.10f);
-        const float axisPitch = clampf(
-            m_faAxisPitch *
-                (1.0f + m_faAxisPitchModAmp *
-                            static_cast<float>(
-                                std::sin(static_cast<double>(m_faAxisPitchModP) +
-                                         axisAge * m_faAxisPitchModW))),
-            0.90f, 1.10f);
+        const float axisYaw =
+            clampf(m_faAxisYaw * (1.0f + m_faAxisYawModState), 0.90f, 1.10f);
+        const float axisPitch =
+            clampf(m_faAxisPitch * (1.0f + m_faAxisPitchModState), 0.90f,
+                   1.10f);
         vDesYaw *= axisYaw;
         vDesPitch *= axisPitch;
 
@@ -5420,21 +5389,20 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
         }
 
         const float speedMod =
-            1.0f + m_faSpeedModAmp *
-                       static_cast<float>(
-                           std::sin(static_cast<double>(m_faSpeedModP) +
-                                    axisAge * m_faSpeedModW));
+            clampf(1.0f + m_faSpeedModState, 0.90f, 1.09f);
         const float vmax =
-            std::min(maxSpeed, tickSpeedCap) *
-            clampf(speedMod, 0.90f, 1.09f);
+            std::min(maxSpeed, tickSpeedCap) * speedMod;
+        const float vmaxPitch = vmax * pitchSpeedMul;
         limitVec(vDesYaw, vDesPitch, vmax);
+        vDesPitch = clampf(vDesPitch, -vmaxPitch, vmaxPitch);
 
         const float velAlpha = 1.0f - std::exp(-fastDt / accTau);
         float accYaw = clampf((vDesYaw - m_faVelYaw) * velAlpha / fastDt,
                               -accCap, accCap);
+        const float pitchAccCap = accCap * (0.76f - 0.10f * airF);
         float accPitch =
-            clampf((vDesPitch - m_faVelPitch) * velAlpha / fastDt, -accCap,
-                   accCap);
+            clampf((vDesPitch - m_faVelPitch) * velAlpha / fastDt,
+                   -pitchAccCap, pitchAccCap);
         const float jerkLim =
             clampf(m_faJerkCap * clampf(m_faGainMod, 0.88f, 1.12f),
                    90000.0f, 220000.0f) *
@@ -5444,6 +5412,7 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
         m_faVelYaw += m_faAccYaw * fastDt;
         m_faVelPitch += m_faAccPitch * fastDt;
         limitVec(m_faVelYaw, m_faVelPitch, vmax);
+        m_faVelPitch = clampf(m_faVelPitch, -vmaxPitch, vmaxPitch);
 
         stepYaw = m_faVelYaw * fastDt;
         stepPitch = m_faVelPitch * fastDt;
@@ -5708,6 +5677,10 @@ void AimAssist::resetSessionProfile() {
       36.0f * std::exp(0.045f * gaussRandom()), 34.0f, 38.0f);
   m_faTickCapScale = randomFloat(0.94f, 0.995f);
   m_faTremorVYaw = m_faTremorVPitch = 0.0f;
+  m_faTremorModState = 0.0f;
+  m_faSpeedModState = 0.0f;
+  m_faAxisYawModState = 0.0f;
+  m_faAxisPitchModState = 0.0f;
   m_faNextDipAt = 0;
   m_faDipUntil = 0;
   m_faBrakeScale = 0.78f;
@@ -6104,16 +6077,14 @@ void AimAssist::initFastAimHand(const Settings &settings, int64_t now,
       clampf(0.96f * std::exp(0.04f * gaussRandom()), 0.92f, 1.00f);
   m_faAxisYaw = clampf(1.0f + 0.025f * gaussRandom(), 0.950f, 1.050f);
   m_faAxisPitch = clampf(1.0f + 0.025f * gaussRandom(), 0.950f, 1.050f);
-  m_faAxisYawModAmp = randomFloat(0.020f, 0.050f);
-  m_faAxisYawModW =
-      (randomFloat(0.0f, 1.0f) < 0.5f ? -1.0f : 1.0f) *
-      randomFloat(0.12f, 0.34f);
-  m_faAxisYawModP = randomFloat(0.0f, 6.2831853f);
-  m_faAxisPitchModAmp = randomFloat(0.020f, 0.050f);
-  m_faAxisPitchModW =
-      (randomFloat(0.0f, 1.0f) < 0.5f ? -1.0f : 1.0f) *
-      randomFloat(0.12f, 0.34f);
-  m_faAxisPitchModP = randomFloat(0.0f, 6.2831853f);
+  m_faAxisYawModAmp = randomFloat(0.018f, 0.042f);
+  m_faAxisYawModW = randomFloat(0.70f, 1.70f);
+  m_faAxisYawModP = 0.0f;
+  m_faAxisPitchModAmp = randomFloat(0.018f, 0.042f);
+  m_faAxisPitchModW = randomFloat(0.70f, 1.70f);
+  m_faAxisPitchModP = 0.0f;
+  m_faAxisYawModState = 0.0f;
+  m_faAxisPitchModState = 0.0f;
   m_faPacketPeriod = 0.050f;
   m_faPacketSmoothTau = randomFloat(0.16f, 0.36f);
   m_faPacketSpeedTarget = 1.0f;
@@ -6151,24 +6122,25 @@ void AimAssist::initFastAimHand(const Settings &settings, int64_t now,
   m_faBlinkWantYaw = m_faBlinkWantPitch = 0.0f;
   m_faNextBlinkAt = 0;
   m_faTremorVYaw = m_faTremorVPitch = 0.0f;
-  m_faTremorAYaw = randomFloat(2.4f, 7.2f) *
+  m_faTremorAYaw = randomFloat(1.5f, 4.4f) *
                    clampf(0.90f + 0.20f * m_sessErrorScale, 0.78f, 1.22f);
-  m_faTremorAPitch = randomFloat(1.6f, 5.2f) *
+  m_faTremorAPitch = randomFloat(1.0f, 3.0f) *
                      clampf(0.90f + 0.18f * m_sessErrorScale, 0.78f, 1.20f);
-  m_faTremorF1 = randomFloat(4.4f, 7.4f);
-  m_faTremorF2 = randomFloat(7.6f, 11.4f);
-  m_faTremorP1 = randomFloat(0.0f, 6.2831853f);
-  m_faTremorP2 = randomFloat(0.0f, 6.2831853f);
-  m_faTremorModDepth = randomFloat(0.22f, 0.55f);
-  m_faTremorModW =
-      (randomFloat(0.0f, 1.0f) < 0.5f ? -1.0f : 1.0f) *
-      randomFloat(0.55f, 1.85f);
-  m_faTremorModP = randomFloat(0.0f, 6.2831853f);
-  m_faSpeedModAmp = randomFloat(0.035f, 0.075f);
-  m_faSpeedModW =
-      (randomFloat(0.0f, 1.0f) < 0.5f ? -1.0f : 1.0f) *
-      randomFloat(5.2f, 12.5f);
-  m_faSpeedModP = randomFloat(0.0f, 6.2831853f);
+  m_faTremorTauYaw = randomFloat(0.021f, 0.036f);
+  m_faTremorTauPitch = randomFloat(0.022f, 0.038f);
+  m_faTremorModState = 0.0f;
+  m_faTremorModTau = randomFloat(0.35f, 0.95f);
+  m_faTremorModSigma = randomFloat(0.12f, 0.30f);
+  m_faSpeedModState = 0.0f;
+  m_faSpeedModTau = randomFloat(0.22f, 0.60f);
+  m_faSpeedModSigma = randomFloat(0.025f, 0.050f);
+  m_faPitchGainScale = randomFloat(0.80f, 0.90f);
+  m_faPitchSpeedScale = randomFloat(0.72f, 0.84f);
+  m_faPitchFFScale = randomFloat(0.65f, 0.85f);
+  m_faAirBiasPitch = 0.0f;
+  m_faAirBiasTarget = 0.0f;
+  m_faAirBiasTau = randomFloat(0.10f, 0.22f);
+  m_faWasAirborne = false;
   m_faNextDipAt = now + randomInt(7000, 21000);
   m_faDipUntil = 0;
   m_faDipKeep = 0.55f;
@@ -6298,33 +6270,65 @@ void AimAssist::updateFastAimHand(const Settings &settings, float dt,
   m_faSlipYaw = m_faSlipWantYaw * slipEnv;
   m_faSlipPitch = m_faSlipWantPitch * slipEnv;
 
-  // v24: continuous hand tremor, expressed as angular velocity. Real tracking
-  // has a 4-11 Hz micro-oscillation; its phase and slow amplitude modulation
-  // are redrawn per engagement, so the packet-to-packet rotation sequence is
-  // never a clean constant-velocity curve. Peak displacement stays below a
-  // few tenths of a degree and is invisible in normal play.
-  const float tremT = m_faSessionSec;
-  const float tremW1 = 6.2831853f * m_faTremorF1;
-  const float tremW2 = 6.2831853f * m_faTremorF2;
-  const float tremMod =
-      1.0f + m_faTremorModDepth *
-                 std::sin(tremT * m_faTremorModW + m_faTremorModP);
-  m_faTremorVYaw =
-      tremMod * (m_faTremorAYaw * std::sin(tremT * tremW1 + m_faTremorP1) +
-                 0.45f * m_faTremorAYaw *
-                     std::sin(tremT * tremW2 + m_faTremorP2 + 0.7f));
-  m_faTremorVPitch =
-      tremMod * (m_faTremorAPitch *
-                     std::sin(tremT * tremW1 * 0.93f + m_faTremorP1 + 1.9f) +
-                 0.40f * m_faTremorAPitch *
-                     std::sin(tremT * tremW2 * 1.07f + m_faTremorP2 + 3.1f));
+  // v25: all hand layers are stochastic OU processes. The old fixed-frequency
+  // tremor and speed sines had narrow spectral lines that survived for the
+  // whole engagement; band-limited noise is both smoother and harder to model.
+  ou(m_faSpeedModState, m_faSpeedModTau, m_faSpeedModSigma);
+  m_faSpeedModState = clampf(m_faSpeedModState, -0.095f, 0.095f);
+  ou(m_faAxisYawModState, m_faAxisYawModW, m_faAxisYawModAmp);
+  ou(m_faAxisPitchModState, m_faAxisPitchModW, m_faAxisPitchModAmp);
+  m_faAxisYawModState = clampf(m_faAxisYawModState, -0.070f, 0.070f);
+  m_faAxisPitchModState = clampf(m_faAxisPitchModState, -0.070f, 0.070f);
+  ou(m_faTremorVYaw, m_faTremorTauYaw, m_faTremorAYaw);
+  ou(m_faTremorVPitch, m_faTremorTauPitch, m_faTremorAPitch);
+  ou(m_faTremorModState, m_faTremorModTau, m_faTremorModSigma);
+  const float tremMod = clampf(1.0f + m_faTremorModState, 0.60f, 1.42f);
+  m_faTremorVYaw = clampf(m_faTremorVYaw * tremMod,
+                          -m_faTremorAYaw * 2.6f,
+                          m_faTremorAYaw * 2.6f);
+  m_faTremorVPitch = clampf(m_faTremorVPitch * tremMod,
+                            -m_faTremorAPitch * 2.6f,
+                            m_faTremorAPitch * 2.6f);
+
+  ou(m_faPointNoiseX, m_faPointNoiseTauX, m_faPointNoiseSigmaX);
+  ou(m_faPointNoiseY, m_faPointNoiseTauY, m_faPointNoiseSigmaY);
+  ou(m_faPointNoiseZ, m_faPointNoiseTauZ, m_faPointNoiseSigmaZ);
+  m_faPointNoiseX = clampf(m_faPointNoiseX, -1.25f, 1.25f);
+  m_faPointNoiseY = clampf(m_faPointNoiseY, -1.25f, 1.25f);
+  m_faPointNoiseZ = clampf(m_faPointNoiseZ, -1.25f, 1.25f);
+
+  // While the local player is in the air, let the pitch aim ride slightly
+  // above/below the target instead of matching its arc exactly. This is a
+  // slow first-order settle, not a bounce: each jump gets a different small
+  // vertical bias, and it fades smoothly after landing.
+  if (settings.antiCheatMode && settings.humanize) {
+    if (!m_localOnGround) {
+      if (!m_faWasAirborne) {
+        m_faWasAirborne = true;
+        const float sign = randomFloat(0.0f, 1.0f) < 0.5f ? -1.0f : 1.0f;
+        m_faAirBiasTarget = sign * randomFloat(0.22f, 0.85f);
+      }
+      m_faAirBiasPitch +=
+          (m_faAirBiasTarget - m_faAirBiasPitch) *
+          (1.0f - std::exp(-h / std::max(0.05f, m_faAirBiasTau)));
+    } else {
+      m_faWasAirborne = false;
+      m_faAirBiasTarget = 0.0f;
+      m_faAirBiasPitch += (0.0f - m_faAirBiasPitch) *
+                          (1.0f - std::exp(-h / 0.17f));
+    }
+  } else {
+    m_faWasAirborne = false;
+    m_faAirBiasTarget = 0.0f;
+    m_faAirBiasPitch = 0.0f;
+  }
 
   offYaw = clampf(m_faBiasYaw + m_faWanderYaw + m_faPostureYaw +
                       m_faJitYaw + m_faSlipYaw,
                   -1.8f, 1.8f);
   offPitch = clampf(m_faBiasPitch + m_faWanderPitch + m_faPosturePitch +
-                        m_faJitPitch + m_faSlipPitch,
-                    -1.8f, 1.8f);
+                        m_faJitPitch + m_faSlipPitch + m_faAirBiasPitch,
+                    -2.4f, 2.4f);
 }
 
 void AimAssist::resetHumanProfile() {
@@ -6342,6 +6346,13 @@ void AimAssist::resetHumanProfile() {
   m_targetLockMs = 0;
   m_faTremorVYaw = 0.0f;
   m_faTremorVPitch = 0.0f;
+  m_faTremorModState = 0.0f;
+  m_faSpeedModState = 0.0f;
+  m_faAxisYawModState = 0.0f;
+  m_faAxisPitchModState = 0.0f;
+  m_faAirBiasPitch = 0.0f;
+  m_faAirBiasTarget = 0.0f;
+  m_faWasAirborne = false;
   m_faDipUntil = 0;
   // A new engagement must not inherit the previous target's angular velocity.
   m_catchupRate = 0.0f;

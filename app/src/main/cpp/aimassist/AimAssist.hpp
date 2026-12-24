@@ -748,6 +748,13 @@ private:
   float m_faPointRadiusX = 0.0f;
   float m_faPointRadiusZ = 0.0f;
   float m_faPointRadiusY = 0.0f;
+  // v25: non-periodic aim-point wander and hand layers (OU states) replace
+  // fixed-frequency sines, so long tracking has no stable spectral peaks.
+  float m_faPointNoiseX = 0.0f, m_faPointNoiseY = 0.0f, m_faPointNoiseZ = 0.0f;
+  float m_faPointNoiseTauX = 1.0f, m_faPointNoiseTauY = 1.2f,
+        m_faPointNoiseTauZ = 1.0f;
+  float m_faPointNoiseSigmaX = 0.40f, m_faPointNoiseSigmaY = 0.24f,
+        m_faPointNoiseSigmaZ = 0.40f;
 
   // Вертикальная скорость точки прицеливания: короткий упреждающий сдвиг,
   // чтобы EMA не отставала от прыжка/падения цели.
@@ -783,6 +790,7 @@ private:
 
   // Вертикальная скорость локального игрока для режима only crit.
   bool m_haveEyeSample = false;
+  bool m_localOnGround = true;
   float m_lastEyeY = 0.0f;
   int64_t m_lastEyeMs = 0;
   float m_vertVel = 0.0f;
@@ -1151,18 +1159,26 @@ private:
   // velocity profile + lateral arc), decaying approach arc, and a fast
   // correlated gain-noise term so acceleration is not a deterministic curve.
   float m_faSessionSec = 0.0f;
-  // v24: slow-modulated hand tremor as a velocity offset (deg/s) so the
-  // server-side 20 Hz rotation sequence is not a constant-speed track.
+  // v25: stochastic band-limited tremor and speed wander (OU processes).
+  // No fixed-frequency oscillator exists in the emitted rotation anymore.
   float m_faTremorVYaw = 0.0f, m_faTremorVPitch = 0.0f;
-  float m_faTremorAYaw = 4.5f, m_faTremorAPitch = 3.0f;
-  float m_faTremorF1 = 6.2f, m_faTremorF2 = 10.4f;
-  float m_faTremorP1 = 0.0f, m_faTremorP2 = 0.0f;
-  float m_faTremorModDepth = 0.35f;
-  float m_faTremorModW = 1.1f, m_faTremorModP = 0.0f;
-  // Per-engagement speed envelope so a saturated flick never repeats the
-  // same per-tick angle for several consecutive 20 Hz packets.
-  float m_faSpeedModAmp = 0.06f;
-  float m_faSpeedModW = 8.0f, m_faSpeedModP = 0.0f;
+  float m_faTremorAYaw = 3.4f, m_faTremorAPitch = 2.2f;
+  float m_faTremorTauYaw = 0.028f, m_faTremorTauPitch = 0.030f;
+  float m_faTremorModState = 0.0f;
+  float m_faTremorModTau = 0.60f, m_faTremorModSigma = 0.20f;
+  float m_faSpeedModState = 0.0f;
+  float m_faSpeedModTau = 0.40f, m_faSpeedModSigma = 0.03f;
+  // v25: axis gains are slow OU wander instead of the last pair of fixed
+  // low-frequency sines (period 18-52 s) that survived a whole session.
+  float m_faAxisYawModState = 0.0f, m_faAxisPitchModState = 0.0f;
+  // v25 vertical controller: slower, better-damped pitch loop and much less
+  // pitch feed-forward, especially while the local player is airborne.
+  float m_faPitchGainScale = 0.85f;
+  float m_faPitchSpeedScale = 0.78f;
+  float m_faPitchFFScale = 0.75f;
+  float m_faAirBiasPitch = 0.0f, m_faAirBiasTarget = 0.0f;
+  float m_faAirBiasTau = 0.16f;
+  bool m_faWasAirborne = false;
   // Rare brief tracking-authority dip (tens of ms), never during acquisition.
   int64_t m_faNextDipAt = 0, m_faDipUntil = 0;
   float m_faDipKeep = 0.55f;
