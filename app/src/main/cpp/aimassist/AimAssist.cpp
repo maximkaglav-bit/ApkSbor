@@ -3948,6 +3948,74 @@ bool AimAssist::readLocalSwing(bool &active, int32_t &ticks) const {
   return true;
 }
 
+AimAssist::ManualAttackHit AimAssist::alignManualAttackHitPoint(void *actor,
+                                                                Vec3 &out) {
+  if (!actor || !isEnabled()) return ManualAttackHit::Keep;
+  const Settings settings = getSettings();
+  if (!settings.antiCheatMode) return ManualAttackHit::Keep;
+
+  const int64_t now = nowMs();
+  const uint64_t authSeq =
+      m_authCommitSeq.load(std::memory_order_acquire);
+  const float sentYaw = m_kaSentYaw.load(std::memory_order_relaxed);
+  const float sentPitch = m_kaSentPitch.load(std::memory_order_relaxed);
+  const int64_t sentAt = m_kaSentAt.load(std::memory_order_relaxed);
+  if (authSeq == 0 || sentAt == 0 || now < sentAt || now - sentAt > 125 ||
+      m_authCommitSynthetic.load(std::memory_order_relaxed) ||
+      !std::isfinite(sentYaw) || !std::isfinite(sentPitch)) {
+    return ManualAttackHit::Keep;
+  }
+
+  void *player = m_bridge.getLocalPlayer();
+  if (!player) return ManualAttackHit::Keep;
+  Vec3 eye{};
+  Aabb box{};
+  if (!m_bridge.getEyePosition(player, eye) ||
+      !m_bridge.getActorBounds(actor, box)) {
+    return ManualAttackHit::Keep;
+  }
+
+  ViewAngles sentView{};
+  sentView.yaw = normalizeYaw(sentYaw);
+  sentView.pitch = clampf(sentPitch, -89.9f, 89.9f);
+  const Vec3 dir = directionFromAngles(sentView);
+  float tIn = 0.0f;
+  float tOut = 0.0f;
+  if (!rayBoxInterval(eye, dir, box, tIn, tOut)) {
+    return ManualAttackHit::Drop;
+  }
+  const float enter = std::max(tIn, 0.0f);
+  const float exit = std::min(tOut, kVanillaAttackReach - 0.006f);
+  if (enter < 0.02f || enter > kVanillaAttackReach - 0.012f ||
+      exit <= enter) {
+    return ManualAttackHit::Drop;
+  }
+  float t = std::min(enter + 0.010f, exit - 0.0005f);
+  if (t < enter) t = enter;
+  out = {eye.x + dir.x * t, eye.y + dir.y * t, eye.z + dir.z * t};
+  out.x = clampf(out.x, box.min.x + 1.0e-4f, box.max.x - 1.0e-4f);
+  out.y = clampf(out.y, box.min.y + 1.0e-4f, box.max.y - 1.0e-4f);
+  out.z = clampf(out.z, box.min.z + 1.0e-4f, box.max.z - 1.0e-4f);
+
+  static uint64_t s_manualHitLog = 0;
+  if ((++s_manualHitLog % 40) == 1) {
+    ViewAngles cur{};
+    float drift = 0.0f;
+    if (m_bridge.getViewAngles(player, cur)) {
+      const float dy = shortestDelta(sentYaw, cur.yaw);
+      const float dp = cur.pitch - sentPitch;
+      drift = std::sqrt(dy * dy + dp * dp);
+    }
+    aimbot::diagLog(kTag,
+                    "manual hit aligned actor=%p age=%lldms drift=%.2fdeg "
+                    "entry=%.3f t=%.3f",
+                    actor, static_cast<long long>(now - sentAt),
+                    static_cast<double>(drift), static_cast<double>(enter),
+                    static_cast<double>(t));
+  }
+  return ManualAttackHit::Replace;
+}
+
 void AimAssist::noteManualAttack(void *actor) {
   (void)actor;
   const int64_t now = nowMs();

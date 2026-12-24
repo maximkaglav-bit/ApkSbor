@@ -351,6 +351,12 @@ public:
   void setExternalAttack(bool enabled);
   // Настоящий удар игрока, замеченный хуком GameMode::attack (не наш вызов).
   void noteManualAttack(void *actor);
+  enum class ManualAttackHit { Keep, Replace, Drop };
+  // Manual attacks are built by the game from the live camera ray, while the
+  // server validates the transaction against the last PlayerAuthInput rotation.
+  // Put the hit point back on that committed ray (or drop the tap if it does
+  // not cross the target) so a manual hit cannot carry a stale rotation.
+  ManualAttackHit alignManualAttackHitPoint(void *actor, Vec3 &out);
   uint32_t consumeTapRequest();
   void notifyExternalTapResult(bool sent);
   bool isOnTarget() const;
