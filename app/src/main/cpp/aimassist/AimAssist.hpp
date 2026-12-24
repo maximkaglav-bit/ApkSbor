@@ -332,9 +332,6 @@ public:
   // PlayerAuthInput packet hook. Returns true when the Killaura script path
   // owns this packet (so the generic silent-aim path must not touch it).
   bool handleKillauraPacket(void *packet);
-  // Keeps the auxiliary rotation fields in PlayerAuthInput consistent with
-  // the rotation actually serialized by the game. Does not rewrite `rot`.
-  bool handleAimAssistPacket(void *packet);
   // Final rotation actually serialized in a successfully written
   // PlayerAuthInput. Synthetic is true when killaura/silent-aim rewrote it.
   void commitAuthRotation(float yaw, float pitch, bool synthetic);
@@ -1148,13 +1145,27 @@ private:
   int64_t m_faNextRestAt = 0, m_faRestUntil = 0;
   bool m_faResting = false;
   int64_t m_faNextBlinkAt = 0, m_faBlinkUntil = 0;
-  float m_faBlinkKeep = 0.15f;
   float m_faBlinkYaw = 0.0f, m_faBlinkPitch = 0.0f;
   float m_faBlinkWantYaw = 0.0f, m_faBlinkWantPitch = 0.0f;
   // v8 fast motor: per-engagement tempo, open-loop primary saccade (skewed
   // velocity profile + lateral arc), decaying approach arc, and a fast
   // correlated gain-noise term so acceleration is not a deterministic curve.
   float m_faSessionSec = 0.0f;
+  // v24: slow-modulated hand tremor as a velocity offset (deg/s) so the
+  // server-side 20 Hz rotation sequence is not a constant-speed track.
+  float m_faTremorVYaw = 0.0f, m_faTremorVPitch = 0.0f;
+  float m_faTremorAYaw = 4.5f, m_faTremorAPitch = 3.0f;
+  float m_faTremorF1 = 6.2f, m_faTremorF2 = 10.4f;
+  float m_faTremorP1 = 0.0f, m_faTremorP2 = 0.0f;
+  float m_faTremorModDepth = 0.35f;
+  float m_faTremorModW = 1.1f, m_faTremorModP = 0.0f;
+  // Per-engagement speed envelope so a saturated flick never repeats the
+  // same per-tick angle for several consecutive 20 Hz packets.
+  float m_faSpeedModAmp = 0.06f;
+  float m_faSpeedModW = 8.0f, m_faSpeedModP = 0.0f;
+  // Rare brief tracking-authority dip (tens of ms), never during acquisition.
+  int64_t m_faNextDipAt = 0, m_faDipUntil = 0;
+  float m_faDipKeep = 0.55f;
   float m_faEngTempo = 1.0f;
   float m_faFrameCapRate = 470.0f;
   float m_faFrameCapBonus = 4.0f;
@@ -1224,18 +1235,6 @@ private:
   float m_faFrameCapMin = 4.2f;
   float m_faFrameCapMax = 16.5f;
   float m_faReactScale = 1.0f;
-  // Last touch look delta from PojavControls and the measured real camera
-  // step. Kept only for diagnostics and humanization context: the autonomous
-  // controller must keep working when the screen is not touched.
-  std::atomic<int64_t> m_lastLookInputMs{0};
-  bool m_prevFrameViewValid = false;
-  float m_prevFrameYaw = 0.0f;
-  float m_prevFramePitch = 0.0f;
-  float m_lastAssistStepYaw = 0.0f;
-  float m_lastAssistStepPitch = 0.0f;
-  float m_userStepYaw = 0.0f;
-  float m_userStepPitch = 0.0f;
-  float m_userLookSpeed = 0.0f;
   uint64_t m_faAuthSeqSeen = 0;
   float m_faLastEmitYaw = 0.0f, m_faLastEmitPitch = 0.0f;
   int64_t m_faLastEmitAt = 0;
