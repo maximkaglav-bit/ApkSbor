@@ -755,6 +755,16 @@ private:
         m_faPointNoiseTauZ = 1.0f;
   float m_faPointNoiseSigmaX = 0.40f, m_faPointNoiseSigmaY = 0.24f,
         m_faPointNoiseSigmaZ = 0.40f;
+  // v26: while one target is held continuously, the point centre, chest
+  // zone, radii and OU parameters are redrawn at random intervals and glide
+  // to the new target. No fixed timer and no frozen per-engagement point.
+  int64_t m_faNextPointShiftAt = 0;
+  float m_faPointShiftTau = 0.70f;
+  float m_faPointZoneFracTarget = 0.68f;
+  float m_faPointBodyXTarget = 0.0f, m_faPointBodyYTarget = 0.0f,
+        m_faPointBodyZTarget = 0.0f;
+  float m_faPointRadiusXTarget = 0.0f, m_faPointRadiusYTarget = 0.0f,
+        m_faPointRadiusZTarget = 0.0f;
 
   // Вертикальная скорость точки прицеливания: короткий упреждающий сдвиг,
   // чтобы EMA не отставала от прыжка/падения цели.

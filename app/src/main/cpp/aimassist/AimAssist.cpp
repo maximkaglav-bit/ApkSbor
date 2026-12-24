@@ -1005,6 +1005,15 @@ void AimAssist::updateVisual(float dt) {
         0.112f * std::exp(0.30f * gaussRandom()) * bodyTravel, 0.042f, 0.165f);
     m_faPointRadiusY = clampf(
         0.010f * std::exp(0.30f * gaussRandom()) * bodyTravel, 0.004f, 0.016f);
+    m_faPointZoneFracTarget = m_zoneFrac;
+    m_faPointBodyXTarget = m_bodyOffX;
+    m_faPointBodyYTarget = m_bodyOffY;
+    m_faPointBodyZTarget = m_bodyOffZ;
+    m_faPointRadiusXTarget = m_faPointRadiusX;
+    m_faPointRadiusYTarget = m_faPointRadiusY;
+    m_faPointRadiusZTarget = m_faPointRadiusZ;
+    m_faPointShiftTau = randomFloat(0.45f, 1.00f);
+    m_faNextPointShiftAt = m_faPointOriginMs + randomInt(2400, 6800);
     // New engagement: start the deadzone unlatch so the first correction is
     // not swallowed by the previous target's latch.
     m_deadzoneHit = false;
@@ -5853,6 +5862,12 @@ void AimAssist::resetSessionProfile() {
   m_bodyOffActor = nullptr;
   m_bodyOffX = m_bodyOffY = m_bodyOffZ = 0.0f;
   m_faPointOriginMs = 0;
+  m_faNextPointShiftAt = 0;
+  m_faPointShiftTau = 0.70f;
+  m_faPointZoneFracTarget = 0.68f;
+  m_faPointBodyXTarget = m_faPointBodyYTarget = m_faPointBodyZTarget = 0.0f;
+  m_faPointRadiusXTarget = m_faPointRadiusYTarget =
+      m_faPointRadiusZTarget = 0.0f;
   for (float &v : m_faPointWX) v = 0.0f;
   for (float &v : m_faPointWZ) v = 0.0f;
   for (float &v : m_faPointPX) v = 0.0f;
@@ -6297,6 +6312,58 @@ void AimAssist::updateFastAimHand(const Settings &settings, float dt,
   m_faPointNoiseY = clampf(m_faPointNoiseY, -1.25f, 1.25f);
   m_faPointNoiseZ = clampf(m_faPointNoiseZ, -1.25f, 1.25f);
 
+  // v26: continuous in-engagement placement evolution. A target held for a
+  // long time used to keep one chest fraction, one body offset and one radius
+  // until it was lost, so a long track sampled the same small region. Every
+  // random interval all of them are redrawn and glide there over 0.45-1.0 s;
+  // the OU parameters are redrawn too, so the next few seconds have a
+  // different texture. Intervals are heavy-tailed, not a fixed timer.
+  if (m_zoneActor != nullptr && m_faPointOriginMs != 0) {
+    if (m_faNextPointShiftAt == 0) {
+      m_faNextPointShiftAt = now + randomInt(2400, 6800);
+    } else if (now >= m_faNextPointShiftAt) {
+      const float travel = clampf(m_sessPointTravelScale, 0.78f, 1.28f);
+      m_faPointZoneFracTarget = clampf(
+          0.68f * std::exp(0.05f * gaussRandom()), 0.62f, 0.74f);
+      auto drawTarget = [&](float cap) -> float {
+        const float sign = randomFloat(0.0f, 1.0f) < 0.5f ? -1.0f : 1.0f;
+        const float mag =
+            std::min(1.0f, std::fabs(gaussRandom()) * 0.42f) * cap * travel;
+        return sign * mag;
+      };
+      m_faPointBodyXTarget = clampf(drawTarget(0.085f), -0.10f, 0.10f);
+      m_faPointBodyYTarget = clampf(drawTarget(0.020f), -0.024f, 0.024f);
+      m_faPointBodyZTarget = clampf(drawTarget(0.085f), -0.10f, 0.10f);
+      m_faPointRadiusXTarget = clampf(
+          0.112f * std::exp(0.30f * gaussRandom()) * travel, 0.042f, 0.165f);
+      m_faPointRadiusZTarget = clampf(
+          0.112f * std::exp(0.30f * gaussRandom()) * travel, 0.042f, 0.165f);
+      m_faPointRadiusYTarget = clampf(
+          0.010f * std::exp(0.30f * gaussRandom()) * travel, 0.004f, 0.016f);
+      m_faPointNoiseTauX = randomFloat(0.55f, 1.80f);
+      m_faPointNoiseTauY = randomFloat(0.90f, 2.40f);
+      m_faPointNoiseTauZ = randomFloat(0.55f, 1.80f);
+      m_faPointNoiseSigmaX = randomFloat(0.28f, 0.50f);
+      m_faPointNoiseSigmaY = randomFloat(0.14f, 0.30f);
+      m_faPointNoiseSigmaZ = randomFloat(0.28f, 0.50f);
+      m_faPointShiftTau = randomFloat(0.45f, 1.00f);
+      const float u = std::max(1.0e-4f, randomFloat(0.0f, 1.0f));
+      m_faNextPointShiftAt =
+          now + static_cast<int64_t>(
+                    clampf(2400.0f + (-std::log(u)) * 4800.0f, 2400.0f,
+                           18000.0f));
+    }
+    const float pa =
+        1.0f - std::exp(-h / std::max(0.10f, m_faPointShiftTau));
+    m_zoneFrac += (m_faPointZoneFracTarget - m_zoneFrac) * pa;
+    m_bodyOffX += (m_faPointBodyXTarget - m_bodyOffX) * pa;
+    m_bodyOffY += (m_faPointBodyYTarget - m_bodyOffY) * pa;
+    m_bodyOffZ += (m_faPointBodyZTarget - m_bodyOffZ) * pa;
+    m_faPointRadiusX += (m_faPointRadiusXTarget - m_faPointRadiusX) * pa;
+    m_faPointRadiusY += (m_faPointRadiusYTarget - m_faPointRadiusY) * pa;
+    m_faPointRadiusZ += (m_faPointRadiusZTarget - m_faPointRadiusZ) * pa;
+  }
+
   // While the local player is in the air, let the pitch aim ride slightly
   // above/below the target instead of matching its arc exactly. This is a
   // slow first-order settle, not a bounce: each jump gets a different small
@@ -6647,6 +6714,12 @@ void AimAssist::clearTarget() {
   m_bodyOffActor = nullptr;
   m_bodyOffX = m_bodyOffY = m_bodyOffZ = 0.0f;
   m_faPointOriginMs = 0;
+  m_faNextPointShiftAt = 0;
+  m_faPointShiftTau = 0.70f;
+  m_faPointZoneFracTarget = 0.68f;
+  m_faPointBodyXTarget = m_faPointBodyYTarget = m_faPointBodyZTarget = 0.0f;
+  m_faPointRadiusXTarget = m_faPointRadiusYTarget =
+      m_faPointRadiusZTarget = 0.0f;
   for (float &v : m_faPointWX) v = 0.0f;
   for (float &v : m_faPointWZ) v = 0.0f;
   for (float &v : m_faPointPX) v = 0.0f;
