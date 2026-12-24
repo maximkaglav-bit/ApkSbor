@@ -684,6 +684,10 @@ private:
   int64_t m_lastModuleAttackMs = 0;
   int64_t m_manualAttackMs = 0;
   int64_t m_manualHoldUntilMs = 0;
+  // Last time the user or a module landed an attack. A wide attention cone
+  // is only active while actually fighting; outside combat the assist uses a
+  // narrow peripheral cone so it never turns the camera to an idle player.
+  int64_t m_lastCombatMs = 0;
   // Per-attack micro-delay after the auth-input commit so hits do not always
   // land on the first frame following a packet.
 
@@ -1127,6 +1131,7 @@ private:
         m_faJitSigma = 0.025f;
   float m_faSlipYaw = 0.0f, m_faSlipPitch = 0.0f;
   float m_faSlipWantYaw = 0.0f, m_faSlipWantPitch = 0.0f;
+  int64_t m_faSlipStartAt = 0;
   int64_t m_faSlipWantUntil = 0;
   int64_t m_faNextSlipAt = 0;
   float m_faOverYaw = 0.0f, m_faOverPitch = 0.0f;
@@ -1214,7 +1219,7 @@ private:
   float m_faAxisPitchModP = 0.0f;
   float m_faFrameCapMin = 4.2f;
   float m_faFrameCapMax = 16.5f;
-  float m_faReactScale = 0.64f;
+  float m_faReactScale = 1.0f;
   uint64_t m_faAuthSeqSeen = 0;
   float m_faLastEmitYaw = 0.0f, m_faLastEmitPitch = 0.0f;
   int64_t m_faLastEmitAt = 0;
