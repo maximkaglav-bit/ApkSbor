@@ -725,17 +725,25 @@ private:
   // gliding slowly inside the hitbox instead of pinning its geometric centre.
   void *m_bodyOffActor = nullptr;
   float m_bodyOffX = 0.0f, m_bodyOffY = 0.0f, m_bodyOffZ = 0.0f;
-  // v18: slow per-engagement aim-point orbit inside the hitbox. This moves
-  // the actual aim point (not the camera noise) so the crosshair does not sit
-  // on one frozen body-column point for the whole fight.
   int64_t m_faPointOriginMs = 0;
-  float m_faPointRotPhase = 0.0f;
-  float m_faPointRotSpeed = 0.35f;
-  float m_faPointBobPhase = 0.0f;
-  float m_faPointBobSpeed = 0.70f;
-  float m_faPointBobAmp = 0.016f;
-  float m_faOrbitRadiusX = 0.080f;
-  float m_faOrbitRadiusZ = 0.080f;
+  float m_faPointWX[4]{};
+  float m_faPointWZ[4]{};
+  float m_faPointPX[4]{};
+  float m_faPointPZ[4]{};
+  float m_faPointAX[4]{};
+  float m_faPointAZ[4]{};
+  float m_faPointWY[2]{};
+  float m_faPointPY[2]{};
+  float m_faPointAY[2]{};
+  float m_faPointWarpBetaX = 0.0f;
+  float m_faPointWarpWX = 0.0f;
+  float m_faPointWarpPX = 0.0f;
+  float m_faPointWarpBetaZ = 0.0f;
+  float m_faPointWarpWZ = 0.0f;
+  float m_faPointWarpPZ = 0.0f;
+  float m_faPointRadiusX = 0.0f;
+  float m_faPointRadiusZ = 0.0f;
+  float m_faPointRadiusY = 0.0f;
 
   // Вертикальная скорость точки прицеливания: короткий упреждающий сдвиг,
   // чтобы EMA не отставала от прыжка/падения цели.
@@ -1191,10 +1199,19 @@ private:
   float m_faRestFF = 0.985f;
   float m_faRestBlend = 1.8f;
   float m_faEngTickScale = 0.96f;
-  float m_faPacketCapMul = 0.9575f;
-  float m_faPacketSpeedMul = 0.9475f;
+  float m_faPacketCapMul = 0.9675f;
+  float m_faPacketSpeedMul = 0.9675f;
+  float m_faPacketSpeedTarget = 0.9675f;
+  float m_faPacketSmoothTau = 0.24f;
+  float m_faPacketPeriod = 0.05f;
   float m_faAxisYaw = 1.0f;
   float m_faAxisPitch = 1.0f;
+  float m_faAxisYawModAmp = 0.0f;
+  float m_faAxisYawModW = 0.0f;
+  float m_faAxisYawModP = 0.0f;
+  float m_faAxisPitchModAmp = 0.0f;
+  float m_faAxisPitchModW = 0.0f;
+  float m_faAxisPitchModP = 0.0f;
   float m_faFrameCapMin = 4.2f;
   float m_faFrameCapMax = 16.5f;
   float m_faReactScale = 0.64f;
