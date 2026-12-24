@@ -725,6 +725,17 @@ private:
   // gliding slowly inside the hitbox instead of pinning its geometric centre.
   void *m_bodyOffActor = nullptr;
   float m_bodyOffX = 0.0f, m_bodyOffY = 0.0f, m_bodyOffZ = 0.0f;
+  // v18: slow per-engagement aim-point orbit inside the hitbox. This moves
+  // the actual aim point (not the camera noise) so the crosshair does not sit
+  // on one frozen body-column point for the whole fight.
+  int64_t m_faPointOriginMs = 0;
+  float m_faPointRotPhase = 0.0f;
+  float m_faPointRotSpeed = 0.35f;
+  float m_faPointBobPhase = 0.0f;
+  float m_faPointBobSpeed = 0.70f;
+  float m_faPointBobAmp = 0.016f;
+  float m_faOrbitRadiusX = 0.080f;
+  float m_faOrbitRadiusZ = 0.080f;
 
   // Вертикальная скорость точки прицеливания: короткий упреждающий сдвиг,
   // чтобы EMA не отставала от прыжка/падения цели.
@@ -1162,28 +1173,32 @@ private:
   // velocity-response time constant.
   float m_faVelYaw = 0.0f, m_faVelPitch = 0.0f;
   float m_faAccYaw = 0.0f, m_faAccPitch = 0.0f;
-  float m_faOmega = 38.0f;
-  float m_faZeta = 0.40f;
-  float m_faAccelCap = 11000.0f;
-  float m_faJerkCap = 300000.0f;
-  float m_faAccTau = 0.028f;
-  float m_faCoreTau = 0.062f;
-  float m_faSpeedCeiling = 640.0f;
-  float m_faSpeedFloor = 100.0f;
-  float m_faRestErr = 0.022f;
-  float m_faStabRate = 20.0f;
-  float m_faStabGate = 0.72f;
-  float m_faCurvMax = 0.140f;
-  float m_faVelDeadLo = 1.0f;
-  float m_faTickSafety = 0.84f;
-  float m_faBrakeScale = 0.64f;
-  float m_faRestFF = 0.95f;
-  float m_faRestBlend = 2.2f;
-  float m_faEngTickScale = 0.92f;
+  float m_faOmega = 46.0f;
+  float m_faZeta = 0.45f;
+  float m_faAccelCap = 16000.0f;
+  float m_faJerkCap = 400000.0f;
+  float m_faAccTau = 0.024f;
+  float m_faCoreTau = 0.055f;
+  float m_faSpeedCeiling = 820.0f;
+  float m_faSpeedFloor = 140.0f;
+  float m_faRestErr = 0.017f;
+  float m_faStabRate = 22.0f;
+  float m_faStabGate = 0.65f;
+  float m_faCurvMax = 0.180f;
+  float m_faVelDeadLo = 0.75f;
+  float m_faTickSafety = 0.9475f;
+  float m_faBrakeScale = 0.78f;
+  float m_faRestFF = 0.985f;
+  float m_faRestBlend = 1.8f;
+  float m_faEngTickScale = 0.96f;
+  float m_faPacketCapMul = 0.9575f;
+  float m_faPacketSpeedMul = 0.9475f;
   float m_faAxisYaw = 1.0f;
   float m_faAxisPitch = 1.0f;
-  float m_faFrameCapMin = 3.4f;
-  float m_faFrameCapMax = 12.4f;
+  float m_faFrameCapMin = 4.2f;
+  float m_faFrameCapMax = 16.5f;
+  float m_faReactScale = 0.64f;
+  uint64_t m_faAuthSeqSeen = 0;
   float m_faLastEmitYaw = 0.0f, m_faLastEmitPitch = 0.0f;
   int64_t m_faLastEmitAt = 0;
   int64_t m_faNextDriftAt = 0;
