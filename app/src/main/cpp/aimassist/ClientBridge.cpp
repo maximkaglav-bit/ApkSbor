@@ -224,55 +224,43 @@ void *playerAuthInputWriteDetour(void *packet, void *a1, void *a2, void *a3) {
       float yawDelta = std::fmod(realYaw - yaw + 180.0f, 360.0f);
       if (yawDelta < 0.0f) yawDelta += 360.0f;
       yawDelta -= 180.0f;
+      rot[0] = pitch;
+      rot[1] = yaw;
+      // The vanilla move vectors were built for the camera yaw. Only correct
+      // real rotation changes; touching them for sub-degree noise caused
+      // movement drift and server-side desync.
+      if (std::fabs(yawDelta) > 2.0f) {
+        constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+        const float d = yawDelta * kDegToRad;
+        const float c = std::cos(d);
+        const float sn = std::sin(d);
+        const uintptr_t moveOffsets[] = {
+            offsets::kPlayerAuthInputMove,
+            offsets::kPlayerAuthInputRawMoveVector,
+            offsets::kPlayerAuthInputAnalogMoveVector};
+        for (uintptr_t off : moveOffsets) {
+          auto *v =
+              reinterpret_cast<float *>(static_cast<char *>(packet) + off);
+          const float x = v[0];
+          const float z = v[1];
+          v[0] = x * c - z * sn;
+          v[1] = x * sn + z * c;
+        }
+      }
+      *head = yaw;
+      // The 1.26.x client also serialises the interaction rotation and a
+      // camera look vector. Keep both aligned with the silent-aim rotation so
+      // block/entity interactions and server-side camera checks agree with the
+      // attack direction.
+      interact[0] = pitch;
+      interact[1] = yaw;
       constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
       const float yawRad = yaw * kDegToRad;
       const float pitchRad = pitch * kDegToRad;
       const float cosPitch = std::cos(pitchRad);
-      const float wantCamX = -std::sin(yawRad) * cosPitch;
-      const float wantCamY = -std::sin(pitchRad);
-      const float wantCamZ = std::cos(yawRad) * cosPitch;
-      const bool same =
-          std::fabs(yawDelta) <= 1.0e-4f &&
-          std::fabs(rot[0] - pitch) <= 1.0e-4f &&
-          std::fabs(*head - yaw) <= 1.0e-4f &&
-          std::fabs(interact[0] - pitch) <= 1.0e-4f &&
-          std::fabs(interact[1] - yaw) <= 1.0e-4f &&
-          std::fabs(camera[0] - wantCamX) <= 1.0e-4f &&
-          std::fabs(camera[1] - wantCamY) <= 1.0e-4f &&
-          std::fabs(camera[2] - wantCamZ) <= 1.0e-4f;
-      if (!same) {
-        rot[0] = pitch;
-        rot[1] = yaw;
-        // The vanilla move vectors were built for the camera yaw. When silent
-        // aim changes the sent rotation, rotate the horizontal move vectors by
-        // the same delta so movement still matches the reported look direction.
-        if (std::fabs(yawDelta) > 1.0e-4f) {
-          const float d = yawDelta * kDegToRad;
-          const float c = std::cos(d);
-          const float sn = std::sin(d);
-          const uintptr_t moveOffsets[] = {
-              offsets::kPlayerAuthInputMove,
-              offsets::kPlayerAuthInputRawMoveVector,
-              offsets::kPlayerAuthInputAnalogMoveVector};
-          for (uintptr_t off : moveOffsets) {
-            auto *v =
-                reinterpret_cast<float *>(static_cast<char *>(packet) + off);
-            const float x = v[0];
-            const float z = v[1];
-            v[0] = x * c - z * sn;
-            v[1] = x * sn + z * c;
-          }
-        }
-        *head = yaw;
-        // The 1.26.x client also serialises the interaction rotation and a
-        // camera look vector. Keep both aligned with the silent-aim rotation
-        // so block/entity interactions and camera checks agree with the view.
-        interact[0] = pitch;
-        interact[1] = yaw;
-        camera[0] = wantCamX;
-        camera[1] = wantCamY;
-        camera[2] = wantCamZ;
-      }
+      camera[0] = -std::sin(yawRad) * cosPitch;
+      camera[1] = -std::sin(pitchRad);
+      camera[2] = std::cos(yawRad) * cosPitch;
       g_silentAimWriteMs.store(steadyMsNow(), std::memory_order_relaxed);
       silentWrote = true;
     }
