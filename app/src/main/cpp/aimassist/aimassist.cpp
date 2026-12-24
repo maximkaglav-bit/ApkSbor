@@ -418,8 +418,9 @@ Java_org_levimc_launcher_core_mods_inbuilt_nativemod_AimAssistMod_nativeSetTouch
 
 extern "C" JNIEXPORT void JNICALL
 Java_org_levimc_launcher_core_mods_inbuilt_nativemod_AimAssistMod_nativeNotifyCameraLook(
-    JNIEnv *, jclass) {
-  aimbot::AimAssist::instance().notifyCameraLook();
+    JNIEnv *, jclass, jfloat deltaX, jfloat deltaY) {
+  aimbot::AimAssist::instance().notifyCameraLook(
+      static_cast<float>(deltaX), static_cast<float>(deltaY));
 }
 
 extern "C" JNIEXPORT void JNICALL

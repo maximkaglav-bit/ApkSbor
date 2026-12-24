@@ -897,7 +897,7 @@ class MinecraftActivity : MainActivity(), PojavControlsHost {
 
     override fun pojavSendLookDelta(deltaX: Float, deltaY: Float) {
         PojavControlsMod.nativeSendLookDelta(deltaX, deltaY)
-        AimAssistMod.notifyCameraLook()
+        AimAssistMod.notifyCameraLook(deltaX, deltaY)
     }
 
     override fun pojavSendPointer(x: Float, y: Float) {

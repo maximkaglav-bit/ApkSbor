@@ -729,13 +729,34 @@ void AimAssist::notifyExternalTapResult(bool sent) {
 }
 
 void AimAssist::setTouchActive(bool) {
-  // Ручной look больше не ставит наведение на паузу. View всё равно
-  // перечитывается каждый кадр, поэтому цель не теряется.
+  // v22: assist не зависит от простого касания без движения. Источник истины
+  // для touch-наведения — поток look-дельт из PojavControls.
 }
 
-void AimAssist::notifyCameraLook() {
-  // Наведение не должно замолкать, пока игрок двигает камеру.
-  // Фактический view читается в updateVisual каждый кадр.
+void AimAssist::notifyCameraLook(float deltaX, float deltaY) {
+  const float mag = std::sqrt(deltaX * deltaX + deltaY * deltaY);
+  if (!std::isfinite(mag) || mag <= 0.0005f) {
+    return;
+  }
+  m_lastLookInputMs.store(monotonicMs(), std::memory_order_release);
+}
+
+bool AimAssist::touchDragActive(int64_t now, float errMag,
+                                float coneDeg) const {
+  if (!std::isfinite(errMag) || errMag > coneDeg) {
+    return false;
+  }
+  const int64_t lastLook =
+      m_lastLookInputMs.load(std::memory_order_acquire);
+  if (lastLook == 0 || now < lastLook || now - lastLook > 240) {
+    return false;
+  }
+  return m_userLookSpeed >= 4.0f;
+}
+
+float AimAssist::touchAssistMaxSpeed(float strengthScale) const {
+  const float user = clampf(m_userLookSpeed, 0.0f, 1200.0f);
+  return clampf((user * 0.70f + 12.0f) * strengthScale, 8.0f, 140.0f);
 }
 
 void AimAssist::setActivationHeld(bool held) {
@@ -807,6 +828,14 @@ void AimAssist::updateVisual(float dt) {
     m_triggerSinceActor = nullptr;
     m_triggerSinceMs = 0;
     m_lastCombatMs = 0;
+    m_prevFrameViewValid = false;
+    m_prevFrameYaw = 0.0f;
+    m_prevFramePitch = 0.0f;
+    m_lastAssistStepYaw = 0.0f;
+    m_lastAssistStepPitch = 0.0f;
+    m_userLookSpeed = 0.0f;
+    m_faTouchPulse = false;
+    m_faTouchPulseUntil = 0;
   }
   if (!player) {
     clearTarget();
@@ -834,6 +863,31 @@ void AimAssist::updateVisual(float dt) {
     }
     return;
   }
+
+  // v22: isolate the camera rotation produced by the player's own finger
+  // between two rendered frames. The previous frame's assist step is known,
+  // so userDelta = currentView - (previousView + assistStep).
+  float userStepYaw = 0.0f;
+  float userStepPitch = 0.0f;
+  if (m_prevFrameViewValid) {
+    const float expectedPrevYaw =
+        normalizeYaw(m_prevFrameYaw + m_lastAssistStepYaw);
+    const float expectedPrevPitch =
+        clampf(m_prevFramePitch + m_lastAssistStepPitch, -89.9f, 89.9f);
+    userStepYaw = shortestDelta(expectedPrevYaw, current.yaw);
+    userStepPitch = current.pitch - expectedPrevPitch;
+  }
+  const float userDt = clampf(dt, 0.001f, 0.05f);
+  m_userStepYaw = userStepYaw;
+  m_userStepPitch = userStepPitch;
+  m_userLookSpeed =
+      std::sqrt(userStepYaw * userStepYaw + userStepPitch * userStepPitch) /
+      userDt;
+  m_prevFrameYaw = current.yaw;
+  m_prevFramePitch = current.pitch;
+  m_prevFrameViewValid = true;
+  m_lastAssistStepYaw = 0.0f;
+  m_lastAssistStepPitch = 0.0f;
 
   Vec3 eyeNow{};
   const bool haveEye = m_bridge.getEyePosition(player, eyeNow);
@@ -1444,6 +1498,8 @@ void AimAssist::updateVisual(float dt) {
     // Только applyTurnDelta. Никаких записей rotation-компонента в кадре:
     // именно они давали feedback-петлю и дрожание камеры.
     m_bridge.applyTurnDelta(player, -stepPitch, stepYaw);
+    m_lastAssistStepYaw = stepYaw;
+    m_lastAssistStepPitch = stepPitch;
   }
   m_lastStepYaw = stepYaw;
   m_lastStepPitch = stepPitch;
@@ -5283,160 +5339,185 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
     float stepYaw = 0.0f;
     float stepPitch = 0.0f;
     bool residualOverride = false;
-    if (settings.legit) {
+    if (ac) {
       if (ac) {
-        // v12 desired-velocity servo: same unconditionally stable structure as
-        // v11 (no PD overshoot mode), now with higher gain/feed-forward, a
-        // tighter resting band, no explicit lag and curvature only while
-        // closing a real error. Frame-level noise layers are gone, so the
-        // crosshair does not chase a fake moving point and rock in place.
-        const float tempo = clampf(m_faEngTempo, 0.80f, 1.25f);
-        const float gain = clampf(m_faOmega * tempo, 12.0f, 38.0f);
-        const float accCap = clampf(
-            m_faAccelCap * clampf(m_faGainMod, 0.90f, 1.10f) * tempo,
-            5600.0f, 11000.0f);
-        // The braking curve is a deceleration envelope for the closing
-        // velocity, not the actual acceleration servo. Its fraction is drawn
-        // per engagement so no fixed braking constant repeats.
-        const float brakeAcc = clampf(
-            accCap * clampf(m_faZeta, 0.36f, 0.56f) *
-                clampf(m_faBrakeScale, 0.60f, 0.88f),
-            1400.0f, 4800.0f);
-        const float accTau = clampf(m_faAccTau, 0.022f, 0.055f);
-
-        float dist = errMag;
-        float dirYaw = 0.0f;
-        float dirPitch = 0.0f;
-        if (dist > 1e-6f) {
-          dirYaw = errYaw / dist;
-          dirPitch = errPitch / dist;
+        // v22 touch-driven assist: low-authority pulsed correction added only
+        // while the player is dragging the screen. The finger is the primary
+        // aim motor; this controller never acquires or tracks the target from
+        // a stationary camera.
+        const float restErr = clampf(m_faRestErr, 0.70f, 2.20f);
+        const bool dragging =
+            touchDragActive(corrNow, errMag, m_faTouchCone);
+        if (!dragging) {
+          m_faVelYaw = m_faVelPitch = 0.0f;
+          m_faAccYaw = m_faAccPitch = 0.0f;
+          m_faCoreVelYaw = m_faCoreVelPitch = 0.0f;
+          m_faTouchPulse = false;
+          m_faTouchPulseUntil = 0;
+          m_faNextCorrAt =
+              corrNow + static_cast<int64_t>(randomInt(70, 190));
+        } else {
+          if (m_faTouchPulse) {
+            if (corrNow >= m_faTouchPulseUntil ||
+                errMag <= restErr * 0.92f) {
+              m_faTouchPulse = false;
+              m_faTouchPulseUntil = 0;
+              int gap = randomInt(65, 190);
+              if (randomFloat(0.0f, 1.0f) < 0.22f) {
+                gap += randomInt(60, 180);
+              }
+              m_faNextCorrAt = corrNow + gap;
+            }
+          } else if (corrNow >= m_faNextCorrAt && errMag > restErr) {
+            m_faTouchPulse = true;
+            m_faTouchPulseUntil =
+                corrNow + static_cast<int64_t>(randomInt(100, 240));
+            m_faTouchPulseGain =
+                clampf(std::exp(0.22f * gaussRandom()), 0.68f, 1.40f);
+          }
         }
+        if (!dragging) {
+          m_smoothStep = 0.0f;
+          m_lastDelta = errMag;
+          m_lastFactor = 0.0f;
+          m_lastDt = fastDt;
+          m_deadzoneHit = false;
+          residualOverride = false;
+        } else {
+          const float tempo = clampf(m_faEngTempo, 0.80f, 1.25f);
+          const float gain = clampf(m_faOmega * tempo, 2.6f, 7.5f);
+          const float accCap = clampf(
+              m_faAccelCap * clampf(m_faGainMod, 0.90f, 1.10f) * tempo,
+              900.0f, 3500.0f);
+          const float brakeAcc = clampf(
+              accCap * clampf(m_faZeta, 0.44f, 0.72f) *
+                  clampf(m_faBrakeScale, 0.60f, 0.88f),
+              450.0f, 1800.0f);
+          const float accTau = clampf(m_faAccTau, 0.045f, 0.110f);
 
-        // Smooth rest boundary: no hard zero, and no stick-slip from keeping a
-        // partial feed-forward while the error term is cut off. The correction
-        // fades in with a smoothstep band; inside the resting band the camera
-        // follows the target velocity at 100% so a moving target does not
-        // repeatedly cross the boundary and create a visible micro-oscillation.
-        const float restErr = clampf(m_faRestErr, 0.008f, 0.030f);
-        const float restBlendW =
-            restErr * clampf(m_faRestBlend, 1.15f, 3.0f);
-        const float restT =
-            clampf((dist - restErr) / std::max(1.0e-5f, restBlendW), 0.0f,
-                   1.0f);
-        const float restBlend = restT * restT * (3.0f - 2.0f * restT);
-        const float effDist =
-            dist > restErr ? (dist - restErr) * restBlend : 0.0f;
-        const float relMag =
-            effDist > 1.0e-6f
-                ? std::min(effDist * gain,
-                           std::sqrt(2.0f * brakeAcc * effDist))
-                : 0.0f;
+          float dist = errMag;
+          float dirYaw = 0.0f;
+          float dirPitch = 0.0f;
+          if (dist > 1e-6f) {
+            dirYaw = errYaw / dist;
+            dirPitch = errPitch / dist;
+          }
 
-        // Smooth path curvature only while closing a real error (acquisition
-        // or catch-up). At steady tracking it fades to zero, so the slow OU
-        // curvature cannot rock the crosshair left and right on the target.
-        const float curveSpan = clampf(m_faCurveSpan, 4.5f, 15.0f);
-        const float cg = clampf(effDist / curveSpan, 0.0f, 1.0f);
-        const float curveGate = cg * cg * (3.0f - 2.0f * cg);
-        const float approach = 1.0f - cg;
-        const float arcShape =
-            clampf(m_faArcShape, 0.50f, 1.40f) *
-            (0.72f + 0.28f *
-                         std::sin(m_faArcPhase * approach + m_faArcPhase * 0.5f));
-        const float curv =
-            clampf(m_faPursuitArc * arcShape, -m_faCurvMax, m_faCurvMax) *
-            curveGate;
-        const float ca = std::cos(curv);
-        const float sa = std::sin(curv);
-        const float relYaw = dirYaw * ca - dirPitch * sa;
-        const float relPitch = dirYaw * sa + dirPitch * ca;
+          // Wide, visible resting band. Inside it the assist contributes no
+          // position correction, so the crosshair naturally sits off-centre
+          // and the player's next drag has to correct it.
+          const float restBlendW =
+              restErr * clampf(m_faRestBlend, 0.45f, 1.05f);
+          const float restT =
+              clampf((dist - restErr) / std::max(1.0e-5f, restBlendW), 0.0f,
+                     1.0f);
+          const float restBlend = restT * restT * (3.0f - 2.0f * restT);
+          const float effDist =
+              dist > restErr ? (dist - restErr) * restBlend : 0.0f;
+          const float relMag =
+              effDist > 1.0e-6f
+                  ? std::min(effDist * gain,
+                             std::sqrt(2.0f * brakeAcc * effDist))
+                  : 0.0f;
 
-        const float ffBase =
-            clampf(m_faPursuitGain, 0.62f, 0.90f) *
-            clampf(m_faGainMod, 0.90f, 1.10f);
-        const float ffRest =
-            std::max(ffBase, clampf(m_faRestFF, 0.88f, 0.98f));
-        const float ffGain =
-            ffBase + (ffRest - ffBase) * (1.0f - restBlend);
-        float vDesYaw = m_faCoreVelYaw * ffGain + relYaw * relMag;
-        float vDesPitch = m_faCoreVelPitch * ffGain + relPitch * relMag;
-        const double axisAge =
-            m_faPointOriginMs != 0
-                ? std::max(0.0, static_cast<double>(corrNow -
-                                                     m_faPointOriginMs) *
-                                    0.001)
-                : 0.0;
-        const float axisYaw = clampf(
-            m_faAxisYaw *
-                (1.0f + m_faAxisYawModAmp *
-                            static_cast<float>(
-                                std::sin(static_cast<double>(m_faAxisYawModP) +
-                                         axisAge * m_faAxisYawModW))),
-            0.90f, 1.10f);
-        const float axisPitch = clampf(
-            m_faAxisPitch *
-                (1.0f + m_faAxisPitchModAmp *
-                            static_cast<float>(
-                                std::sin(static_cast<double>(m_faAxisPitchModP) +
-                                         axisAge * m_faAxisPitchModW))),
-            0.90f, 1.10f);
-        vDesYaw *= axisYaw;
-        vDesPitch *= axisPitch;
+          const float curveSpan = clampf(m_faCurveSpan, 4.5f, 15.0f);
+          const float cg = clampf(effDist / curveSpan, 0.0f, 1.0f);
+          const float curveGate = cg * cg * (3.0f - 2.0f * cg);
+          const float approach = 1.0f - cg;
+          const float arcShape =
+              clampf(m_faArcShape, 0.50f, 1.40f) *
+              (0.72f + 0.28f *
+                           std::sin(m_faArcPhase * approach +
+                                    m_faArcPhase * 0.5f));
+          const float curv =
+              clampf(m_faPursuitArc * arcShape, -m_faCurvMax, m_faCurvMax) *
+              curveGate;
+          const float ca = std::cos(curv);
+          const float sa = std::sin(curv);
+          const float relYaw = dirYaw * ca - dirPitch * sa;
+          const float relPitch = dirYaw * sa + dirPitch * ca;
 
-        const float vmax = std::min(maxSpeed, tickSpeedCap);
-        limitVec(vDesYaw, vDesPitch, vmax);
+          const float ffGain =
+              clampf(m_faPursuitGain, 0.10f, 0.42f) *
+              clampf(m_faGainMod, 0.90f, 1.10f);
+          float vDesYaw = m_faCoreVelYaw * ffGain + relYaw * relMag;
+          float vDesPitch = m_faCoreVelPitch * ffGain + relPitch * relMag;
+          const double axisAge =
+              m_faPointOriginMs != 0
+                  ? std::max(0.0, static_cast<double>(corrNow -
+                                                       m_faPointOriginMs) *
+                                      0.001)
+                  : 0.0;
+          const float axisYaw = clampf(
+              m_faAxisYaw *
+                  (1.0f + m_faAxisYawModAmp *
+                              static_cast<float>(
+                                  std::sin(
+                                      static_cast<double>(m_faAxisYawModP) +
+                                      axisAge * m_faAxisYawModW))),
+              0.90f, 1.10f);
+          const float axisPitch = clampf(
+              m_faAxisPitch *
+                  (1.0f + m_faAxisPitchModAmp *
+                              static_cast<float>(
+                                  std::sin(
+                                      static_cast<double>(m_faAxisPitchModP) +
+                                      axisAge * m_faAxisPitchModW))),
+              0.90f, 1.10f);
+          vDesYaw *= axisYaw;
+          vDesPitch *= axisPitch;
+          if (m_faTouchPulse && effDist > 1.0e-6f) {
+            vDesYaw *= m_faTouchPulseGain;
+            vDesPitch *= m_faTouchPulseGain;
+          } else {
+            vDesYaw = 0.0f;
+            vDesPitch = 0.0f;
+          }
 
-        const float velAlpha = 1.0f - std::exp(-fastDt / accTau);
-        float accYaw = clampf((vDesYaw - m_faVelYaw) * velAlpha / fastDt,
-                              -accCap, accCap);
-        float accPitch =
-            clampf((vDesPitch - m_faVelPitch) * velAlpha / fastDt, -accCap,
-                   accCap);
-        const float jerkLim =
-            clampf(m_faJerkCap * clampf(m_faGainMod, 0.88f, 1.12f),
-                   90000.0f, 220000.0f) *
-            fastDt;
-        m_faAccYaw += clampf(accYaw - m_faAccYaw, -jerkLim, jerkLim);
-        m_faAccPitch += clampf(accPitch - m_faAccPitch, -jerkLim, jerkLim);
-        m_faVelYaw += m_faAccYaw * fastDt;
-        m_faVelPitch += m_faAccPitch * fastDt;
-        limitVec(m_faVelYaw, m_faVelPitch, vmax);
+          const float touchMax = touchAssistMaxSpeed(strengthScale);
+          const float vmax =
+              std::min(std::min(maxSpeed, tickSpeedCap), touchMax);
+          limitVec(vDesYaw, vDesPitch, vmax);
 
-        stepYaw = m_faVelYaw * fastDt;
-        stepPitch = m_faVelPitch * fastDt;
-        m_smoothStep =
-            std::sqrt(m_faVelYaw * m_faVelYaw + m_faVelPitch * m_faVelPitch);
-        m_deadzoneHit = false;
-        residualOverride = false;
-      } else {
-        stepYaw = errYaw * alpha;
-        stepPitch = errPitch * alpha;
-        const float vmax = ac ? std::min(maxSpeed, tickSpeedCap) : maxSpeed;
-        float stepMag =
-            std::sqrt(stepYaw * stepYaw + stepPitch * stepPitch);
-        const float maxStep = vmax * fastDt;
-        if (stepMag > 1e-6f) {
-          const float limited = softLimitPositive(stepMag, maxStep, 0.86f);
-          const float scale = limited / stepMag;
-          stepYaw *= scale;
-          stepPitch *= scale;
+          const float velAlpha = 1.0f - std::exp(-fastDt / accTau);
+          float accYaw =
+              clampf((vDesYaw - m_faVelYaw) * velAlpha / fastDt, -accCap,
+                     accCap);
+          float accPitch =
+              clampf((vDesPitch - m_faVelPitch) * velAlpha / fastDt, -accCap,
+                     accCap);
+          const float jerkLim =
+              clampf(m_faJerkCap * clampf(m_faGainMod, 0.88f, 1.12f),
+                     20000.0f, 90000.0f) *
+              fastDt;
+          m_faAccYaw += clampf(accYaw - m_faAccYaw, -jerkLim, jerkLim);
+          m_faAccPitch += clampf(accPitch - m_faAccPitch, -jerkLim, jerkLim);
+          m_faVelYaw += m_faAccYaw * fastDt;
+          m_faVelPitch += m_faAccPitch * fastDt;
+          limitVec(m_faVelYaw, m_faVelPitch, vmax);
+
+          stepYaw = m_faVelYaw * fastDt;
+          stepPitch = m_faVelPitch * fastDt;
+          m_smoothStep = std::sqrt(m_faVelYaw * m_faVelYaw +
+                                   m_faVelPitch * m_faVelPitch);
+          m_deadzoneHit = false;
+          residualOverride = false;
         }
-        residualOverride = !ac;
+        // end v22 AC controller
       }
     } else {
       stepYaw = errYaw * alpha;
       stepPitch = errPitch * alpha;
-      const float vmax = ac ? std::min(maxSpeed, tickSpeedCap) : maxSpeed;
       float stepMag =
           std::sqrt(stepYaw * stepYaw + stepPitch * stepPitch);
-      const float maxStep = vmax * fastDt;
+      const float maxStep = maxSpeed * fastDt;
       if (stepMag > 1e-6f) {
         const float limited = softLimitPositive(stepMag, maxStep, 0.86f);
         const float scale = limited / stepMag;
         stepYaw *= scale;
         stepPitch *= scale;
       }
-      residualOverride = !ac;
+      residualOverride = true;
     }
     m_lastTargetYaw = targetYaw;
     m_lastTargetPitch = targetPitch;
@@ -5474,6 +5555,8 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
                       std::fabs(stepPitch) > 0.00005f)) {
       m_bridge.applyTurnDelta(rawPlayer, -stepPitch, stepYaw);
       m_fastAimTurnApplied = true;
+      m_lastAssistStepYaw = stepYaw;
+      m_lastAssistStepPitch = stepPitch;
     }
     return;
   }
@@ -5483,13 +5566,60 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
   const float curPitch = m_localPitch.load(std::memory_order_relaxed);
   float errYaw = shortestDelta(curYaw, targetYaw);
   float errPitch = targetPitch - curPitch;
-  const float errMag =
+  float errMag =
       std::sqrt(errYaw * errYaw + errPitch * errPitch);
+
+  // v22: the smooth path obeys the same touch gate when anti-cheat mode is
+  // on. A stationary camera is never rotated by the module.
+  const bool touchGate = settings.antiCheatMode;
+  if (touchGate) {
+    const int64_t gateNow = nowMs();
+    const float restBand = clampf(m_faRestErr, 0.70f, 1.80f);
+    if (!touchDragActive(gateNow, errMag, 44.0f)) {
+      m_velYaw = 0.0f;
+      m_velPitch = 0.0f;
+      m_faTouchPulse = false;
+      m_faTouchPulseUntil = 0;
+      m_faNextCorrAt =
+          gateNow + static_cast<int64_t>(randomInt(70, 190));
+      return;
+    }
+    if (m_faTouchPulse) {
+      if (gateNow >= m_faTouchPulseUntil ||
+          errMag <= restBand * 0.92f) {
+        m_faTouchPulse = false;
+        m_faTouchPulseUntil = 0;
+        int gap = randomInt(65, 190);
+        if (randomFloat(0.0f, 1.0f) < 0.22f) {
+          gap += randomInt(60, 180);
+        }
+        m_faNextCorrAt = gateNow + gap;
+      }
+    } else if (gateNow >= m_faNextCorrAt && errMag > restBand) {
+      m_faTouchPulse = true;
+      m_faTouchPulseUntil =
+          gateNow + static_cast<int64_t>(randomInt(100, 240));
+      m_faTouchPulseGain =
+          clampf(std::exp(0.22f * gaussRandom()), 0.68f, 1.40f);
+    }
+    if (!m_faTouchPulse || errMag <= restBand) {
+      m_velYaw = 0.0f;
+      m_velPitch = 0.0f;
+      return;
+    }
+    const float k = (errMag - restBand) / errMag;
+    errYaw *= k;
+    errPitch *= k;
+    errMag -= restBand;
+  }
 
   const float timeMs = clampf(
       1800.0f / std::max(1.0f, settings.smoothingSpeed) / strengthScale,
       10.0f, 200.0f);
-  const float alpha = 1.0f - std::exp(-h * 1000.0f / timeMs);
+  float alpha = 1.0f - std::exp(-h * 1000.0f / timeMs);
+  if (touchGate) {
+    alpha *= 0.65f * m_faTouchPulseGain;
+  }
   float stepYaw = errYaw * alpha;
   float stepPitch = errPitch * alpha;
 
@@ -5501,10 +5631,13 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
   const float maxStep = std::min(
       settings.maxDegPerSecond * (0.5f + 0.5f * strengthScale) * m_motorScale * h,
       frameCap);
+  const float stepLimit =
+      touchGate ? std::min(maxStep, touchAssistMaxSpeed(strengthScale) * h)
+                : maxStep;
   const float stepMag =
       std::sqrt(stepYaw * stepYaw + stepPitch * stepPitch);
-  if (stepMag > maxStep && stepMag > 1e-6f) {
-    const float scale = maxStep / stepMag;
+  if (stepMag > stepLimit && stepMag > 1e-6f) {
+    const float scale = stepLimit / stepMag;
     stepYaw *= scale;
     stepPitch *= scale;
   }
@@ -6030,21 +6163,23 @@ void AimAssist::initFastAimHand(const Settings &settings, int64_t now,
       clampf(820.0f * std::exp(0.08f * gaussRandom()), 700.0f, 900.0f);
   m_faSpeedFloor =
       clampf(140.0f * std::exp(0.20f * gaussRandom()), 100.0f, 190.0f);
-  m_faRestErr = clampf(0.085f * std::exp(0.26f * gaussRandom()), 0.045f,
-                       0.170f);
+  // v22: visible resting miss. The crosshair is allowed to sit 0.7-2.2 deg
+  // off the chosen body point instead of mathematically centring the target.
+  m_faRestErr = clampf(1.15f * std::exp(0.28f * gaussRandom()), 0.70f,
+                       2.20f);
   m_faStabRate =
       clampf(18.0f * std::exp(0.22f * gaussRandom()), 11.0f, 26.0f);
   m_faStabGate =
       clampf(0.65f * std::exp(0.22f * gaussRandom()), 0.40f, 1.05f);
   m_faCurvMax =
-      clampf(0.180f * std::exp(0.20f * gaussRandom()), 0.100f, 0.260f);
+      clampf(0.120f * std::exp(0.20f * gaussRandom()), 0.060f, 0.180f);
   m_faVelDeadLo =
       clampf(0.72f * std::exp(0.28f * gaussRandom()), 0.45f, 0.95f);
   m_faTickSafety = clampf(0.9475f + 0.015f * gaussRandom(), 0.925f, 0.97f);
   m_faBrakeScale = clampf(0.74f * std::exp(0.09f * gaussRandom()),
                           0.62f, 0.86f);
   m_faRestFF = clampf(0.948f + 0.016f * gaussRandom(), 0.920f, 0.976f);
-  m_faRestBlend = clampf(1.9f * std::exp(0.26f * gaussRandom()), 1.3f, 2.9f);
+  m_faRestBlend = randomFloat(0.55f, 0.95f);
   m_faEngTickScale =
       clampf(0.96f * std::exp(0.04f * gaussRandom()), 0.92f, 1.00f);
   m_faAxisYaw = clampf(1.0f + 0.022f * gaussRandom(), 0.955f, 1.045f);
@@ -6105,31 +6240,37 @@ void AimAssist::initFastAimHand(const Settings &settings, int64_t now,
   m_faCorrThresh = clampf(
       randomFloat(0.32f, 0.95f) * m_sessErrorScale, 0.22f, 1.25f);
 
-  // v12 desired-velocity servo: faster, higher feed-forward and tighter
-  // response, with a conservative braking fraction so stopping never rings.
-  // Snapshot the session controller scales into this engagement. Drifting
-  // session values are applied at the next engagement, never mid-tracking.
+  // v22 touch-driven assist: a soft, slow magnet instead of a stiff tracker.
+  // The user's finger supplies the fast motion; the module only adds a small
+  // pulsed correction while the screen is actually being dragged. Feed-forward
+  // is deliberately weak and slow so direction changes of the target are not
+  // mirrored frame-accurately.
   m_faOmega = clampf(
-      20.0f * std::exp(0.13f * gaussRandom()) *
-          clampf(m_sessAimGainScale, 0.88f, 1.12f),
-      15.0f, 27.0f);
-  m_faZeta = clampf(0.45f * std::exp(0.10f * gaussRandom()), 0.38f, 0.53f);
+      4.6f * std::exp(0.16f * gaussRandom()) *
+          clampf(m_sessAimGainScale, 0.85f, 1.15f),
+      3.4f, 6.2f);
+  m_faZeta = clampf(0.58f * std::exp(0.10f * gaussRandom()), 0.48f, 0.70f);
   m_faAccelCap =
-      clampf(7600.0f * std::exp(0.15f * gaussRandom()), 5600.0f, 9800.0f);
+      clampf(1800.0f * std::exp(0.18f * gaussRandom()), 1200.0f, 3000.0f);
   m_faJerkCap = clampf(
-      150000.0f * std::exp(0.15f * gaussRandom()), 100000.0f, 210000.0f);
-  m_faAccTau = clampf(0.035f * std::exp(0.16f * gaussRandom()) *
-                          clampf(m_sessAccTauScale, 0.86f, 1.16f),
-                      0.025f, 0.052f);
-  m_faCoreTau = clampf(0.060f * std::exp(0.20f * gaussRandom()) *
+      45000.0f * std::exp(0.15f * gaussRandom()), 30000.0f, 75000.0f);
+  m_faAccTau = clampf(0.070f * std::exp(0.18f * gaussRandom()) *
+                          clampf(m_sessAccTauScale, 0.88f, 1.14f),
+                      0.050f, 0.100f);
+  m_faCoreTau = clampf(0.180f * std::exp(0.20f * gaussRandom()) *
                            clampf(m_sessMicroTempo, 0.88f, 1.16f),
-                       0.042f, 0.085f);
+                       0.120f, 0.260f);
   m_faVelYaw = m_faVelPitch = 0.0f;
   m_faAccYaw = m_faAccPitch = 0.0f;
   m_faPursuitGain =
-      clampf(0.68f * std::exp(0.055f * gaussRandom()) *
+      clampf(0.24f * std::exp(0.18f * gaussRandom()) *
                  (m_sessFFBias / 0.88f),
-             0.58f, 0.82f);
+             0.14f, 0.38f);
+  m_faTouchCone =
+      clampf(38.0f * std::exp(0.16f * gaussRandom()), 30.0f, 48.0f);
+  m_faTouchPulse = false;
+  m_faTouchPulseUntil = 0;
+  m_faTouchPulseGain = 1.0f;
   m_faPursuitArc = (randomFloat(0.0f, 1.0f) < 0.5f ? -1.0f : 1.0f) *
                    clampf(m_sessApproachCurve * 1.35f, 0.02f, 0.16f) *
                    clampf(std::exp(0.45f * gaussRandom()), 0.35f, 1.8f);

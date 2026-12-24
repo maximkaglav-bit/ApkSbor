@@ -298,7 +298,11 @@ public final class AimAssistMod {
     }
 
     public static void notifyCameraLook() {
-        if (initialized) nativeNotifyCameraLook();
+        notifyCameraLook(0.0f, 0.0f);
+    }
+
+    public static void notifyCameraLook(float deltaX, float deltaY) {
+        if (initialized) nativeNotifyCameraLook(deltaX, deltaY);
     }
 
     public static void setActivationHeld(boolean held) {
@@ -376,6 +380,6 @@ public final class AimAssistMod {
     private static native void nativeSetExternalAttack(boolean enabled);
     private static native int nativeConsumeTapRequest();
     private static native void nativeNotifyExternalTapResult(boolean sent);
-    private static native void nativeNotifyCameraLook();
+    private static native void nativeNotifyCameraLook(float deltaX, float deltaY);
     private static native void nativeSetActivationHeld(boolean held);
 }

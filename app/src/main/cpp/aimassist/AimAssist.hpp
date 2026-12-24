@@ -344,7 +344,7 @@ public:
   void finishKillauraTick(void *player);
   void setRotationPatternPath(const std::string &path);
   void setTouchActive(bool active);
-  void notifyCameraLook();
+  void notifyCameraLook(float deltaX, float deltaY);
   void setActivationHeld(bool held);
   // Touched attack path: final hit is sent as a real screen tap by Java,
   // native trigger still performs target/LOS/timing checks.
@@ -428,6 +428,8 @@ private:
                        float targetYaw, float targetPitch);
   void updateFastAimHand(const Settings &settings, float dt, int64_t now,
                          float &offYaw, float &offPitch);
+  bool touchDragActive(int64_t now, float errMag, float coneDeg) const;
+  float touchAssistMaxSpeed(float strengthScale) const;
   // v9: slow within-session drift of aiming distribution shapes, and a
   // reusable ballistic (open-loop) saccade planner used for both the primary
   // acquisition and corrective saccades during tracking.
@@ -1220,6 +1222,22 @@ private:
   float m_faFrameCapMin = 4.2f;
   float m_faFrameCapMax = 16.5f;
   float m_faReactScale = 1.0f;
+  // v22 touch-driven aim assist. The camera is only helped while the local
+  // player is actually dragging the screen (notified from PojavControls), so
+  // all assisted rotation is causally attached to real finger movement.
+  std::atomic<int64_t> m_lastLookInputMs{0};
+  bool m_prevFrameViewValid = false;
+  float m_prevFrameYaw = 0.0f;
+  float m_prevFramePitch = 0.0f;
+  float m_lastAssistStepYaw = 0.0f;
+  float m_lastAssistStepPitch = 0.0f;
+  float m_userStepYaw = 0.0f;
+  float m_userStepPitch = 0.0f;
+  float m_userLookSpeed = 0.0f;
+  float m_faTouchCone = 38.0f;
+  bool m_faTouchPulse = false;
+  int64_t m_faTouchPulseUntil = 0;
+  float m_faTouchPulseGain = 1.0f;
   uint64_t m_faAuthSeqSeen = 0;
   float m_faLastEmitYaw = 0.0f, m_faLastEmitPitch = 0.0f;
   int64_t m_faLastEmitAt = 0;
