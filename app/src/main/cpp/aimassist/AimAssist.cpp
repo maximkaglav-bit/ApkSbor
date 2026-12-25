@@ -5347,8 +5347,9 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
             clampf(m_faGainMod, 0.90f, 1.10f);
         const float ffRest =
             std::max(ffBase, clampf(m_faRestFF, 0.60f, 0.94f));
-        const float ffGain =
-            ffBase + (ffRest - ffBase) * (1.0f - restBlend);
+        // v31: between submovements the controller holds target velocity
+        // only through feed-forward; error is closed by discrete bursts.
+        const float ffGain = ffRest;
         // v25: vertical tracking is deliberately slower and better damped
         // than yaw. A jump makes the target pitch change quickly in both
         // directions; matching that arc with the yaw tuning made the camera
@@ -5371,10 +5372,89 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
         // and the lapse would not produce the intended real tracking error.
         const float trackAuth =
             ac ? clampf(m_faTrackAuth, 0.0f, 1.0f) : 1.0f;
-        float vDesYaw =
-            m_faCoreVelYaw * ffGain * trackAuth + relYaw * relMag;
+
+        // v31: unlike the old continuous desired-velocity servo, the error
+        // term is emitted as separate smooth submovements. Each burst captures
+        // a random fraction of the current angular error with its own duration,
+        // rise/fall envelope, skew and peak speed; the direction is frozen at
+        // burst start like a ballistic saccade. Between bursts only a weak
+        // creep and target feed-forward remain. Burst cadence is exponential
+        // and is suppressed while a tracking lapse is releasing assistance.
+        const float burstGate =
+            clampf((trackAuth - 0.28f) / 0.55f, 0.0f, 1.0f);
+        const float burstThresh =
+            restErr * clampf(m_faBurstThreshMul, 1.0f, 1.4f);
+        if (m_faBurstStartAt > 0 && corrNow >= m_faBurstUntil) {
+          m_faBurstStartAt = 0;
+          m_faBurstUntil = 0;
+          const int64_t gap =
+              dist > burstThresh * 2.5f ? randomInt(12, 40)
+                                       : randomInt(55, 150);
+          m_faNextBurstAt = corrNow + gap;
+        }
+        if (m_faBurstStartAt <= 0 && corrNow >= m_faNextBurstAt) {
+          if (dist > burstThresh && trackAuth > 0.42f) {
+            float frac = randomFloat(0.96f, 1.08f);
+            if (randomFloat(0.0f, 1.0f) < 0.12f) {
+              frac *= randomFloat(1.02f, 1.12f);
+            }
+            float durMs = 0.0f;
+            if (dist > 5.0f) {
+              // Acquisition bursts are shorter and more saturated: the speed
+              // cap clips the peak, so the flick reaches the target in one or
+              // two smooth submovements instead of a long servo ramp.
+              m_faBurstRise = randomFloat(0.18f, 0.28f);
+              m_faBurstFall = randomFloat(0.22f, 0.36f);
+              durMs =
+                  clampf(55.0f + 1.5f * dist, 80.0f, 220.0f) *
+                  clampf(std::exp(0.12f * gaussRandom()), 0.85f, 1.20f);
+            } else {
+              m_faBurstRise = randomFloat(0.16f, 0.32f);
+              m_faBurstFall = randomFloat(0.20f, 0.40f);
+              durMs =
+                  clampf(55.0f + 2.2f * dist, 65.0f, 130.0f) *
+                  clampf(std::exp(0.14f * gaussRandom()), 0.80f, 1.25f);
+              durMs = clampf(durMs, 60.0f, 150.0f);
+            }
+            const float area =
+                std::max(0.40f, 1.0f - 0.50f * (m_faBurstRise + m_faBurstFall));
+            m_faBurstPeak = clampf(
+                frac * dist / (area * durMs * 0.001f), 6.0f, 4000.0f);
+            m_faBurstDirYaw = relYaw;
+            m_faBurstDirPitch = relPitch;
+            m_faBurstStartAt = corrNow;
+            m_faBurstUntil = corrNow + static_cast<int64_t>(durMs + 0.5f);
+          } else {
+            m_faNextBurstAt = corrNow + randomInt(50, 160);
+          }
+        }
+        float burstYaw = 0.0f;
+        float burstPitch = 0.0f;
+        if (m_faBurstStartAt > 0 && corrNow < m_faBurstUntil &&
+            m_faBurstUntil > m_faBurstStartAt) {
+          const float p = clampf(
+              static_cast<float>(corrNow - m_faBurstStartAt) /
+                  static_cast<float>(m_faBurstUntil - m_faBurstStartAt),
+              0.0f, 1.0f);
+          auto smooth01 = [](float x) {
+            x = clampf(x, 0.0f, 1.0f);
+            return x * x * (3.0f - 2.0f * x);
+          };
+          const float env =
+              smooth01(p / std::max(0.05f, m_faBurstRise)) *
+              smooth01((1.0f - p) / std::max(0.05f, m_faBurstFall));
+          burstYaw = m_faBurstDirYaw * m_faBurstPeak * env * burstGate;
+          burstPitch = m_faBurstDirPitch * m_faBurstPeak * env * burstGate *
+                       pitchGainScale;
+        }
+        // A partial continuous creep keeps a slow target reliably inside the
+        // hitbox between bursts; bursts still supply most of each correction
+        // and give the rotation its ballistic, segmented shape.
+        const float creep = 0.50f * relMag;
+        float vDesYaw = m_faCoreVelYaw * ffGain * trackAuth +
+                        dirYaw * creep + burstYaw;
         float vDesPitch = m_faCoreVelPitch * ffGain * trackAuth * pitchFF +
-                          relPitch * relMag * pitchGainScale;
+                          dirPitch * creep * pitchGainScale + burstPitch;
         const double axisAge =
             m_faPointOriginMs != 0
                 ? std::max(0.0, static_cast<double>(corrNow -
@@ -5857,6 +5937,14 @@ void AimAssist::resetSessionProfile() {
   m_faNextLapseAt = 0;
   m_faLapseUntil = 0;
   m_faLapseKeep = 0.15f;
+  m_faBurstStartAt = 0;
+  m_faBurstUntil = 0;
+  m_faNextBurstAt = 0;
+  m_faBurstDirYaw = m_faBurstDirPitch = 0.0f;
+  m_faBurstPeak = 0.0f;
+  m_faBurstRise = 0.22f;
+  m_faBurstFall = 0.30f;
+  m_faBurstThreshMul = 1.2f;
   m_faBlinkUntil = 0;
   m_faBlinkYaw = m_faBlinkPitch = 0.0f;
   m_faBlinkWantYaw = m_faBlinkWantPitch = 0.0f;
@@ -6244,6 +6332,14 @@ void AimAssist::initFastAimHand(const Settings &settings, int64_t now,
   m_faNextLapseAt = 0;
   m_faLapseUntil = 0;
   m_faLapseKeep = 0.15f;
+  m_faBurstStartAt = 0;
+  m_faBurstUntil = 0;
+  m_faNextBurstAt = 0;
+  m_faBurstDirYaw = m_faBurstDirPitch = 0.0f;
+  m_faBurstPeak = 0.0f;
+  m_faBurstRise = randomFloat(0.16f, 0.32f);
+  m_faBurstFall = randomFloat(0.20f, 0.40f);
+  m_faBurstThreshMul = randomFloat(1.05f, 1.35f);
   m_faBlinkUntil = 0;
   m_faBlinkYaw = m_faBlinkPitch = 0.0f;
   m_faBlinkWantYaw = m_faBlinkWantPitch = 0.0f;
@@ -6340,6 +6436,9 @@ void AimAssist::updateFastAimHand(const Settings &settings, float dt,
     m_faTrackAuth = 1.0f;
     m_faLapseUntil = 0;
     m_faNextLapseAt = 0;
+    m_faBurstStartAt = 0;
+    m_faBurstUntil = 0;
+    m_faNextBurstAt = 0;
   } else {
     const float pointAgeMs =
         static_cast<float>(now - m_faPointOriginMs);
@@ -6347,6 +6446,9 @@ void AimAssist::updateFastAimHand(const Settings &settings, float dt,
       m_faTrackAuth = 1.0f;
       m_faLapseUntil = 0;
       m_faNextLapseAt = 0;
+      m_faBurstStartAt = 0;
+      m_faBurstUntil = 0;
+      m_faNextBurstAt = 0;
     } else {
       auto drawLapseGap = [&]() -> float {
         const float u = std::max(1.0e-4f, randomFloat(0.0f, 1.0f));
@@ -6642,6 +6744,11 @@ void AimAssist::resetHumanProfile() {
   m_faNextLapseAt = 0;
   m_faLapseUntil = 0;
   m_faLapseKeep = 0.15f;
+  m_faBurstStartAt = 0;
+  m_faBurstUntil = 0;
+  m_faNextBurstAt = 0;
+  m_faBurstDirYaw = m_faBurstDirPitch = 0.0f;
+  m_faBurstPeak = 0.0f;
   m_faBiasYaw = 0.0f;
   m_faBiasPitch = 0.0f;
   // A new engagement must not inherit the previous target's angular velocity.

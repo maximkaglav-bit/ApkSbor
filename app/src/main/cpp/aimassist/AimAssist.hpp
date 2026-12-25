@@ -1174,6 +1174,14 @@ private:
   float m_faTrackAuthUpTau = 0.160f;
   int64_t m_faNextLapseAt = 0, m_faLapseUntil = 0;
   float m_faLapseKeep = 0.15f;
+  // v31: intermittent submovement controller (anti-cheat fast aim). Each
+  // rotation is a separate smooth ballistic correction with random duration,
+  // rise/fall shape, capture fraction and peak speed; between bursts only
+  // feed-forward and a weak creep run. Lapses/slips/bias stay unchanged.
+  int64_t m_faBurstStartAt = 0, m_faBurstUntil = 0, m_faNextBurstAt = 0;
+  float m_faBurstDirYaw = 0.0f, m_faBurstDirPitch = 0.0f;
+  float m_faBurstPeak = 0.0f, m_faBurstRise = 0.22f, m_faBurstFall = 0.30f;
+  float m_faBurstThreshMul = 1.2f;
   float m_faWanderYaw = 0.0f, m_faWanderPitch = 0.0f;
   float m_faPostureYaw = 0.0f, m_faPosturePitch = 0.0f;
   float m_faJitYaw = 0.0f, m_faJitPitch = 0.0f;
