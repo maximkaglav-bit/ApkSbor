@@ -351,12 +351,6 @@ public:
   void setExternalAttack(bool enabled);
   // Настоящий удар игрока, замеченный хуком GameMode::attack (не наш вызов).
   void noteManualAttack(void *actor);
-  enum class ManualAttackHit { Keep, Replace, Drop };
-  // Manual attacks are built by the game from the live camera ray, while the
-  // server validates the transaction against the last PlayerAuthInput rotation.
-  // Put the hit point back on that committed ray (or drop the tap if it does
-  // not cross the target) so a manual hit cannot carry a stale rotation.
-  ManualAttackHit alignManualAttackHitPoint(void *actor, Vec3 &out);
   uint32_t consumeTapRequest();
   void notifyExternalTapResult(bool sent);
   bool isOnTarget() const;
@@ -681,6 +675,22 @@ private:
   float m_sessEccWeight = 0.35f;
   float m_sessPriorityMarginScale = 1.0f;
   float m_sessScoreNoiseScale = 1.0f;
+  // v30 tracking lapses and genuine off-target events. These are drawn per
+  // enable and drifted at engagement boundaries, so accuracy, pause cadence
+  // and mistake size vary from session to session instead of sitting on fixed
+  // bounds. A lapse lowers the assistance authority smoothly; the camera is
+  // not frozen, it simply stops holding the target until the window ends.
+  float m_sessLapseGapLoMs = 1000.0f;
+  float m_sessLapseGapSpanMs = 1600.0f;
+  float m_sessLapseDurLoMs = 380.0f;
+  float m_sessLapseDurHiMs = 800.0f;
+  float m_sessLapseKeepLo = 0.03f;
+  float m_sessLapseKeepHi = 0.22f;
+  float m_sessLapseLongProb = 0.08f;
+  float m_sessOffTargetProb = 0.23f;
+  float m_sessOffTargetScale = 1.0f;
+  float m_sessFlickMissProb = 0.10f;
+  float m_sessFlickMissScale = 1.0f;
   // Manual click coordination. A manual swing must not overlap a module
   // attack, and the aim controller must stop moving the camera for a short
   // window so the rotation the server already has stays the rotation of the
@@ -1154,6 +1164,16 @@ private:
   // v7 fast-aim hand model state (all degrees / seconds).
   float m_faBiasYaw = 0.0f;
   float m_faBiasPitch = 0.0f;
+  float m_faBiasTau = 0.60f;
+  // v30 assistance authority: 1 = normal tracking, lower = tracking released
+  // during a lapse. It is smoothly slewed and blended into the aim point.
+  float m_faTrackAuth = 1.0f;
+  // Releasing assistance is quick (a tracking lapse), re-acquiring it is a
+  // slower smooth ramp like a visual catch-up, never an instant jump.
+  float m_faTrackAuthDownTau = 0.030f;
+  float m_faTrackAuthUpTau = 0.160f;
+  int64_t m_faNextLapseAt = 0, m_faLapseUntil = 0;
+  float m_faLapseKeep = 0.15f;
   float m_faWanderYaw = 0.0f, m_faWanderPitch = 0.0f;
   float m_faPostureYaw = 0.0f, m_faPosturePitch = 0.0f;
   float m_faJitYaw = 0.0f, m_faJitPitch = 0.0f;

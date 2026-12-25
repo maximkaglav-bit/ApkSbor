@@ -1465,13 +1465,8 @@ int attackImplDetour(void *gm, void *actor, int actionType, const void *pos) {
   // player's manual taps. Module calls are bracketed by g_moduleAttackDepth;
   // anything else with actionType Attack is the user's own transaction and
   // must put TriggerBot/Killaura on hold before the next tick can fire.
-  Vec3 alignedManualHit{};
-  AimAssist::ManualAttackHit manualHit =
-      AimAssist::ManualAttackHit::Keep;
   if (g_moduleAttackDepth == 0 && actionType == offsets::kGameModeActionAttack) {
     AimAssist::instance().noteManualAttack(actor);
-    manualHit =
-        AimAssist::instance().alignManualAttackHitPoint(actor, alignedManualHit);
   }
   // Игра сама передаёт в 0x1009cba4 валидный GameMode (x0) при каждом ударе.
   // Доверяем ему напрямую: любые структурные проверки лишь отсекали настоящий
@@ -1525,19 +1520,6 @@ int attackImplDetour(void *gm, void *actor, int actionType, const void *pos) {
       g_gameModeDirect.store(g, std::memory_order_release);
     }
   }
-  if (manualHit == AimAssist::ManualAttackHit::Drop) {
-    static std::atomic<uint64_t> s_droppedManual{0};
-    const uint64_t n = ++s_droppedManual;
-    if (n <= 8 || (n % 80) == 0) {
-      aimbot::diagLog(kTag,
-                      "manual attack dropped: committed auth ray does not "
-                      "cross actor=%p (#%llu)",
-                      actor, static_cast<unsigned long long>(n));
-    }
-    return 0;
-  }
-  if (manualHit == AimAssist::ManualAttackHit::Replace) pos = &alignedManualHit;
-
   using ImplFn = int (*)(void *, void *, int, const void *);
   auto orig = reinterpret_cast<ImplFn>(g_gameModeAttackImplOriginal);
   return orig ? orig(gm, actor, actionType, pos) : 0;
