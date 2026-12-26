@@ -1691,7 +1691,12 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
     const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
 
     if (distance > settings.range) continue;
-    if (assistFov < 359.5f && angular > assistFov) continue;
+    // An already engaged target is never dropped for leaving the acquisition
+    // cone: lock is 360 and only ends when the target dies, disappears or
+    // leaves range. Acquisition still uses the attention cone.
+    const bool keepLocked = settings.targetLock && current.actor &&
+                            actor == current.actor;
+    if (assistFov < 359.5f && angular > assistFov && !keepLocked) continue;
 
     // Не наводимся/не выбираем цель сквозь блоки.
     if (!m_bridge.hasLineOfSight(player, eye, point)) {
@@ -1739,7 +1744,8 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
     const bool playerActor = m_bridge.isPlayer(m_target.actor);
     const bool allowed =
         playerActor ? settings.targetPlayers : settings.targetMobs;
-    const float lockRange = clampf(settings.targetLockRange, 3.0f, 20.0f);
+    const float lockRange = std::max(
+        settings.range, clampf(settings.targetLockRange, 3.0f, 20.0f));
     const Vec3 lockPoint =
         getTargetPoint(m_target.actor, settings.targetBone, true);
     Vec3 lockPos{};
@@ -1756,8 +1762,9 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
         const float ly = shortestDelta(localYaw, a.yaw);
         const float lp = a.pitch - localPitch;
         const float lockAng = std::sqrt(ly * ly + lp * lp);
-        const float lockCone =
-            assistFov < 359.5f ? assistFov * 1.16f : 359.5f;
+        // Locked engagement is 360: the target can circle behind the back
+        // without releasing the lock.
+        const float lockCone = 359.5f;
         if (lockAng <= lockCone) {
         Target locked{};
         locked.actor = m_target.actor;
@@ -5540,7 +5547,7 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
               pointAgeMs > 650.0f) {
             m_faDipUntil = corrNow + randomInt(35, 110);
             m_faNextDipAt = corrNow + randomInt(4200, 14000);
-            m_faDipKeep = randomFloat(0.32f, 0.68f);
+            m_faDipKeep = randomFloat(0.55f, 0.80f);
           }
           if (corrNow < m_faDipUntil) {
             vDesYaw *= m_faDipKeep;
@@ -5944,10 +5951,10 @@ void AimAssist::resetSessionProfile() {
   m_sessLapseGapSpanMs = randomFloat(900.0f, 2400.0f);
   m_sessLapseDurLoMs = randomFloat(260.0f, 520.0f);
   m_sessLapseDurHiMs = m_sessLapseDurLoMs + randomFloat(320.0f, 760.0f);
-  m_sessLapseKeepLo = randomFloat(0.0f, 0.07f);
-  m_sessLapseKeepHi = m_sessLapseKeepLo + randomFloat(0.10f, 0.25f);
+  m_sessLapseKeepLo = randomFloat(0.62f, 0.74f);
+  m_sessLapseKeepHi = m_sessLapseKeepLo + randomFloat(0.08f, 0.16f);
   m_sessLapseLongProb = randomFloat(0.04f, 0.14f);
-  m_sessOffTargetProb = randomFloat(0.15f, 0.35f);
+  m_sessOffTargetProb = randomFloat(0.05f, 0.14f);
   m_sessOffTargetScale =
       clampf(std::exp(0.24f * gaussRandom()), 0.65f, 1.55f);
   m_sessFlickMissProb = randomFloat(0.05f, 0.17f);
@@ -6207,15 +6214,15 @@ void AimAssist::driftAimSession() {
          0.18f, 0.40f);
   if (m_sessLapseDurHiMs < m_sessLapseDurLoMs + 200.0f)
     m_sessLapseDurHiMs = m_sessLapseDurLoMs + 200.0f;
-  toward(m_sessLapseKeepLo, randomFloat(0.0f, 0.07f), 0.0f, 0.10f, 0.18f,
+  toward(m_sessLapseKeepLo, randomFloat(0.62f, 0.74f), 0.56f, 0.82f, 0.18f,
          0.40f);
-  toward(m_sessLapseKeepHi, randomFloat(0.12f, 0.32f), 0.08f, 0.40f, 0.18f,
+  toward(m_sessLapseKeepHi, randomFloat(0.70f, 0.90f), 0.64f, 0.94f, 0.18f,
          0.40f);
   if (m_sessLapseKeepHi < m_sessLapseKeepLo + 0.06f)
     m_sessLapseKeepHi = m_sessLapseKeepLo + 0.06f;
   toward(m_sessLapseLongProb, randomFloat(0.04f, 0.14f), 0.03f, 0.18f,
          0.18f, 0.40f);
-  toward(m_sessOffTargetProb, randomFloat(0.15f, 0.35f), 0.10f, 0.40f,
+  toward(m_sessOffTargetProb, randomFloat(0.05f, 0.14f), 0.035f, 0.18f,
          0.18f, 0.40f);
   toward(m_sessOffTargetScale,
          clampf(std::exp(0.24f * gaussRandom()), 0.65f, 1.55f), 0.58f,
@@ -6512,9 +6519,12 @@ void AimAssist::updateFastAimHand(const Settings &settings, float dt,
         }
         m_faLapseUntil =
             now + static_cast<int64_t>(clampf(dur, 180.0f, 2400.0f));
-        m_faLapseKeep = randomFloat(
-            clampf(m_sessLapseKeepLo, 0.0f, 0.15f),
-            clampf(m_sessLapseKeepHi, 0.08f, 0.40f));
+        // A lapse only slows correction; it must never stop holding the
+        // target or let the assist visibly release mid-fight.
+        float keepLo = clampf(m_sessLapseKeepLo, 0.56f, 0.82f);
+        float keepHi = clampf(m_sessLapseKeepHi, 0.64f, 0.94f);
+        if (keepHi < keepLo + 0.06f) keepHi = keepLo + 0.06f;
+        m_faLapseKeep = randomFloat(keepLo, keepHi);
         m_faNextLapseAt =
             m_faLapseUntil + static_cast<int64_t>(drawLapseGap());
       }
@@ -6593,18 +6603,20 @@ void AimAssist::updateFastAimHand(const Settings &settings, float dt,
     // mixed with frequent small readjustments.
     const bool offTarget =
         settings.antiCheatMode && pointAgeMs > 850.0f &&
-        randomFloat(0.0f, 1.0f) < clampf(m_sessOffTargetProb, 0.05f, 0.40f);
+        randomFloat(0.0f, 1.0f) < clampf(m_sessOffTargetProb, 0.03f, 0.18f);
     if (offTarget) {
       const float scale = clampf(m_sessOffTargetScale, 0.60f, 1.60f);
       const float yawSign =
           randomFloat(0.0f, 1.0f) < 0.5f ? -1.0f : 1.0f;
       const float pitchSign =
           randomFloat(0.0f, 1.0f) < 0.5f ? -1.0f : 1.0f;
-      m_faSlipWantYaw = yawSign * randomFloat(2.5f, 6.0f) * scale;
+      // Kept inside the hitbox so the assist reads as a small human
+      // readjustment, not as releasing the target.
+      m_faSlipWantYaw = yawSign * randomFloat(0.7f, 1.7f) * scale;
       m_faSlipWantPitch =
-          pitchSign * randomFloat(0.15f, 1.4f) * scale;
+          pitchSign * randomFloat(0.10f, 0.55f) * scale;
       m_faSlipStartAt = now;
-      m_faSlipWantUntil = now + randomInt(160, 480);
+      m_faSlipWantUntil = now + randomInt(90, 220);
       const float u = std::max(1.0e-4f, randomFloat(0.0f, 1.0f));
       const float gap =
           clampf((1000.0f + (-std::log(u)) * 2600.0f) /
