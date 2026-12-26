@@ -4203,7 +4203,7 @@ bool AimAssist::triggerAuthViewValid(const Aabb &box, const Vec3 &eye,
   // the server against a view the client has not actually reached yet.
   const float driftYaw = shortestDelta(sentYaw, view.yaw);
   const float driftPitch = view.pitch - sentPitch;
-  if (std::sqrt(driftYaw * driftYaw + driftPitch * driftPitch) > 2.3f) {
+  if (std::sqrt(driftYaw * driftYaw + driftPitch * driftPitch) > 3.2f) {
     return false;
   }
   ViewAngles sentView{};
@@ -4821,7 +4821,11 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
     const float lz = dir.z;
     const float lt = (lockedEntry + lockedExit) * 0.5f;
     const Vec3 lpoint{eye.x + lx * lt, eye.y + ly * lt, eye.z + lz * lt};
-    if (m_bridge.hasLineOfSight(player, eye, lpoint)) {
+    const Vec3 lcenter{(lockedBounds.min.x + lockedBounds.max.x) * 0.5f,
+                       (lockedBounds.min.y + lockedBounds.max.y) * 0.5f,
+                       (lockedBounds.min.z + lockedBounds.max.z) * 0.5f};
+    if (m_bridge.hasLineOfSight(player, eye, lpoint) &&
+        m_bridge.hasLineOfSight(player, eye, lcenter)) {
       bestActor = lockedActor;
       bestBounds = lockedBounds;
       bestEntry = lockedEntry;
@@ -4830,6 +4834,7 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
   }
 
   Vec3 baseHitPoint{};
+  Vec3 bestCenter{};
   bool hasHitPoint = false;
   if (bestActor) {
     // Midpoint of the exact ray-AABB overlap: on the crosshair ray, strictly
@@ -4837,7 +4842,13 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
     const float tHit = (bestEntry + bestExit) * 0.5f;
     baseHitPoint = {eye.x + dir.x * tHit, eye.y + dir.y * tHit,
                     eye.z + dir.z * tHit};
-    if (!m_bridge.hasLineOfSight(player, eye, baseHitPoint)) {
+    bestCenter = {(bestBounds.min.x + bestBounds.max.x) * 0.5f,
+                  (bestBounds.min.y + bestBounds.max.y) * 0.5f,
+                  (bestBounds.min.z + bestBounds.max.z) * 0.5f};
+    // Both the attacked point and the body center must be visible: the edge
+    // of a hitbox peeking around a wall must not produce a through-wall hit.
+    if (!m_bridge.hasLineOfSight(player, eye, baseHitPoint) ||
+        !m_bridge.hasLineOfSight(player, eye, bestCenter)) {
       bestActor = nullptr;
       hasHitPoint = false;
     } else {
@@ -4905,18 +4916,18 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
       const float roll = triggerRandomFloat(0.0f, 1.0f);
       float baseMs = 0.0f;
       if (roll < 0.15f) {
-        baseMs = triggerRandomFloat(35.0f, 65.0f);
+        baseMs = triggerRandomFloat(25.0f, 45.0f);
       } else if (roll < 0.80f) {
-        baseMs = triggerRandomFloat(65.0f, 135.0f);
+        baseMs = triggerRandomFloat(45.0f, 100.0f);
       } else {
-        baseMs = triggerRandomFloat(135.0f, 260.0f);
+        baseMs = triggerRandomFloat(100.0f, 190.0f);
       }
       baseMs *= m_triggerReactionScale;
       reactionMs = static_cast<int64_t>(std::lround(baseMs));
-      if (freshAcquire && triggerRandomFloat(0.0f, 1.0f) < 0.08f) {
-        reactionMs += triggerRandomInt(60, 160);
+      if (freshAcquire && triggerRandomFloat(0.0f, 1.0f) < 0.05f) {
+        reactionMs += triggerRandomInt(40, 90);
       }
-      reactionMs = std::max<int64_t>(35, std::min<int64_t>(420, reactionMs));
+      reactionMs = std::max<int64_t>(25, std::min<int64_t>(260, reactionMs));
     }
     m_triggerReactionUntilMs = now + reactionMs;
   }
@@ -5003,26 +5014,16 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
   // PlayerAuthInput, not merely the local camera view. The server validates
   // the attack against the committed rotation, and a point sampled around a
   // lagging camera would sit outside that ray.
-  TriggerHitSample sample{};
-  bool haveValidSample = false;
-  if (settings.randomAimPoint) {
-    for (int attempt = 0; attempt < 3; ++attempt) {
-      sample = triggerSampleHitPoint(bestBounds, eye, sentView, sentEnter,
-                                     sentExit, true);
-      if (m_bridge.hasLineOfSight(player, eye, sample.point)) {
-        haveValidSample = true;
-        break;
-      }
-    }
-  } else {
-    sample = triggerSampleHitPoint(bestBounds, eye, sentView, sentEnter,
-                                   sentExit, false);
-    haveValidSample = m_bridge.hasLineOfSight(player, eye, sample.point);
-  }
-  if (!haveValidSample) {
-    sample = triggerSampleHitPoint(bestBounds, eye, sentView, sentEnter,
-                                   sentExit, false);
-    if (!m_bridge.hasLineOfSight(player, eye, sample.point)) return;
+  // v32: the old off-ray random sample (up to ~2.5 deg around the committed
+  // ray) could click empty air even though the crosshair itself was inside the
+  // hitbox, which looked like a random TriggerBot miss. The click point is
+  // always the midpoint of the committed ray-AABB overlap; human timing and
+  // CPS jitter remain randomized.
+  TriggerHitSample sample = triggerSampleHitPoint(
+      bestBounds, eye, sentView, sentEnter, sentExit, false);
+  if (!m_bridge.hasLineOfSight(player, eye, sample.point) ||
+      !m_bridge.hasLineOfSight(player, eye, bestCenter)) {
+    return;
   }
   const Vec3 hitPoint = sample.point;
 
@@ -5387,39 +5388,57 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
         if (m_faBurstStartAt > 0 && corrNow >= m_faBurstUntil) {
           m_faBurstStartAt = 0;
           m_faBurstUntil = 0;
-          const int64_t gap =
-              dist > burstThresh * 2.5f ? randomInt(12, 40)
-                                       : randomInt(55, 150);
+          // v32: after a physically shaped burst the residual velocity is
+          // small. If a real error remains, start the next submovement soon
+          // instead of leaving the crosshair stalled for a long gap.
+          int64_t gap = 0;
+          if (dist > burstThresh) {
+            gap = randomInt(8, 22);
+          } else if (dist > burstThresh * 0.6f) {
+            gap = randomInt(26, 62);
+          } else {
+            gap = randomInt(52, 135);
+          }
           m_faNextBurstAt = corrNow + gap;
         }
         if (m_faBurstStartAt <= 0 && corrNow >= m_faNextBurstAt) {
           if (dist > burstThresh && trackAuth > 0.42f) {
-            float frac = randomFloat(0.96f, 1.08f);
+            float frac = randomFloat(0.98f, 1.10f);
             if (randomFloat(0.0f, 1.0f) < 0.12f) {
               frac *= randomFloat(1.02f, 1.12f);
             }
-            float durMs = 0.0f;
+            const float captureDist = frac * dist;
+            // v31 durations were shorter than the acceleration limits allow
+            // to accelerate and brake the chosen peak, so the camera coasted
+            // past the target after the burst ended and oscillated. Derive
+            // rise/fall and duration from a feasible smoothstep velocity
+            // pulse: max profile acceleration = 1.5*peak/(riseTime), so the
+            // peak is bounded by min(rise,fall)*D*A/(1.5*area).
+            const float accelScale =
+                dist > 8.0f ? randomFloat(0.88f, 1.00f)
+                            : randomFloat(0.70f, 0.85f);
+            const float burstAcc = accCap * accelScale;
+            float minDurMs = 0.0f;
             if (dist > 5.0f) {
-              // Acquisition bursts are shorter and more saturated: the speed
-              // cap clips the peak, so the flick reaches the target in one or
-              // two smooth submovements instead of a long servo ramp.
-              m_faBurstRise = randomFloat(0.18f, 0.28f);
-              m_faBurstFall = randomFloat(0.22f, 0.36f);
-              durMs =
-                  clampf(55.0f + 1.5f * dist, 80.0f, 220.0f) *
-                  clampf(std::exp(0.12f * gaussRandom()), 0.85f, 1.20f);
+              m_faBurstRise = randomFloat(0.30f, 0.46f);
+              m_faBurstFall = randomFloat(0.46f, 0.60f);
+              minDurMs = 90.0f;
             } else {
-              m_faBurstRise = randomFloat(0.16f, 0.32f);
-              m_faBurstFall = randomFloat(0.20f, 0.40f);
-              durMs =
-                  clampf(55.0f + 2.2f * dist, 65.0f, 130.0f) *
-                  clampf(std::exp(0.14f * gaussRandom()), 0.80f, 1.25f);
-              durMs = clampf(durMs, 60.0f, 150.0f);
+              m_faBurstRise = randomFloat(0.38f, 0.52f);
+              m_faBurstFall = randomFloat(0.46f, 0.60f);
+              minDurMs = 60.0f;
             }
-            const float area =
-                std::max(0.40f, 1.0f - 0.50f * (m_faBurstRise + m_faBurstFall));
-            m_faBurstPeak = clampf(
-                frac * dist / (area * durMs * 0.001f), 6.0f, 4000.0f);
+            const float area = std::max(
+                0.35f, 1.0f - 0.50f * (m_faBurstRise + m_faBurstFall));
+            float peak = std::sqrt(std::max(
+                1.0e-6f, std::min(m_faBurstRise, m_faBurstFall) *
+                             captureDist * burstAcc / (1.5f * area)));
+            float durMs = std::max(
+                minDurMs,
+                captureDist / (std::max(peak, 1.0e-3f) * area) * 1000.0f);
+            durMs = std::min(durMs, 220.0f);
+            peak = captureDist / (area * durMs * 0.001f);
+            m_faBurstPeak = clampf(peak, 6.0f, 4000.0f);
             m_faBurstDirYaw = relYaw;
             m_faBurstDirPitch = relPitch;
             m_faBurstStartAt = corrNow;
@@ -5450,7 +5469,7 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
         // A partial continuous creep keeps a slow target reliably inside the
         // hitbox between bursts; bursts still supply most of each correction
         // and give the rotation its ballistic, segmented shape.
-        const float creep = 0.50f * relMag;
+        const float creep = 0.58f * relMag;
         float vDesYaw = m_faCoreVelYaw * ffGain * trackAuth +
                         dirYaw * creep + burstYaw;
         float vDesPitch = m_faCoreVelPitch * ffGain * trackAuth * pitchFF +

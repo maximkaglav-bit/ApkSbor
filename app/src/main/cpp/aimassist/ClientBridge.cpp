@@ -1688,6 +1688,18 @@ bool ensureAuthInputHook() {
   return true;
 }
 
+bool solidBlockFunctionCandidate(uintptr_t candidate) {
+  if (!candidate ||
+      !mem::isGameAddress(reinterpret_cast<const void *>(candidate))) {
+    return false;
+  }
+  uint32_t prologue[13]{};
+  return mem::read(candidate, prologue, sizeof(prologue)) &&
+         prologue[0] == 0xD10103FFu && prologue[1] == 0xA9027BFDu &&
+         prologue[2] == 0xF9001BF3u &&
+         prologue[11] == 0xF9400908u && prologue[12] == 0xD63F0100u;
+}
+
 } // namespace
 
 ClientBridge &ClientBridge::instance() {
@@ -1721,11 +1733,12 @@ bool ClientBridge::initialize() {
   const uintptr_t actorIsPlayer =
       pl::memory::resolveSignature(offsets::kActorIsPlayerSignature,
                                    offsets::kMinecraftLibrary);
-  // Функция BlockSource::isSolidBlockingBlock ищется лениво по прологу в
-  // vtable реального BlockSource (см. hasLineOfSight). Номер слота может
-  // отличаться между ревизиями, поэтому хардкод только как подсказка.
+  // 1.26.x: slot 54 is the BlockPos overload thunk, slot 55 is the
+  // isSolidBlockingBlock(int,int,int) overload we call from hasLineOfSight.
+  // The RTTI slot is only a hint; the full ARM64 prologue is verified below
+  // and again before every use.
   const uintptr_t solidBlock =
-      pl::memory::resolveVtableFunction("11BlockSource", 54,
+      pl::memory::resolveVtableFunction("11BlockSource", 55,
                                         offsets::kMinecraftLibrary);
 
   const auto validGameFn = [](uintptr_t address) {
@@ -1792,12 +1805,15 @@ bool ClientBridge::initialize() {
   g_fetchNearbyActors =
       reinterpret_cast<FetchNearbyActorsFn>(fetchNearbyActors);
   g_actorIsPlayer = reinterpret_cast<ActorIsPlayerFn>(actorIsPlayer);
-  // Окончательная проверка/поиск выполняется в hasLineOfSight, когда
-  // известен живой BlockSource текущего измерения.
-  const uintptr_t probe = validGameFn(solidBlock) ? solidBlock : 0;
+  // A wrong overload here (for example the slot 54 BlockPos thunk) is called
+  // with three ints and yields garbage, so only a verified candidate is
+  // cached. If RTTI is unavailable, hasLineOfSight discovers it from the live
+  // BlockSource vtable.
+  const uintptr_t probe =
+      solidBlockFunctionCandidate(solidBlock) ? solidBlock : 0;
   g_isSolidBlockingBlock.store(probe, std::memory_order_release);
-  aimbot::diagLog(kTag, "LOS block probe candidate=%p",
-                  reinterpret_cast<void *>(probe));
+  aimbot::diagLog(kTag, "LOS block probe candidate=%p verified=%d",
+                  reinterpret_cast<void *>(solidBlock), probe ? 1 : 0);
 
   if (!g_hooksInstalled.load(std::memory_order_acquire)) {
     if (!g_movementHooksInstalled.load(std::memory_order_acquire)) {
@@ -2438,8 +2454,7 @@ uint32_t ClientBridge::getActorCategories(void *actor) const {
 uintptr_t discoverSolidBlockFn(void *region) {
   uintptr_t fn = g_isSolidBlockingBlock.load(std::memory_order_acquire);
   if (fn) {
-    uint32_t p0 = 0;
-    if (mem::read(fn, p0) && p0 == 0xD10103FFu) return fn;
+    if (solidBlockFunctionCandidate(fn)) return fn;
     g_isSolidBlockingBlock.store(0, std::memory_order_release);
   }
   uintptr_t vtable = 0;
@@ -2447,35 +2462,28 @@ uintptr_t discoverSolidBlockFn(void *region) {
       !mem::isGameAddress(reinterpret_cast<const void *>(vtable))) {
     return 0;
   }
-  auto matches = [](uintptr_t candidate) {
-    uint32_t prologue[4]{};
-    return mem::read(candidate, prologue, sizeof(prologue)) &&
-           prologue[0] == 0xD10103FFu && prologue[1] == 0xA9027BFDu &&
-           prologue[2] == 0xF9001BF3u;
-  };
   for (size_t slot = 0; slot < 96; ++slot) {
     uintptr_t candidate = 0;
     if (!safeRead(vtable + slot * sizeof(uintptr_t), candidate) ||
         !mem::isGameAddress(reinterpret_cast<const void *>(candidate))) {
       continue;
     }
-    if (matches(candidate)) {
+    if (solidBlockFunctionCandidate(candidate)) {
       g_isSolidBlockingBlock.store(candidate, std::memory_order_release);
       aimbot::diagLog(kTag, "LOS probe discovered slot=%zu fn=%p", slot,
                       reinterpret_cast<void *>(candidate));
       return candidate;
     }
   }
-  // Объект BlockSource может отдавать secondary vtable/thunk. Пробуем
-  // RTTI-таблицу по имени класса и всем слотам.
+  // Объект BlockSource может отдавать secondary vtable/thunk. Известный
+  // слот 55 проверяем первым, затем перебираем RTTI-таблицу.
   for (size_t slot = 0; slot < 96; ++slot) {
+    const size_t tried = slot == 0 ? 55 : (slot == 55 ? 0 : slot);
     const uintptr_t candidate = pl::memory::resolveVtableFunction(
-        "11BlockSource", slot, offsets::kMinecraftLibrary);
-    if (candidate &&
-        mem::isGameAddress(reinterpret_cast<const void *>(candidate)) &&
-        matches(candidate)) {
+        "11BlockSource", tried, offsets::kMinecraftLibrary);
+    if (solidBlockFunctionCandidate(candidate)) {
       g_isSolidBlockingBlock.store(candidate, std::memory_order_release);
-      aimbot::diagLog(kTag, "LOS probe found by RTTI slot=%zu fn=%p", slot,
+      aimbot::diagLog(kTag, "LOS probe found by RTTI slot=%zu fn=%p", tried,
                       reinterpret_cast<void *>(candidate));
       return candidate;
     }
