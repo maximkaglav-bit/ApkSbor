@@ -5510,23 +5510,6 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
         const float vmax =
             std::min(maxSpeed, tickSpeedCap) * speedMod;
         const float vmaxPitch = vmax * pitchSpeedMul;
-        // v33: v31 burst generation and cadence stay untouched. The only
-        // rotation change is a smooth brake when momentum would carry the
-        // camera AWAY from the remaining error between bursts (the overshoot
-        // that made v31 feel buggy). It feeds the normal acceleration/jerk
-        // limited velocity servo, so it cannot exceed the existing envelope.
-        const bool burstActiveNow =
-            m_faBurstStartAt > 0 && corrNow < m_faBurstUntil;
-        if (!burstActiveNow && errMag > 0.02f) {
-          const float velAlong =
-              m_faVelYaw * dirYaw + m_faVelPitch * dirPitch;
-          if (velAlong < 0.0f) {
-            const float brake =
-                clampf(-velAlong * 6.0f, 0.0f, 0.5f * vmax);
-            vDesYaw += dirYaw * brake;
-            vDesPitch += dirPitch * brake * pitchGainScale;
-          }
-        }
         limitVec(vDesYaw, vDesPitch, vmax);
         vDesPitch = clampf(vDesPitch, -vmaxPitch, vmaxPitch);
 
@@ -5860,7 +5843,6 @@ void AimAssist::resetSessionProfile() {
       m_sessKaHeadProb + randomFloat(0.36f, 0.60f), 0.66f, 0.93f);
   m_sessKaCpsCeil = clampf(
       8.2f * std::exp(0.10f * gaussRandom()), 7.3f, 9.15f);
-      clampf(0.032f * std::exp(0.45f * gaussRandom()), 0.010f, 0.085f);
   m_sessMissForceLo = randomInt(12, 40);
   m_sessMissForceSpan = randomInt(12, 55);
   m_sessCandidateCap = randomInt(10, 22);
