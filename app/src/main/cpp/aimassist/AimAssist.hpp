@@ -700,6 +700,7 @@ private:
   int64_t m_lastModuleAttackMs = 0;
   int64_t m_manualAttackMs = 0;
   int64_t m_manualHoldUntilMs = 0;
+  bool m_manualHoldActive = false;
   // Last time the user or a module landed an attack. A wide attention cone
   // is only active while actually fighting; outside combat the assist uses a
   // narrow peripheral cone so it never turns the camera to an idle player.

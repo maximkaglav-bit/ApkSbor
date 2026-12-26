@@ -192,6 +192,7 @@ void AimAssist::onEnable() {
   m_aimEngageAtMs = 0;
   m_targetLockMs = 0;
   m_lastAimActor = nullptr;
+  m_manualHoldActive = false;
   m_jitterYaw = 0.0f;
   m_jitterPitch = 0.0f;
   m_lastSwitchMs = 0;
@@ -1200,11 +1201,33 @@ void AimAssist::updateVisual(float dt) {
       m_fastAimTurnApplied = false;
       return;
     }
-    // v13: do not freeze/damp the controller on a manual hit. The old
-    // 90-165 ms hold stopped the camera while the target kept moving, then
-    // released it with zeroed velocity/feed-forward: every hit produced a
-    // lag and a corrective swing back. Tracking now continues through the
-    // hit; noteManualAttack still suppresses duplicate module attacks.
+    // A manual hit owns the outgoing attack rotation. Keep the camera still
+    // for the short hold window so the next PlayerAuthInput cannot carry a
+    // rotation newer than the hit vector the server just validated. Also drop
+    // the current burst momentum; restarting with a fresh random gap avoids a
+    // corrective snap when the hold ends.
+    if (manualAttackHold(aimNow)) {
+      if (!m_manualHoldActive) {
+        m_manualHoldActive = true;
+        m_faVelYaw = m_faVelPitch = 0.0f;
+        m_faAccYaw = m_faAccPitch = 0.0f;
+        m_faBurstStartAt = 0;
+        m_faBurstUntil = 0;
+        m_faNextBurstAt = aimNow + randomInt(35, 95);
+        m_faCorePrevMs = 0;
+        m_faCoreVelYaw = m_faCoreVelPitch = 0.0f;
+      }
+      ViewAngles held{};
+      if (m_bridge.getViewAngles(player, held) &&
+          std::isfinite(held.yaw) && std::isfinite(held.pitch)) {
+        m_localYaw.store(normalizeYaw(held.yaw), std::memory_order_relaxed);
+        m_localPitch.store(clampf(held.pitch, -89.9f, 89.9f),
+                           std::memory_order_relaxed);
+      }
+      m_fastAimTurnApplied = false;
+      return;
+    }
+    m_manualHoldActive = false;
     m_targetLockMs = aimNow;
     m_fastAimTurnApplied = false;
     stabilizeFastAimAngles(dt);
@@ -1375,6 +1398,25 @@ void AimAssist::updateVisual(float dt) {
     m_lastAimActor = m_target.actor;
     m_aimEngageAtMs = 0;
   }
+
+  // Same manual-hit coordination for the non-fast path: never keep rotating
+  // the camera underneath an attack the user just sent.
+  if (manualAttackHold(aimNow)) {
+    if (!m_manualHoldActive) {
+      m_manualHoldActive = true;
+      m_velYaw = 0.0f;
+      m_velPitch = 0.0f;
+    }
+    ViewAngles held{};
+    if (m_bridge.getViewAngles(player, held) &&
+        std::isfinite(held.yaw) && std::isfinite(held.pitch)) {
+      m_localYaw.store(normalizeYaw(held.yaw), std::memory_order_relaxed);
+      m_localPitch.store(clampf(held.pitch, -89.9f, 89.9f),
+                         std::memory_order_relaxed);
+    }
+    return;
+  }
+  m_manualHoldActive = false;
 
   const Vec3 point = smoothedPoint(m_target, settings);
   Angles aim = calculateAnglesToPoint(point);
@@ -2311,6 +2353,7 @@ void AimAssist::kaHumanReset() {
   m_lastModuleAttackMs = 0;
   m_manualAttackMs = 0;
   m_manualHoldUntilMs = 0;
+  m_manualHoldActive = false;
 }
 
 void AimAssist::kaHlStartSaccade(float errYaw, float errPitch,
