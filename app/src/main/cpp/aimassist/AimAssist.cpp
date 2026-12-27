@@ -49,15 +49,6 @@ float farRangeT(float distance) {
   return clampf((distance - kVanillaAttackReach) / 2.0f, 0.0f, 1.0f);
 }
 
-// v42: in anti-cheat mode the effective AimAssist tracking range is exactly
-// vanilla reach (3.0 blocks). A larger UI slider value cannot make the assist
-// acquire, hold or attack anything farther; non-anti-cheat mode keeps the
-// configured value for offline testing.
-float effectiveAimRange(const Settings &settings) {
-  return settings.antiCheatMode
-             ? std::min(settings.range, kVanillaAttackReach)
-             : settings.range;
-}
 
 float softLimitPositive(float value, float limit, float kneeFraction = 0.86f) {
   if (limit <= 1.0e-6f) return 0.0f;
@@ -889,7 +880,7 @@ void AimAssist::updateVisual(float dt) {
   // а не угол до цели, выбранной aim assist.
   // ---------------------------------------------------------------
   float actorRange =
-      std::max(effectiveAimRange(settings), settings.triggerRange + 0.5f);
+      std::max(settings.range, settings.triggerRange + 0.5f);
   if (settings.killaura) {
     actorRange = std::max(actorRange, settings.killauraTargetRange + 0.5f);
     actorRange = std::max(actorRange, settings.killauraLockBreakDistance);
@@ -1122,7 +1113,7 @@ void AimAssist::updateVisual(float dt) {
                                 dzTarget * dzTarget);
   // v39: hard configured range. No +1.5 block grace: once the target is
   // farther than the selected range the assist must stop aiming at it.
-  if (m_target.distance > effectiveAimRange(settings)) {
+  if (m_target.distance > settings.range) {
     clearTarget();
     return;
   }
@@ -1611,7 +1602,7 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
   m_eye = eye;
 
   if (!actorsAlreadyFilled) {
-    m_bridge.fillNearbyActors(player, effectiveAimRange(settings), m_actors);
+    m_bridge.fillNearbyActors(player, settings.range, m_actors);
     if (settings.antiBot) {
       AntiBot::instance().update(m_actors, player);
     }
@@ -1710,7 +1701,7 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
     const float dz = point.z - eye.z;
     const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
 
-    if (distance > effectiveAimRange(settings)) continue;
+    if (distance > settings.range) continue;
     // An already engaged target is never dropped for leaving the acquisition
     // cone: lock is 360 and only ends when the target dies, disappears or
     // leaves range. Acquisition still uses the attention cone.
@@ -1775,7 +1766,7 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
         playerActor ? settings.targetPlayers : settings.targetMobs;
     // v39: lock retention is bounded by the user's aim range, not by the
     // separate targetLockRange (default 7) which kept aiming past 3 blocks.
-    const float lockRange = effectiveAimRange(settings);
+    const float lockRange = settings.range;
     const Vec3 lockPoint =
         getTargetPoint(m_target.actor, settings.targetBone, true);
     Vec3 lockPos{};
@@ -2140,7 +2131,7 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
     const float sdz = stillPoint.z - eye.z;
     const float stillDist =
         std::sqrt(sdx * sdx + sdy * sdy + sdz * sdz);
-    if (stillDist <= effectiveAimRange(settings) &&
+    if (stillDist <= settings.range &&
         m_bridge.hasLineOfSight(player, eye, stillPoint)) {
       --m_targetGrace;
       m_target.valid = true;
