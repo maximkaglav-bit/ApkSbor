@@ -30,6 +30,13 @@ constexpr float kDegToRad = kPi / 180.0f;
 constexpr float kMaxDt = 0.05f;
 // Vanilla Bedrock attack reach is 3.0 blocks from the eyes.
 constexpr float kVanillaAttackReach = 3.0f;
+// v41: server-side reach/latency margin. Attack packets are built only when
+// the crosshair ray enters the real hitbox well inside vanilla reach and the
+// target center is inside the safe horizontal radius. AimAssist may still
+// track up to settings.range (5-7 blocks), but TriggerBot/Killaura never hit
+// at the very edge of reach just because the aim range was raised.
+constexpr float kSafeAttackReach = 2.86f;
+constexpr float kSafeAttackCenterXZ = 2.95f;
 
 float clampf(float value, float minValue, float maxValue) {
   return std::max(minValue, std::min(maxValue, value));
@@ -4271,10 +4278,11 @@ bool AimAssist::triggerAuthViewValid(const Aabb &box, const Vec3 &eye,
     return false;
   }
   // v37: do not reject just because the camera moved since the last auth
-  // commit (that rejected every trigger shot during normal aim motion). The
-  // attack is built from the committed ray and the server validates against
-  // that same committed rotation, so freshness + ray-in-hitbox is enough.
-  (void)view;
+  // commit. v41: however, both the committed ray used for the hit point and
+  // the live camera ray must still enter the real hitbox within the safe
+  // reach. If the camera drifted away from a now-distant target, the attack
+  // would be evaluated on the server against a view that does not match the
+  // hit vector (desync / out-of-sight reject).
   ViewAngles sentView{};
   sentView.pitch = clampf(sentPitch, -89.9f, 89.9f);
   sentView.yaw = normalizeYaw(sentYaw);
@@ -4284,8 +4292,16 @@ bool AimAssist::triggerAuthViewValid(const Aabb &box, const Vec3 &eye,
     return false;
   }
   const float enter = std::max(tIn, 0.0f);
-  const float exit = std::min(tOut, kVanillaAttackReach - 0.015f);
+  const float exit = std::min(tOut, kSafeAttackReach);
   if (exit <= enter) return false;
+  float curIn = 0.0f;
+  float curOut = 0.0f;
+  if (!rayBoxInterval(eye, directionFromAngles(view), box, curIn, curOut)) {
+    return false;
+  }
+  if (std::min(curOut, kSafeAttackReach) <= std::max(curIn, 0.0f)) {
+    return false;
+  }
   if (sentViewOut) *sentViewOut = sentView;
   if (sentEnterOut) *sentEnterOut = enter;
   if (sentExitOut) *sentExitOut = exit;
@@ -4386,7 +4402,7 @@ AimAssist::TriggerHitSample AimAssist::triggerSampleHitPoint(
       float tOut = 0.0f;
       if (!rayBoxInterval(eye, dir, box, tIn, tOut)) continue;
       const float enter = std::max(tIn, 0.0f);
-      const float exit = std::min(tOut, kVanillaAttackReach - 0.02f);
+      const float exit = std::min(tOut, kSafeAttackReach);
       if (exit <= enter + 0.015f) continue;
       const float margin = std::min(0.08f, (exit - enter) * 0.25f);
       const float depthFrac = clampf(m_triggerDepthBias +
@@ -4404,7 +4420,7 @@ AimAssist::TriggerHitSample AimAssist::triggerSampleHitPoint(
     const float pz = point.z - eye.z;
     const float dist = std::sqrt(px * px + py * py + pz * pz);
     if (!std::isfinite(dist) || dist < 0.02f ||
-        dist > kVanillaAttackReach - 0.012f) {
+        dist > kSafeAttackReach) {
       continue;
     }
     const float invDist = 1.0f / dist;
@@ -4599,10 +4615,16 @@ void AimAssist::processKillauraAttack() {
     return;
   }
   const float maxReach =
-      settings.antiCheatMode ? std::min(settings.killauraDistance, 3.0f)
-                             : settings.killauraDistance;
+      settings.antiCheatMode
+          ? std::min(settings.killauraDistance, kSafeAttackReach)
+          : settings.killauraDistance;
   const float dist = kaReach(eye, box);
   if (dist > maxReach) return;
+  if (settings.antiCheatMode) {
+    const float ccx = (box.min.x + box.max.x) * 0.5f - eye.x;
+    const float ccz = (box.min.z + box.max.z) * 0.5f - eye.z;
+    if (std::sqrt(ccx * ccx + ccz * ccz) > kSafeAttackCenterXZ) return;
+  }
 
   const bool onGround = gameecs::hasOnGround(player);
   if (onGround) {
@@ -4768,7 +4790,7 @@ void AimAssist::processKillauraAttack() {
   const float hx = hitPoint.x - eye.x;
   const float hy = hitPoint.y - eye.y;
   const float hz = hitPoint.z - eye.z;
-  if (std::sqrt(hx * hx + hy * hy + hz * hz) > maxReach + 0.05f) return;
+  if (std::sqrt(hx * hx + hy * hy + hz * hz) > maxReach) return;
 
   const bool attacked = m_bridge.attackActor(target, hitPoint);
   kv.lastAttackAt = now;
@@ -4803,8 +4825,10 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
   const int64_t now = monotonicMs();
   const Vec3 dir = directionFromAngles(view);
   // No tolerance, padding or angular expansion: the crosshair ray must enter
-  // the real AABB within vanilla reach.
-  constexpr float kReach = kVanillaAttackReach;
+  // the real AABB with the safe server-side reach margin. v41: the target's
+  // horizontal center must also be inside the safe radius, so raising the
+  // AimAssist tracking range cannot make TriggerBot hit at the 3.0 edge.
+  constexpr float kReach = kSafeAttackReach;
 
   void *bestActor = nullptr;
   Aabb bestBounds{};
@@ -4844,6 +4868,8 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
     const float cdy = center.y - eye.y;
     const float cdz = center.z - eye.z;
     const float clen = std::sqrt(cdx * cdx + cdy * cdy + cdz * cdz);
+    const float cXZ = std::sqrt(cdx * cdx + cdz * cdz);
+    if (cXZ > kSafeAttackCenterXZ) continue;
     if (clen > 1e-4f) {
       const float dot =
           clampf((dir.x * cdx + dir.y * cdy + dir.z * cdz) / clen, -1.0f, 1.0f);
