@@ -1095,7 +1095,9 @@ void AimAssist::updateVisual(float dt) {
   const float dzTarget = m_target.point.z - m_eye.z;
   m_target.distance = std::sqrt(dxTarget * dxTarget + dyTarget * dyTarget +
                                 dzTarget * dzTarget);
-  if (m_target.distance > settings.range + 1.5f) {
+  // v39: hard configured range. No +1.5 block grace: once the target is
+  // farther than the selected range the assist must stop aiming at it.
+  if (m_target.distance > settings.range) {
     clearTarget();
     return;
   }
@@ -1724,8 +1726,9 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
     const bool playerActor = m_bridge.isPlayer(m_target.actor);
     const bool allowed =
         playerActor ? settings.targetPlayers : settings.targetMobs;
-    const float lockRange = std::max(
-        settings.range, clampf(settings.targetLockRange, 3.0f, 20.0f));
+    // v39: lock retention is bounded by the user's aim range, not by the
+    // separate targetLockRange (default 7) which kept aiming past 3 blocks.
+    const float lockRange = settings.range;
     const Vec3 lockPoint =
         getTargetPoint(m_target.actor, settings.targetBone, true);
     Vec3 lockPos{};
@@ -2079,9 +2082,17 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
     m_targetGrace = graceDraw;
   } else if (m_target.valid && m_targetGrace > 0) {
     // Актёр мог выпасть из nearby-списка на кадр при проходе рядом/сзади.
-    // Держим последнюю цель ещё несколько кадров, пока позиция читается.
-    Vec3 stillThere{};
-    if (m_bridge.getPosition(m_target.actor, stillThere)) {
+    // Держим последнюю цель ещё несколько кадров, но только пока она
+    // реально в пределах настроенной дистанции и видима.
+    const Vec3 stillPoint =
+        getTargetPoint(m_target.actor, settings.targetBone, settings.triggerBot);
+    const float sdx = stillPoint.x - eye.x;
+    const float sdy = stillPoint.y - eye.y;
+    const float sdz = stillPoint.z - eye.z;
+    const float stillDist =
+        std::sqrt(sdx * sdx + sdy * sdy + sdz * sdz);
+    if (stillDist <= settings.range &&
+        m_bridge.hasLineOfSight(player, eye, stillPoint)) {
       --m_targetGrace;
       m_target.valid = true;
     } else {
