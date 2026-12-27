@@ -30,13 +30,14 @@ constexpr float kDegToRad = kPi / 180.0f;
 constexpr float kMaxDt = 0.05f;
 // Vanilla Bedrock attack reach is 3.0 blocks from the eyes.
 constexpr float kVanillaAttackReach = 3.0f;
-// v41: server-side reach/latency margin. Attack packets are built only when
-// the crosshair ray enters the real hitbox well inside vanilla reach and the
-// target center is inside the safe horizontal radius. AimAssist may still
-// track up to settings.range (5-7 blocks), but TriggerBot/Killaura never hit
-// at the very edge of reach just because the aim range was raised.
-constexpr float kSafeAttackReach = 2.86f;
-constexpr float kSafeAttackCenterXZ = 2.95f;
+// v42: exactly vanilla reach. The target's horizontal center may be up to
+// 3.0 blocks away, and the attack ray/hit point are limited to 3.0 with a
+// 1 cm float guard. Attacks beyond 3.0 are never generated, regardless of
+// the AimAssist tracking range. Both the committed and live rotation rays
+// must hit the real hitbox, which keeps manual-like 3.0 hits and TriggerBot
+// hits aligned with the server view (no rotation/range desync).
+constexpr float kSafeAttackReach = kVanillaAttackReach - 0.01f;
+constexpr float kSafeAttackCenterXZ = kVanillaAttackReach;
 
 float clampf(float value, float minValue, float maxValue) {
   return std::max(minValue, std::min(maxValue, value));
@@ -46,6 +47,16 @@ float clampf(float value, float minValue, float maxValue) {
 // to make out-of-reach targets much less machine-like than close combat.
 float farRangeT(float distance) {
   return clampf((distance - kVanillaAttackReach) / 2.0f, 0.0f, 1.0f);
+}
+
+// v42: in anti-cheat mode the effective AimAssist tracking range is exactly
+// vanilla reach (3.0 blocks). A larger UI slider value cannot make the assist
+// acquire, hold or attack anything farther; non-anti-cheat mode keeps the
+// configured value for offline testing.
+float effectiveAimRange(const Settings &settings) {
+  return settings.antiCheatMode
+             ? std::min(settings.range, kVanillaAttackReach)
+             : settings.range;
 }
 
 float softLimitPositive(float value, float limit, float kneeFraction = 0.86f) {
@@ -878,7 +889,7 @@ void AimAssist::updateVisual(float dt) {
   // а не угол до цели, выбранной aim assist.
   // ---------------------------------------------------------------
   float actorRange =
-      std::max(settings.range, settings.triggerRange + 0.5f);
+      std::max(effectiveAimRange(settings), settings.triggerRange + 0.5f);
   if (settings.killaura) {
     actorRange = std::max(actorRange, settings.killauraTargetRange + 0.5f);
     actorRange = std::max(actorRange, settings.killauraLockBreakDistance);
@@ -1111,7 +1122,7 @@ void AimAssist::updateVisual(float dt) {
                                 dzTarget * dzTarget);
   // v39: hard configured range. No +1.5 block grace: once the target is
   // farther than the selected range the assist must stop aiming at it.
-  if (m_target.distance > settings.range) {
+  if (m_target.distance > effectiveAimRange(settings)) {
     clearTarget();
     return;
   }
@@ -1600,7 +1611,7 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
   m_eye = eye;
 
   if (!actorsAlreadyFilled) {
-    m_bridge.fillNearbyActors(player, settings.range, m_actors);
+    m_bridge.fillNearbyActors(player, effectiveAimRange(settings), m_actors);
     if (settings.antiBot) {
       AntiBot::instance().update(m_actors, player);
     }
@@ -1699,7 +1710,7 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
     const float dz = point.z - eye.z;
     const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
 
-    if (distance > settings.range) continue;
+    if (distance > effectiveAimRange(settings)) continue;
     // An already engaged target is never dropped for leaving the acquisition
     // cone: lock is 360 and only ends when the target dies, disappears or
     // leaves range. Acquisition still uses the attention cone.
@@ -1764,7 +1775,7 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
         playerActor ? settings.targetPlayers : settings.targetMobs;
     // v39: lock retention is bounded by the user's aim range, not by the
     // separate targetLockRange (default 7) which kept aiming past 3 blocks.
-    const float lockRange = settings.range;
+    const float lockRange = effectiveAimRange(settings);
     const Vec3 lockPoint =
         getTargetPoint(m_target.actor, settings.targetBone, true);
     Vec3 lockPos{};
@@ -2129,7 +2140,7 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
     const float sdz = stillPoint.z - eye.z;
     const float stillDist =
         std::sqrt(sdx * sdx + sdy * sdy + sdz * sdz);
-    if (stillDist <= settings.range &&
+    if (stillDist <= effectiveAimRange(settings) &&
         m_bridge.hasLineOfSight(player, eye, stillPoint)) {
       --m_targetGrace;
       m_target.valid = true;
@@ -4825,9 +4836,9 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
   const int64_t now = monotonicMs();
   const Vec3 dir = directionFromAngles(view);
   // No tolerance, padding or angular expansion: the crosshair ray must enter
-  // the real AABB with the safe server-side reach margin. v41: the target's
-  // horizontal center must also be inside the safe radius, so raising the
-  // AimAssist tracking range cannot make TriggerBot hit at the 3.0 edge.
+  // the real AABB within 3.0 blocks and the target's horizontal center must
+  // also be within 3.0. v42: exact vanilla reach, never less and never more;
+  // raising the AimAssist tracking range cannot extend the attack distance.
   constexpr float kReach = kSafeAttackReach;
 
   void *bestActor = nullptr;
