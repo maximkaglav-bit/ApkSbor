@@ -1730,7 +1730,14 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
     // and an engaged distant target is dropped if it leaves the forward view
     // instead of turning the camera 180 degrees toward it.
     if (distance > kVanillaAttackReach) {
-      const float farCone = keepLocked ? 50.0f : 28.0f;
+      // v46: far targets are a glance, not a magnet. Acquisition starts only
+      // near the crosshair and the hold cone closes to 20 degrees at 5+
+      // blocks, so a real tracking lapse lets the target leave the cone and
+      // break the lock instead of re-centering it forever.
+      const float farT = farRangeT(distance);
+      const float farAcquire = 28.0f - 14.0f * farT;
+      const float farHold = 50.0f - 30.0f * farT;
+      const float farCone = keepLocked ? farHold : farAcquire;
       if (angular > std::min(assistFov, farCone)) continue;
     } else if (assistFov < 359.5f && angular > assistFov && !keepLocked) {
       continue;
@@ -1802,7 +1809,9 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
         // than 3 blocks is only held while it stays in the forward cone; no
         // 180-degree turn toward a distant actor.
         const float lockCone =
-            lockDist > kVanillaAttackReach ? 50.0f : 359.5f;
+            lockDist > kVanillaAttackReach
+                ? 50.0f - 30.0f * farRangeT(lockDist)
+                : 359.5f;
         if (lockAng <= lockCone) {
         Target locked{};
         locked.actor = m_target.actor;
@@ -6418,9 +6427,12 @@ void AimAssist::initFastAimHand(const Settings &settings, int64_t now,
       clampf(840.0f * std::exp(0.10f * gaussRandom()), 680.0f, 960.0f);
   m_faSpeedFloor =
       clampf(140.0f * std::exp(0.20f * gaussRandom()), 95.0f, 190.0f);
+  // v46: at distance the resting error grows to a few degrees. A distant
+  // crosshair that stays exactly inside the hitbox on every frame reads as a
+  // tracking bot; a human parks near the target and corrects in bursts.
   m_faRestErr = clampf(0.62f * std::exp(0.35f * gaussRandom()) *
-                           (1.0f + 0.50f * farT),
-                       0.35f, 1.75f);
+                           (1.0f + 1.80f * farT),
+                       0.35f, 1.75f + 2.60f * farT);
   m_faStabRate =
       clampf(15.0f * std::exp(0.24f * gaussRandom()), 9.0f, 22.0f);
   m_faStabGate =
@@ -6435,8 +6447,8 @@ void AimAssist::initFastAimHand(const Settings &settings, int64_t now,
   // v30: slightly less than full target velocity at rest, with a wider
   // session-dependent spread. The crosshair trails a strafing target and
   // catches up through the position loop instead of matching it in phase.
-  m_faRestFF = clampf(0.850f + 0.060f * gaussRandom() - 0.16f * farT,
-                      0.600f, 0.930f);
+  m_faRestFF = clampf(0.850f + 0.060f * gaussRandom() - 0.30f * farT,
+                      0.520f, 0.930f);
   m_faRestBlend = clampf(1.7f * std::exp(0.28f * gaussRandom()), 1.2f, 2.9f);
   m_faEngTickScale =
       clampf(0.96f * std::exp(0.04f * gaussRandom()), 0.92f, 1.00f);
@@ -6633,13 +6645,14 @@ void AimAssist::updateFastAimHand(const Settings &settings, float dt,
         dur *= (1.0f + 0.30f * farT);
         m_faLapseUntil =
             now + static_cast<int64_t>(clampf(dur, 150.0f, 1500.0f));
-        // A lapse is a real tracking lag, not a stop: authority stays high
-        // enough that the camera keeps following the target. v40: far
-        // targets release more authority so the error is genuine.
+        // v46: far lapses genuinely release the target (authority ~0.35-0.45)
+        // instead of keeping feed-forward at 70% and gluing the crosshair to
+        // a distant player. A moving target leaves the narrow far cone, the
+        // lock breaks, and re-acquisition is a fresh human glance.
         float keepLo =
-            clampf(m_sessLapseKeepLo - 0.12f * farT, 0.66f, 0.94f);
+            clampf(m_sessLapseKeepLo - 0.50f * farT, 0.30f, 0.94f);
         float keepHi =
-            clampf(m_sessLapseKeepHi - 0.12f * farT, 0.72f, 0.96f);
+            clampf(m_sessLapseKeepHi - 0.50f * farT, 0.36f, 0.96f);
         if (keepHi < keepLo + 0.02f) keepHi = keepLo + 0.02f;
         m_faLapseKeep = randomFloat(keepLo, keepHi);
         m_faNextLapseAt =
