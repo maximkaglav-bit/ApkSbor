@@ -1735,34 +1735,45 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
     const float distance = horizontalRangeXZ(targetPosition, localPos);
 
     if (distance > settings.range) continue;
-    // An already engaged target is held within a forward cone, never by a
-    // blind 360-degree lock: chasing an actor behind the player is both bad
-    // aiming and the strongest rotation marker. Acquisition uses the
-    // attention cone.
+
+    // v49: at more than vanilla attack reach, the assist must not acquire or
+    // pull toward an actor on its own. That long-range rotation is exactly
+    // what a server rotation/ML check sees, because no melee attack can match
+    // it. Under the anti-cheat profile a far actor is assisted only while the
+    // live crosshair ray is already on its hitbox (or was just clicked), with
+    // a tiny forward hold cone. Near range (<= 3) keeps the v38 behavior.
+    Aabb crossBox{};
+    float crossIn = 0.0f;
+    float crossOut = 0.0f;
+    const bool onCrosshair =
+        m_bridge.getActorBounds(actor, crossBox) &&
+        rayBoxInterval(eye, crossDir, crossBox, crossIn, crossOut) &&
+        crossOut > 0.0f;
+    const bool farActor = distance > kVanillaAttackReach;
     const bool keepLocked = settings.targetLock && current.actor &&
                             actor == current.actor;
     const bool manualFocusActor = manualFocusFresh && actor == manualActor;
-    // v48: far tracking follows the same forward lock cone. The v46 twenty
-    // degree hold cone was so narrow that a real tracking error dropped the
-    // lock and later re-acquired with a snap; the cone now closes smoothly
-    // from 80 degrees at 3 blocks to 20 degrees at 5+ blocks.
-    {
-      const float farT = farRangeT(distance);
-      if (manualFocusActor) {
-        // The actor the player just hit is the target even if the idle
-        // attention cone narrowed, but never beyond the forward lock cone.
-        const float manualCone =
-            std::min(std::max(assistFov, 80.0f), 80.0f - 60.0f * farT);
-        if (angular > manualCone) continue;
-      } else if (keepLocked) {
-        const float holdCone = std::min(assistFov, 80.0f - 60.0f * farT);
-        if (angular > holdCone) continue;
-      } else if (distance > kVanillaAttackReach) {
-        const float farAcquire = 28.0f - 14.0f * farT;
-        if (angular > std::min(assistFov, farAcquire)) continue;
-      } else if (assistFov < 359.5f && angular > assistFov) {
-        continue;
-      }
+    const float farT = farRangeT(distance);
+    if (manualFocusActor) {
+      // The actor the player just hit is the target even if the idle
+      // attention cone narrowed, but never beyond a small forward cone.
+      const float manualCone =
+          farActor ? 6.0f
+                   : std::min(std::max(assistFov, 80.0f), 80.0f);
+      if (angular > manualCone) continue;
+    } else if (settings.antiCheatMode && farActor) {
+      // Strict far policy: no free acquisition and no automatic hold. The
+      // ray must already be on the hitbox; if the player looks away or the
+      // target moves off the crosshair, the assist lets go immediately.
+      if (!onCrosshair) continue;
+    } else if (keepLocked) {
+      const float holdCone = std::min(assistFov, 80.0f - 60.0f * farT);
+      if (angular > holdCone) continue;
+    } else if (farActor) {
+      const float farAcquire = 28.0f - 14.0f * farT;
+      if (angular > std::min(assistFov, farAcquire)) continue;
+    } else if (assistFov < 359.5f && angular > assistFov) {
+      continue;
     }
 
     // Не наводимся/не выбираем цель сквозь блоки.
@@ -1793,17 +1804,9 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
       if (manualFocusActor) {
         priority = 2;
         entry = 0.0f;
-      } else {
-        Aabb crossBox{};
-        if (m_bridge.getActorBounds(actor, crossBox)) {
-          float crossIn = 0.0f;
-          float crossOut = 0.0f;
-          if (rayBoxInterval(eye, crossDir, crossBox, crossIn, crossOut) &&
-              crossOut > 0.0f) {
-            priority = 1;
-            entry = std::max(crossIn, 0.0f);
-          }
-        }
+      } else if (onCrosshair) {
+        priority = 1;
+        entry = std::max(crossIn, 0.0f);
       }
       if (priority > focusPriority ||
           (priority == focusPriority && priority > 0 &&
@@ -1862,13 +1865,31 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
         // A 360-degree melee lock turned the camera to an actor behind the
         // player and ignored whoever was actually under the crosshair; a
         // 180-degree snap is also the clearest server rotation marker.
+        const bool farAntiCheat =
+            settings.antiCheatMode && lockDist > kVanillaAttackReach;
         const float lockCone =
-            std::min(assistFov, 80.0f - 60.0f * farRangeT(lockDist));
+            farAntiCheat
+                ? std::min(assistFov, 6.0f)
+                : std::min(assistFov,
+                           80.0f - 60.0f * farRangeT(lockDist));
+        // The hard lock must follow the same far policy as the candidate
+        // loop, otherwise it would re-lock an actor that just left the
+        // crosshair and keep rotating after it.
+        bool farCrosshairHit = true;
+        if (farAntiCheat) {
+          Aabb lockBox{};
+          float lockIn = 0.0f;
+          float lockOut = 0.0f;
+          farCrosshairHit =
+              m_bridge.getActorBounds(m_target.actor, lockBox) &&
+              rayBoxInterval(eye, crossDir, lockBox, lockIn, lockOut) &&
+              lockOut > 0.0f;
+        }
         if ((triggerTarget.valid && triggerTarget.actor != m_target.actor) ||
             (focusTarget.valid && focusTarget.actor != m_target.actor)) {
           lockBroken = true;
         }
-        if (lockAng <= lockCone && !lockBroken) {
+        if (lockAng <= lockCone && farCrosshairHit && !lockBroken) {
         Target locked{};
         locked.actor = m_target.actor;
         locked.point = lockPoint;
@@ -4417,8 +4438,9 @@ void AimAssist::triggerResetHistory() {
 }
 
 bool AimAssist::triggerAuthViewValid(const Aabb &box, const Vec3 &eye,
-                                     const ViewAngles &view,
-                                     int64_t now, ViewAngles *sentViewOut,
+                                     const ViewAngles &view, int64_t now,
+                                     const Settings &settings,
+                                     ViewAngles *sentViewOut,
                                      float *sentEnterOut,
                                      float *sentExitOut) const {
   const uint64_t authSeq =
@@ -4426,8 +4448,15 @@ bool AimAssist::triggerAuthViewValid(const Aabb &box, const Vec3 &eye,
   const float sentYaw = m_kaSentYaw.load(std::memory_order_relaxed);
   const float sentPitch = m_kaSentPitch.load(std::memory_order_relaxed);
   const int64_t sentAt = m_kaSentAt.load(std::memory_order_relaxed);
-  if (authSeq == 0 || sentAt == 0 || now < sentAt || now - sentAt > 110 ||
-      !std::isfinite(sentYaw) || !std::isfinite(sentPitch) ||
+  // v49: a committed packet that is older than 1.5 server ticks is stale.
+  // Attacking against it was the client/server rotation desync case: the
+  // server may already have processed a newer tick and reject or flag the
+  // hit vector. Waiting for the next PlayerAuthInput is cheaper than a ban.
+  const int64_t maxAgeMs =
+      settings.serverViewGuard ? 75 : 110;
+  if (authSeq == 0 || sentAt == 0 || now < sentAt ||
+      now - sentAt > maxAgeMs || !std::isfinite(sentYaw) ||
+      !std::isfinite(sentPitch) ||
       m_authCommitSynthetic.load(std::memory_order_relaxed)) {
     return false;
   }
@@ -4440,6 +4469,16 @@ bool AimAssist::triggerAuthViewValid(const Aabb &box, const Vec3 &eye,
   ViewAngles sentView{};
   sentView.pitch = clampf(sentPitch, -89.9f, 89.9f);
   sentView.yaw = normalizeYaw(sentYaw);
+  if (settings.serverViewGuard) {
+    // Both rays can cross opposite corners of a wide hitbox while still
+    // describing different rotations; the server only validates the packet
+    // rotation. Reject that mismatch instead of firing on a stale aim.
+    const float dy = shortestDelta(sentView.yaw, view.yaw);
+    const float dp = view.pitch - sentView.pitch;
+    const float tol =
+        clampf(settings.serverViewToleranceDeg, 1.0f, 30.0f);
+    if (std::sqrt(dy * dy + dp * dp) > tol) return false;
+  }
   float tIn = 0.0f;
   float tOut = 0.0f;
   if (!rayBoxInterval(eye, directionFromAngles(sentView), box, tIn, tOut)) {
@@ -5224,7 +5263,7 @@ void AimAssist::updateTrigger(void *player, const Settings &settings,
   ViewAngles sentView{};
   float sentEnter = 0.0f;
   float sentExit = 0.0f;
-  if (!triggerAuthViewValid(bestBounds, eye, view, now, &sentView,
+  if (!triggerAuthViewValid(bestBounds, eye, view, now, settings, &sentView,
                             &sentEnter, &sentExit)) {
     static uint64_t s_authReject = 0;
     if ((++s_authReject % 120) == 1) {

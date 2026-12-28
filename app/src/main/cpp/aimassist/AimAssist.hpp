@@ -223,7 +223,7 @@ struct Settings {
   // тик 20 Гц), тоже смотрит на цель. Убирает «удар при взгляде в сторону»
   // из-за рассинхрона кадр/тик — прямая проверка Polar/GhostAC.
   bool serverViewGuard = true;
-  float serverViewToleranceDeg = 10.0f;
+  float serverViewToleranceDeg = 5.0f;
   // Устойчивая скорость сопровождения: не больше N градусов за тик 50 мс
   // (12°/тик = 240°/с). Быстрее — только в коротком окне флика.
   float sustainedTickDeltaDeg = 12.0f;
@@ -481,8 +481,8 @@ private:
   void triggerCommitHitPoint(const TriggerHitSample &sample);
   bool triggerAuthViewValid(const Aabb &box, const Vec3 &eye,
                             const ViewAngles &view, int64_t now,
-                            ViewAngles *sentView, float *sentEnter,
-                            float *sentExit) const;
+                            const Settings &settings, ViewAngles *sentView,
+                            float *sentEnter, float *sentExit) const;
   double triggerNextIntervalMs(const Settings &settings);
   void kaReset();
   // Humanized visible (packetless) killaura rotation: steers the real view
