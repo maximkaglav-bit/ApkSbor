@@ -30,14 +30,14 @@ constexpr float kDegToRad = kPi / 180.0f;
 constexpr float kMaxDt = 0.05f;
 // Vanilla Bedrock attack reach is 3.0 blocks from the eyes.
 constexpr float kVanillaAttackReach = 3.0f;
-// v42: exactly vanilla reach. The target's horizontal center may be up to
-// 3.0 blocks away, and the attack ray/hit point are limited to 3.0 with a
-// 1 cm float guard. Attacks beyond 3.0 are never generated, regardless of
-// the AimAssist tracking range. Both the committed and live rotation rays
-// must hit the real hitbox, which keeps manual-like 3.0 hits and TriggerBot
-// hits aligned with the server view (no rotation/range desync).
-constexpr float kSafeAttackReach = kVanillaAttackReach - 0.01f;
-constexpr float kSafeAttackCenterXZ = kVanillaAttackReach;
+// v47: keep a real margin below vanilla reach. The server validates the
+// attack against its own (slightly older, tick-sampled) player/target
+// positions; v42's 2.99 cap produced several hits at the boundary and bans
+// after a few manual/TriggerBot hits. 2.75/2.85 leaves room for that lag
+// while still allowing normal close-range combat. The tracking range itself
+// is unchanged and may be much larger than this attack cap.
+constexpr float kSafeAttackReach = 2.75f;
+constexpr float kSafeAttackCenterXZ = 2.85f;
 
 float clampf(float value, float minValue, float maxValue) {
   return std::max(minValue, std::min(maxValue, value));
@@ -938,7 +938,8 @@ void AimAssist::updateVisual(float dt) {
     s_diagDtCount = 0;
     aimbot::diagLog(kTag,
         "diag t=%lld player=%p view=(%.1f,%.1f) eye=(%.2f,%.2f,%.2f) "
-        "actors=%zu trigger=%d range=%.2f target=%p onTarget=%d gm=%p "
+        "actors=%zu trigger=%d triggerRange=%.2f aimRange=%.2f "
+        "target=%p onTarget=%d gm=%p "
         "dt=%.4f fps=%.1f fast=%d legit=%d smooth=%.1f fastTime=%.1f "
         "maxSpeed=%.0f strength=%.0f",
         static_cast<long long>(nowMs()), player,
@@ -947,6 +948,7 @@ void AimAssist::updateVisual(float dt) {
         static_cast<double>(eyeNow.y), static_cast<double>(eyeNow.z),
         m_actors.size(), settings.triggerBot ? 1 : 0,
         static_cast<double>(settings.triggerRange),
+        static_cast<double>(settings.range),
         m_triggerActor.load(std::memory_order_acquire),
         m_onTarget.load(std::memory_order_acquire) ? 1 : 0,
         m_bridge.getGameMode(),
@@ -4113,6 +4115,14 @@ bool AimAssist::allowManualAttack(void *actor) {
                       static_cast<double>(centerXZ), actor);
     }
     return false;
+  }
+  static uint64_t s_allowLog = 0;
+  if ((++s_allowLog % 8) == 1) {
+    aimbot::diagLog(kTag,
+                    "manual attack allowed: reach=%.3f centerXZ=%.3f "
+                    "actor=%p",
+                    static_cast<double>(reach),
+                    static_cast<double>(centerXZ), actor);
   }
   return true;
 }
