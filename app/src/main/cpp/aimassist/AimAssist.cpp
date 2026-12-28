@@ -45,6 +45,15 @@ float clampf(float value, float minValue, float maxValue) {
 
 // v40: 0 at vanilla reach (3 blocks), 1 at 5+ blocks. Used only by AimAssist
 // to make out-of-reach targets much less machine-like than close combat.
+// Stable block-distance metric: horizontal distance between player feet.
+// Vertical motion (jumping, crouching, stairs) must not shrink/grow or reset
+// the configured range; exactly settings.range is honored in XZ.
+float horizontalRangeXZ(const Vec3 &a, const Vec3 &b) {
+  const float dx = a.x - b.x;
+  const float dz = a.z - b.z;
+  return std::sqrt(dx * dx + dz * dz);
+}
+
 float farRangeT(float distance) {
   return clampf((distance - kVanillaAttackReach) / 2.0f, 0.0f, 1.0f);
 }
@@ -1106,13 +1115,21 @@ void AimAssist::updateVisual(float dt) {
   const Angles latest = calculateAnglesToPoint(m_target.point);
   m_target.yaw = latest.yaw;
   m_target.pitch = latest.pitch;
-  const float dxTarget = m_target.point.x - m_eye.x;
-  const float dyTarget = m_target.point.y - m_eye.y;
-  const float dzTarget = m_target.point.z - m_eye.z;
-  m_target.distance = std::sqrt(dxTarget * dxTarget + dyTarget * dyTarget +
-                                dzTarget * dzTarget);
-  // v39: hard configured range. No +1.5 block grace: once the target is
-  // farther than the selected range the assist must stop aiming at it.
+  // Stable range: horizontal feet-to-feet distance. Jumping/crouching moves
+  // the eye and chest aim point vertically but must not change the configured
+  // block limit or reset the target at the edge.
+  {
+    Vec3 localPos{};
+    if (!m_bridge.getPosition(player, localPos)) {
+      localPos = {m_eye.x, m_eye.y - 1.62f, m_eye.z};
+    }
+    Vec3 targetPos{};
+    if (!m_bridge.getPosition(m_target.actor, targetPos)) {
+      clearTarget();
+      return;
+    }
+    m_target.distance = horizontalRangeXZ(targetPos, localPos);
+  }
   if (m_target.distance > settings.range) {
     clearTarget();
     return;
@@ -1600,6 +1617,10 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
     return;
   }
   m_eye = eye;
+  Vec3 localPos{};
+  if (!m_bridge.getPosition(player, localPos)) {
+    localPos = {eye.x, eye.y - 1.62f, eye.z};
+  }
 
   if (!actorsAlreadyFilled) {
     m_bridge.fillNearbyActors(player, settings.range, m_actors);
@@ -1696,10 +1717,7 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
     const float deltaPitch = angles.pitch - localPitch;
     const float angular =
         std::sqrt(deltaYaw * deltaYaw + deltaPitch * deltaPitch);
-    const float dx = point.x - eye.x;
-    const float dy = point.y - eye.y;
-    const float dz = point.z - eye.z;
-    const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+    const float distance = horizontalRangeXZ(targetPosition, localPos);
 
     if (distance > settings.range) continue;
     // An already engaged target is never dropped for leaving the acquisition
@@ -1772,10 +1790,7 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
     Vec3 lockPos{};
     const bool havePos = m_bridge.getPosition(m_target.actor, lockPos);
     if (allowed && havePos) {
-      const float dx = lockPoint.x - eye.x;
-      const float dy = lockPoint.y - eye.y;
-      const float dz = lockPoint.z - eye.z;
-      const float lockDist = std::sqrt(dx * dx + dy * dy + dz * dz);
+      const float lockDist = horizontalRangeXZ(lockPos, localPos);
       const bool alive = gameecs::readHealth(m_target.actor) > 0.05f;
       const bool los = m_bridge.hasLineOfSight(player, eye, lockPoint);
       if (alive && lockDist <= lockRange && los) {
@@ -2126,11 +2141,16 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
     // реально в пределах настроенной дистанции и видима.
     const Vec3 stillPoint =
         getTargetPoint(m_target.actor, settings.targetBone, settings.triggerBot);
-    const float sdx = stillPoint.x - eye.x;
-    const float sdy = stillPoint.y - eye.y;
-    const float sdz = stillPoint.z - eye.z;
+    Vec3 localPos{};
+    if (!m_bridge.getPosition(player, localPos)) {
+      localPos = {eye.x, eye.y - 1.62f, eye.z};
+    }
+    Vec3 stillPos{};
+    const bool haveStillPos =
+        m_bridge.getPosition(m_target.actor, stillPos);
     const float stillDist =
-        std::sqrt(sdx * sdx + sdy * sdy + sdz * sdz);
+        haveStillPos ? horizontalRangeXZ(stillPos, localPos)
+                     : FLT_MAX;
     if (stillDist <= settings.range &&
         m_bridge.hasLineOfSight(player, eye, stillPoint)) {
       --m_targetGrace;
