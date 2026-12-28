@@ -30,14 +30,14 @@ constexpr float kDegToRad = kPi / 180.0f;
 constexpr float kMaxDt = 0.05f;
 // Vanilla Bedrock attack reach is 3.0 blocks from the eyes.
 constexpr float kVanillaAttackReach = 3.0f;
-// v47: keep a real margin below vanilla reach. The server validates the
-// attack against its own (slightly older, tick-sampled) player/target
-// positions; v42's 2.99 cap produced several hits at the boundary and bans
-// after a few manual/TriggerBot hits. 2.75/2.85 leaves room for that lag
-// while still allowing normal close-range combat. The tracking range itself
-// is unchanged and may be much larger than this attack cap.
-constexpr float kSafeAttackReach = 2.75f;
-constexpr float kSafeAttackCenterXZ = 2.85f;
+// v42: exactly vanilla reach. The target's horizontal center may be up to
+// 3.0 blocks away, and the attack ray/hit point are limited to 3.0 with a
+// 1 cm float guard. Attacks beyond 3.0 are never generated, regardless of
+// the AimAssist tracking range. Both the committed and live rotation rays
+// must hit the real hitbox, which keeps manual-like 3.0 hits and TriggerBot
+// hits aligned with the server view (no rotation/range desync).
+constexpr float kSafeAttackReach = kVanillaAttackReach - 0.01f;
+constexpr float kSafeAttackCenterXZ = kVanillaAttackReach;
 
 float clampf(float value, float minValue, float maxValue) {
   return std::max(minValue, std::min(maxValue, value));
@@ -1656,6 +1656,12 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
   // crosshair. This removes the "camera turns to someone I never looked at"
   // behavior that both heuristic and ML checks classify as aimbot.
   const int64_t combatNow = nowMs();
+  const int64_t manualAt =
+      m_manualAttackMs.load(std::memory_order_acquire);
+  void *manualActor = m_manualActor.load(std::memory_order_acquire);
+  const bool manualFocusFresh =
+      manualActor && manualAt != 0 && combatNow >= manualAt &&
+      combatNow - manualAt <= 400;
   const bool inCombat =
       m_lastCombatMs != 0 && combatNow >= m_lastCombatMs &&
       combatNow - m_lastCombatMs < 3200;
@@ -1695,6 +1701,13 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
                        ? m_triggerActor.load(std::memory_order_acquire)
                        : nullptr;
   Target triggerTarget{};
+  Target focusTarget{};
+  float focusEntry = FLT_MAX;
+  int focusPriority = 0;
+  ViewAngles crossView{};
+  crossView.pitch = localPitch;
+  crossView.yaw = localYaw;
+  const Vec3 crossDir = directionFromAngles(crossView);
 
   for (void *actor : m_actors) {
     if (!actor || actor == player) continue;
@@ -1722,27 +1735,34 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
     const float distance = horizontalRangeXZ(targetPosition, localPos);
 
     if (distance > settings.range) continue;
-    // An already engaged target is never dropped for leaving the acquisition
-    // cone: lock is 360 and only ends when the target dies, disappears or
-    // leaves range. Acquisition still uses the attention cone.
+    // An already engaged target is held within a forward cone, never by a
+    // blind 360-degree lock: chasing an actor behind the player is both bad
+    // aiming and the strongest rotation marker. Acquisition uses the
+    // attention cone.
     const bool keepLocked = settings.targetLock && current.actor &&
                             actor == current.actor;
-    // v40: beyond vanilla reach the assist must not act like a magnet. A
-    // distant actor is only picked up when already close to the crosshair,
-    // and an engaged distant target is dropped if it leaves the forward view
-    // instead of turning the camera 180 degrees toward it.
-    if (distance > kVanillaAttackReach) {
-      // v46: far targets are a glance, not a magnet. Acquisition starts only
-      // near the crosshair and the hold cone closes to 20 degrees at 5+
-      // blocks, so a real tracking lapse lets the target leave the cone and
-      // break the lock instead of re-centering it forever.
+    const bool manualFocusActor = manualFocusFresh && actor == manualActor;
+    // v48: far tracking follows the same forward lock cone. The v46 twenty
+    // degree hold cone was so narrow that a real tracking error dropped the
+    // lock and later re-acquired with a snap; the cone now closes smoothly
+    // from 80 degrees at 3 blocks to 20 degrees at 5+ blocks.
+    {
       const float farT = farRangeT(distance);
-      const float farAcquire = 28.0f - 14.0f * farT;
-      const float farHold = 50.0f - 30.0f * farT;
-      const float farCone = keepLocked ? farHold : farAcquire;
-      if (angular > std::min(assistFov, farCone)) continue;
-    } else if (assistFov < 359.5f && angular > assistFov && !keepLocked) {
-      continue;
+      if (manualFocusActor) {
+        // The actor the player just hit is the target even if the idle
+        // attention cone narrowed, but never beyond the forward lock cone.
+        const float manualCone =
+            std::min(std::max(assistFov, 80.0f), 80.0f - 60.0f * farT);
+        if (angular > manualCone) continue;
+      } else if (keepLocked) {
+        const float holdCone = std::min(assistFov, 80.0f - 60.0f * farT);
+        if (angular > holdCone) continue;
+      } else if (distance > kVanillaAttackReach) {
+        const float farAcquire = 28.0f - 14.0f * farT;
+        if (angular > std::min(assistFov, farAcquire)) continue;
+      } else if (assistFov < 359.5f && angular > assistFov) {
+        continue;
+      }
     }
 
     // Не наводимся/не выбираем цель сквозь блоки.
@@ -1763,6 +1783,37 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
     if (hitActor && actor == hitActor) {
       triggerTarget = candidate;
     }
+    // Any actor actually under the live crosshair ray is the focus target,
+    // even with TriggerBot disabled. Without this, a manual click can hit the
+    // actor under the crosshair while the locked AimAssist target is someone
+    // else (or behind the camera), producing the wrong rotation at the hit.
+    {
+      int priority = 0;
+      float entry = FLT_MAX;
+      if (manualFocusActor) {
+        priority = 2;
+        entry = 0.0f;
+      } else {
+        Aabb crossBox{};
+        if (m_bridge.getActorBounds(actor, crossBox)) {
+          float crossIn = 0.0f;
+          float crossOut = 0.0f;
+          if (rayBoxInterval(eye, crossDir, crossBox, crossIn, crossOut) &&
+              crossOut > 0.0f) {
+            priority = 1;
+            entry = std::max(crossIn, 0.0f);
+          }
+        }
+      }
+      if (priority > focusPriority ||
+          (priority == focusPriority && priority > 0 &&
+           (entry < focusEntry ||
+            (entry == focusEntry && angular < focusTarget.angle)))) {
+        focusTarget = candidate;
+        focusEntry = entry;
+        focusPriority = priority;
+      }
+    }
 
     if (actor == current.actor) {
       current = candidate;
@@ -1778,10 +1829,10 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
   }
 
   // Hard engagement lock. While the current target is alive, visible and
-  // inside targetLockRange, keep aiming at it even if it left the FOV cone
-  // (e.g. ran behind the player) and even if another actor is under the
-  // crosshair. This both stops accidental target stealing and makes the
-  // camera turn around when an opponent runs behind the back.
+  // inside its forward lock cone, keep aiming at it. v48: the lock yields
+  // immediately when TriggerBot or the live crosshair ray points at another
+  // actor, and it no longer turns the camera around toward an actor that ran
+  // behind the player.
   // currentInList обязателен: если цель умерла/выгрузилась, m_target.actor —
   // висячий указатель, и readHealth() уходил в освобождённый ECS-реестр
   // (SIGSEGV ровно в момент добивания цели).
@@ -1807,14 +1858,17 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
         const float ly = shortestDelta(localYaw, a.yaw);
         const float lp = a.pitch - localPitch;
         const float lockAng = std::sqrt(ly * ly + lp * lp);
-        // Locked engagement is 360 within melee reach. v40: a target farther
-        // than 3 blocks is only held while it stays in the forward cone; no
-        // 180-degree turn toward a distant actor.
+        // v48: hold every locked target inside the same forward cone.
+        // A 360-degree melee lock turned the camera to an actor behind the
+        // player and ignored whoever was actually under the crosshair; a
+        // 180-degree snap is also the clearest server rotation marker.
         const float lockCone =
-            lockDist > kVanillaAttackReach
-                ? 50.0f - 30.0f * farRangeT(lockDist)
-                : 359.5f;
-        if (lockAng <= lockCone) {
+            std::min(assistFov, 80.0f - 60.0f * farRangeT(lockDist));
+        if ((triggerTarget.valid && triggerTarget.actor != m_target.actor) ||
+            (focusTarget.valid && focusTarget.actor != m_target.actor)) {
+          lockBroken = true;
+        }
+        if (lockAng <= lockCone && !lockBroken) {
         Target locked{};
         locked.actor = m_target.actor;
         locked.point = lockPoint;
@@ -1987,16 +2041,20 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
     }
   }
 
-  // Приоритет цели триггера: не даём aim assist увести прицел с хитбокса.
+  // Приоритет цели под прицелом: TriggerBot и ручной удар должны вести
+  // наведение, а не старая заблокированная цель.
   const bool triggerOverride = triggerTarget.valid;
+  const bool focusOverride = !triggerOverride && focusTarget.valid;
   if (triggerOverride) {
     chosen = triggerTarget;
+  } else if (focusOverride) {
+    chosen = focusTarget;
   }
 
   // Target lock: удерживаем выбранную цель, пока она валидна. Быстрое
   // переключение остаётся только когда прицел стоит точно на другой цели.
   if (settings.targetLock && currentStillValid && !triggerOverride &&
-      !lockBroken) {
+      !focusOverride && !lockBroken) {
     // Hard lock while the target is alive and visible. The only legitimate
     // switch is the TriggerBot ray picking a different actor (handled above),
     // or the current target becoming invalid. Angle-based switching between
@@ -2005,9 +2063,10 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
     chosen = current;
   }
 
-  bool better = triggerOverride;
+  bool better = triggerOverride || focusOverride;
   bool directHit = false;
-  if (!triggerOverride && currentStillValid && chosen.valid) {
+  if (!triggerOverride && !focusOverride && currentStillValid &&
+      chosen.valid) {
     if (chosen.actor != current.actor) {
       const float hitDeg = clampf(m_sessDirectHitDeg, 0.7f, 2.8f);
       const float t = clampf(
@@ -2108,6 +2167,20 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
 
   if (chosen.valid) {
     const bool switched = chosen.actor != m_target.actor;
+    if (switched && aimbot::diagLogActive()) {
+      const char *why =
+          triggerOverride
+              ? "trigger"
+              : (focusOverride
+                     ? (focusPriority == 2 ? "manual" : "crosshair")
+                     : (lockBroken ? "lock_break" : "select"));
+      aimbot::diagLog(kTag,
+                      "target switch actor=%p from=%p reason=%s angle=%.2f "
+                      "dist=%.2f",
+                      chosen.actor, m_target.actor, why,
+                      static_cast<double>(chosen.angle),
+                      static_cast<double>(chosen.distance));
+    }
     m_target = chosen;
     if (switched) {
       // Не переносим скорость с прошлой цели: иначе рывок на переключении.
@@ -2420,7 +2493,8 @@ void AimAssist::kaHumanReset() {
   m_swingWasActive = false;
   m_swingLastTicks = 0;
   m_lastModuleAttackMs = 0;
-  m_manualAttackMs = 0;
+  m_manualAttackMs.store(0, std::memory_order_release);
+  m_manualActor.store(nullptr, std::memory_order_release);
   m_manualHoldUntilMs = 0;
   m_manualHoldActive = false;
 }
@@ -4128,16 +4202,18 @@ bool AimAssist::allowManualAttack(void *actor) {
 }
 
 void AimAssist::noteManualAttack(void *actor) {
-  (void)actor;
   const int64_t now = nowMs();
   // One manual attack can pass through more than one native attack wrapper;
   // coalesce same-tick callbacks without suppressing genuine repeated clicks.
-  if (m_manualAttackMs != 0 && now >= m_manualAttackMs &&
-      now - m_manualAttackMs < 12) {
+  const int64_t prevManualMs =
+      m_manualAttackMs.load(std::memory_order_acquire);
+  if (prevManualMs != 0 && now >= prevManualMs &&
+      now - prevManualMs < 12) {
     return;
   }
   if (!m_triggerRngReady) triggerSeedRng();
-  m_manualAttackMs = now;
+  m_manualActor.store(actor, std::memory_order_release);
+  m_manualAttackMs.store(now, std::memory_order_release);
   m_lastCombatMs = now;
   m_manualHoldUntilMs = now + triggerRandomInt(85, 180);
   // Cancel a queued module hit and keep the trigger/killaura off the manual

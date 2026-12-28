@@ -701,7 +701,8 @@ private:
   bool m_swingWasActive = false;
   int32_t m_swingLastTicks = 0;
   int64_t m_lastModuleAttackMs = 0;
-  int64_t m_manualAttackMs = 0;
+  std::atomic<int64_t> m_manualAttackMs{0};
+  std::atomic<void *> m_manualActor{nullptr};
   int64_t m_manualHoldUntilMs = 0;
   bool m_manualHoldActive = false;
   // Last time the user or a module landed an attack. A wide attention cone
