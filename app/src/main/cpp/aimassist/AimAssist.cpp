@@ -4071,6 +4071,43 @@ bool AimAssist::readLocalSwing(bool &active, int32_t &ticks) const {
   return true;
 }
 
+bool AimAssist::allowManualAttack(void *actor) {
+  if (!actor) return true;
+  const Settings settings = getSettings();
+  if (!settings.antiCheatMode) return true;
+  if (!m_enabled.load(std::memory_order_acquire) && !settings.triggerBot &&
+      !settings.killaura) {
+    return true;
+  }
+  void *player = m_bridge.getLocalPlayer();
+  if (!player || actor == player) return true;
+  const bool playerActor = m_bridge.isPlayer(actor);
+  if (playerActor ? !settings.targetPlayers : !settings.targetMobs) {
+    return true;
+  }
+  if (playerActor && Esp::instance().isFriend(actor)) return true;
+  Vec3 eye{};
+  if (!m_bridge.getEyePosition(player, eye)) return true;
+  Aabb box{};
+  if (!m_bridge.getActorBounds(actor, box)) return true;
+  const float reach = kaReach(eye, box);
+  const float cx = (box.min.x + box.max.x) * 0.5f - eye.x;
+  const float cz = (box.min.z + box.max.z) * 0.5f - eye.z;
+  const float centerXZ = std::sqrt(cx * cx + cz * cz);
+  if (reach > kSafeAttackReach || centerXZ > kSafeAttackCenterXZ) {
+    static uint64_t s_blockLog = 0;
+    if ((++s_blockLog % 8) == 1) {
+      aimbot::diagLog(kTag,
+                      "manual attack blocked: reach=%.3f centerXZ=%.3f "
+                      "actor=%p",
+                      static_cast<double>(reach),
+                      static_cast<double>(centerXZ), actor);
+    }
+    return false;
+  }
+  return true;
+}
+
 void AimAssist::noteManualAttack(void *actor) {
   (void)actor;
   const int64_t now = nowMs();

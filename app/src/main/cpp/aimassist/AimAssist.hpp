@@ -350,6 +350,9 @@ public:
   // native trigger still performs target/LOS/timing checks.
   void setExternalAttack(bool enabled);
   // Настоящий удар игрока, замеченный хуком GameMode::attack (не наш вызов).
+  // Returns false when the manual attack is beyond the safe 3-block envelope;
+  // the detour then cancels it before it reaches the server (no reach ban).
+  bool allowManualAttack(void *actor);
   void noteManualAttack(void *actor);
   uint32_t consumeTapRequest();
   void notifyExternalTapResult(bool sent);

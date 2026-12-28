@@ -1466,6 +1466,9 @@ int attackImplDetour(void *gm, void *actor, int actionType, const void *pos) {
   // anything else with actionType Attack is the user's own transaction and
   // must put TriggerBot/Killaura on hold before the next tick can fire.
   if (g_moduleAttackDepth == 0 && actionType == offsets::kGameModeActionAttack) {
+    if (!AimAssist::instance().allowManualAttack(actor)) {
+      return 0;
+    }
     AimAssist::instance().noteManualAttack(actor);
   }
   // Игра сама передаёт в 0x1009cba4 валидный GameMode (x0) при каждом ударе.
