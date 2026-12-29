@@ -1737,12 +1737,13 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
 
     if (distance > settings.range) continue;
 
-    // v51: strong aimbot inside melee reach (<= 3 blocks), with forward-cone
-    // acquisition instead of crosshair-only. Logs from v49 showed that far
-    // (>3) autonomous turns and manual hits during an unsynced turn were the
-    // ban vectors; those guards stay. Near-range acquisition is capped to a
-    // forward cone so the camera still aims itself, but never turns to an
-    // actor behind or far off-screen.
+    // v52: roll back the v50/v51 acquisition restrictions. AimAssist again
+    // acquires autonomously through its normal attention cone (76 deg in
+    // combat / 38 deg idle), exactly like the older strong profile. The far
+    // (>3 blocks) branch stays crosshair-only because a melee attack cannot
+    // land there and the v49 log showed those turns were the ban vector.
+    // The bypasses from v50 remain: manual attacks are checked against the
+    // committed PlayerAuthInput, and there is no post-click camera freeze.
     Aabb crossBox{};
     float crossIn = 0.0f;
     float crossOut = 0.0f;
@@ -1756,8 +1757,6 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
     const bool manualFocusActor = manualFocusFresh && actor == manualActor;
     const float farT = farRangeT(distance);
     if (settings.antiCheatMode && farActor) {
-      // More than vanilla reach: no free acquisition or hold. The attack
-      // cannot land there anyway and server rotation checks see the turn.
       if (!onCrosshair) continue;
     } else if (manualFocusActor) {
       const float manualCone =
@@ -1767,19 +1766,12 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
     } else if (keepLocked) {
       const float holdCone =
           settings.antiCheatMode
-              ? std::min(assistFov, 25.0f)
+              ? std::min(assistFov, 80.0f)
               : std::min(assistFov, 80.0f - 60.0f * farT);
       if (angular > holdCone) continue;
     } else if (settings.antiCheatMode) {
-      // Near range: aimbot acquisition in a forward cone. In combat allow a
-      // moderate cone; idle is tighter so it does not turn to an unrelated
-      // player. Non-anti-cheat mode keeps the full assistFov cone.
-      const float acquireCone = inCombat ? 20.0f : 10.0f;
+      // Near range: full attention-cone acquisition (76/38 degrees).
       if (assistFov < 359.5f && angular > assistFov) continue;
-      if (angular > acquireCone) continue;
-    } else if (farActor) {
-      const float farAcquire = 28.0f - 14.0f * farT;
-      if (angular > std::min(assistFov, farAcquire)) continue;
     } else if (assistFov < 359.5f && angular > assistFov) {
       continue;
     }
@@ -1879,12 +1871,12 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
             farAntiCheat
                 ? std::min(assistFov, 6.0f)
                 : (settings.antiCheatMode
-                       ? std::min(assistFov, 25.0f)
+                       ? std::min(assistFov, 80.0f)
                        : std::min(assistFov,
                                   80.0f - 60.0f * farRangeT(lockDist)));
         // Far hard lock follows the crosshair-only policy of the candidate
-        // loop. Near range keeps a forward cone so the aimbot can hold a
-        // nearby target without turning around.
+        // loop. Near range keeps the full forward cone so the aimbot holds a
+        // nearby target normally.
         bool crosshairHit = true;
         if (farAntiCheat) {
           Aabb lockBox{};
