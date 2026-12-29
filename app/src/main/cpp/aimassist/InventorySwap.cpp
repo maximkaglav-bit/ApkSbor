@@ -177,6 +177,7 @@ struct PendingSwap {
   int secondCount = 0;
   int32_t firstNet = 0;
   int32_t secondNet = 0;
+  bool secondOccupiedBefore = false;
   int32_t request = 0;
   int64_t begunAt = 0;
   int64_t started = 0;
@@ -277,7 +278,26 @@ struct SprintHold {
 
 SprintHold g_sprintHold;
 std::thread::id g_gameThread{};
-int32_t g_nextRequest = -1500000001;
+int32_t g_nextRequest = -3;
+// Every ItemStackRequest on the wire shares one descending negative-odd
+// sequence. The real client starts at -3 and steps by -2; our old synthetic
+// -1500000001 range was a trivial "auto swap" signature. Native requests are
+// observed on outgoing 0x93 packets so our request id stays contiguous with
+// them; if a native request would collide with an id we already used, its id
+// is moved forward and remapped on the response.
+int32_t g_lastWireRequest = -1;
+struct PatchedNativeRequest {
+  int32_t wire = 0;
+  int32_t original = 0;
+  int64_t expires = 0;
+};
+std::unordered_map<int32_t, PatchedNativeRequest> g_patchedNativeResponses;
+struct PatchedPacketId {
+  int32_t wire = 0;
+  int32_t original = 0;
+  int64_t at = 0;
+};
+std::unordered_map<uintptr_t, PatchedPacketId> g_patchedPacketIds;
 bool g_hooksInstalled = false;
 bool g_hooksReady = false;
 
@@ -300,9 +320,10 @@ int64_t nowMs() {
 }
 
 int32_t allocateRequestId() {
-  const int32_t id = g_nextRequest;
-  g_nextRequest -= 2;
-  if (g_nextRequest < -2000000000) g_nextRequest = -1500000001;
+  const int32_t id =
+      (g_lastWireRequest == -1) ? -3 : (g_lastWireRequest - 2);
+  g_lastWireRequest = id;
+  g_nextRequest = id - 2;
   return id;
 }
 
@@ -2751,9 +2772,22 @@ bool suppressIncomingResponse(void *packet) {
       failed = true;
       break;
     }
-    const int32_t request = *reinterpret_cast<const int32_t *>(data + 0x10);
-    const bool current = haveCurrent && request == g_pending.request;
-    const bool retired = request != 0 && isRetired(request, now);
+    const int32_t wireRequest =
+        *reinterpret_cast<const int32_t *>(data + 0x10);
+    int32_t nativeOriginal = 0;
+    bool nativePatched = false;
+    auto patched = g_patchedNativeResponses.find(wireRequest);
+    if (patched != g_patchedNativeResponses.end()) {
+      nativePatched = true;
+      nativeOriginal = patched->second.original;
+      g_patchedNativeResponses.erase(patched);
+      std::memcpy(data + 0x10, &nativeOriginal, sizeof(nativeOriginal));
+    }
+    const int32_t request = nativePatched ? nativeOriginal : wireRequest;
+    const bool current = !nativePatched && haveCurrent &&
+                         request == g_pending.request;
+    const bool retired = !nativePatched && request != 0 &&
+                         isRetired(request, now);
     if (current) {
       applyResponseEntry(data, now);
       if (g_pending.active && g_pending.request == request &&
@@ -2762,10 +2796,17 @@ bool suppressIncomingResponse(void *packet) {
       }
     }
     if (current || retired) continue;
-    if (write != entry &&
-        !aimbot::mem::write(write, data, sizeof(data))) {
-      failed = true;
-      break;
+    if (write != entry) {
+      if (!aimbot::mem::write(write, data, sizeof(data))) {
+        failed = true;
+        break;
+      }
+    } else if (nativePatched) {
+      if (!aimbot::mem::write(entry + 0x10, &nativeOriginal,
+                              sizeof(nativeOriginal))) {
+        failed = true;
+        break;
+      }
     }
     write += 0x30;
   }
@@ -2836,20 +2877,12 @@ bool submitPendingRequestLocked() {
       if (secondSnap->count > 0) task.secondCount = secondSnap->count;
     }
     if (task.kind == Pending::On && firstSnap && firstSnap->present) {
-      bool identityVerified = false;
-      if (!task.sourceItemId.empty()) {
-        std::string currentId = canonicalItemId(firstSnap->name);
-        if (currentId.empty()) currentId = normalizeName(firstSnap->name);
-        if (!currentId.empty()) {
-          if (currentId != task.sourceItemId) {
-            diagLog(kTag, "submit: source slot item changed %s -> %s",
-                    task.sourceItemId.c_str(), currentId.c_str());
-            return false;
-          }
-          identityVerified = true;
-        }
-      }
-      if (!identityVerified && !g_pendingSide.empty()) {
+      // Custom items can report different identifiers before and after the
+      // inventory snapshot (e.g. klovr_gi:f0p4 vs item.cxk:az8bn for the same
+      // display name). The old exact-id comparison aborted a valid swap and
+      // triggered a retry with stale stack ids. Match the configured display
+      // name/fragment instead.
+      if (!g_pendingSide.empty()) {
         const std::string &key = g_pendingSide == "A" ? g_itemA : g_itemB;
         if (!key.empty() && !serverStackHasFragment(*firstSnap, key)) {
           diagLog(kTag, "submit: source slot no longer matches %s",
@@ -2857,6 +2890,10 @@ bool submitPendingRequestLocked() {
           return false;
         }
       }
+    }
+    if (task.secondOccupiedBefore && task.secondNet <= 0) {
+      diagLog(kTag, "submit: destination item has no server stack id");
+      return false;
     }
   }
 
@@ -3237,7 +3274,15 @@ bool resolveScanLocked(PendingSwap &task) {
   task.sourceItemId = canonicalItemId(identity);
   if (task.sourceItemId.empty()) task.sourceItemId = normalizeName(identity);
   int32_t firstNet = sourceSnap && sourceSnap->present ? sourceSnap->netId : 0;
-  int32_t secondNet = destSnap && destSnap->present ? destSnap->netId : 0;
+  int32_t secondNet = task.secondNet;
+  const uint64_t offhandBaseSeq =
+      std::max(g_session.openSnapshotSeq, task.freshBaseSeq);
+  const bool offhandRefreshed = g_offhandSnapshotSeq > offhandBaseSeq;
+  if (destSnap && destSnap->present) {
+    secondNet = destSnap->netId;
+  } else if (offhandRefreshed || !task.secondOccupiedBefore) {
+    secondNet = 0;
+  }
   int32_t localNet = 0;
   if (firstNet <= 0 && serverStackId(sourceStack, localNet)) firstNet = localNet;
   localNet = 0;
@@ -3247,9 +3292,11 @@ bool resolveScanLocked(PendingSwap &task) {
   task.firstCount = sourceSnap && sourceSnap->present && sourceSnap->count > 0
                         ? sourceSnap->count
                         : stackCount(sourceStack);
-  task.secondCount = destSnap && destSnap->present && destSnap->count > 0
-                         ? destSnap->count
-                         : stackCount(destStack);
+  if (destSnap && destSnap->present) {
+    task.secondCount = destSnap->count;
+  } else if (offhandRefreshed || !task.secondOccupiedBefore) {
+    task.secondCount = 0;
+  }
   g_pendingSide = side;
   diagLog(kTag,
           "resolve: slot=%d side=%s firstnet=%d firstc=%d secondnet=%d "
@@ -3535,7 +3582,8 @@ bool snapshotFreshForTask(const PendingSwap &task) {
   };
   const bool offhandFresh = g_offhandSnapshotSeq > baseSeq;
   const bool destOccupied =
-      task.secondNet > 0 || task.secondCount > 0;
+      task.secondOccupiedBefore || task.secondNet > 0 ||
+      task.secondCount > 0;
   if (task.kind == Pending::On) {
     return slotFresh(task.sourceSlot) && (!destOccupied || offhandFresh);
   }
@@ -3875,6 +3923,7 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
   if (destSnap && destSnap->present && destSnap->count > 0) {
     task.secondCount = destSnap->count;
   }
+  task.secondOccupiedBefore = task.secondNet > 0 || task.secondCount > 0;
   task.started = nowMs();
   task.begunAt = task.started;
   task.settleSince = task.started;
@@ -4057,13 +4106,66 @@ void noteNativeOutgoing(void *packet) {
   if (id == 0x93) {
     uintptr_t dataBegin = 0;
     aimbot::mem::read(reinterpret_cast<uintptr_t>(packet) + 0x30, dataBegin);
-    if (dataBegin) {
-      uint8_t requestIdBytes[4]{};
-      if (aimbot::mem::read(dataBegin + 0x08, requestIdBytes,
-                            sizeof(requestIdBytes))) {
-        diagLog(kTag, "out93 id=%d",
-                *reinterpret_cast<int32_t *>(requestIdBytes));
+    if (!dataBegin) return;
+    int32_t requestId = 0;
+    if (!aimbot::mem::read(dataBegin + 0x08, requestId) || requestId == 0) {
+      return;
+    }
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    const int64_t now = nowMs();
+    for (auto it = g_patchedPacketIds.begin();
+         it != g_patchedPacketIds.end();) {
+      if (now - it->second.at > 30000) {
+        it = g_patchedPacketIds.erase(it);
+      } else {
+        ++it;
       }
+    }
+    for (auto it = g_patchedNativeResponses.begin();
+         it != g_patchedNativeResponses.end();) {
+      if (it->second.expires <= now) {
+        it = g_patchedNativeResponses.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    // send/sendTo/sendToServer all see the same packet object. The second
+    // hook pass must not treat the already rewritten id as a new collision.
+    auto seen = g_patchedPacketIds.find(dataBegin);
+    if (seen != g_patchedPacketIds.end() &&
+        seen->second.wire == requestId) {
+      return;
+    }
+    // A new login restarts the native sequence around -3. Detect that jump
+    // instead of treating it as a collision and pushing it further down.
+    if (g_lastWireRequest != -1 &&
+        requestId > g_lastWireRequest + 2) {
+      diagLog(kTag, "out93 session reset id=%d", requestId);
+      g_patchedNativeResponses.clear();
+      g_patchedPacketIds.clear();
+      g_lastWireRequest = requestId;
+      g_nextRequest = requestId - 2;
+      return;
+    }
+    if (g_lastWireRequest == -1) {
+      g_lastWireRequest = requestId;
+      g_nextRequest = requestId - 2;
+      diagLog(kTag, "out93 id=%d", requestId);
+      return;
+    }
+    if (requestId >= g_lastWireRequest) {
+      const int32_t wire = allocateRequestId();
+      if (!aimbot::mem::write(dataBegin + 0x08, &wire, sizeof(wire))) {
+        diagLog(kTag, "out93 id=%d patch write failed", requestId);
+        return;
+      }
+      g_patchedNativeResponses[wire] = {wire, requestId, now + 30000};
+      g_patchedPacketIds[dataBegin] = {wire, requestId, now};
+      diagLog(kTag, "out93 id=%d patched=%d", requestId, wire);
+    } else {
+      g_lastWireRequest = requestId;
+      g_nextRequest = requestId - 2;
+      diagLog(kTag, "out93 id=%d", requestId);
     }
     return;
   }
