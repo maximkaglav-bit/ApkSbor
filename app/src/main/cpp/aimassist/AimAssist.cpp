@@ -1113,34 +1113,6 @@ void AimAssist::updateVisual(float dt) {
     const float leadCap = clampf(m_sessLeadClamp, 0.055f, 0.19f) * leadFar;
     goalPoint.y += clampf(m_pointVy * leadT, -leadCap, leadCap);
   }
-  if (settings.antiCheatMode) {
-    // If the crosshair is already inside the hitbox but the configured bone
-    // point is far from it (v49 log: angle=7.86 while the ray hit the box),
-    // aim at the ray hit instead of snapping to another body part. Server
-    // rotation models read that snap as aimbot; a human does not jump from
-    // legs to chest while already touching the target.
-    Aabb aimBox{};
-    ViewAngles aimView{};
-    float aimIn = 0.0f;
-    float aimOut = 0.0f;
-    if (m_bridge.getViewAngles(player, aimView) &&
-        m_bridge.getActorBounds(m_target.actor, aimBox)) {
-      const Vec3 aimDir = directionFromAngles(aimView);
-      if (rayBoxInterval(m_eye, aimDir, aimBox, aimIn, aimOut) &&
-          aimOut > 0.0f) {
-        const Angles goalAngles = calculateAnglesToPoint(goalPoint);
-        const float dy = shortestDelta(aimView.yaw, goalAngles.yaw);
-        const float dp = goalAngles.pitch - aimView.pitch;
-        if (std::sqrt(dy * dy + dp * dp) > 3.0f) {
-          const float t =
-              clampf((std::max(aimIn, 0.0f) + std::max(aimOut, 0.0f)) * 0.5f,
-                     0.05f, 32.0f);
-          goalPoint = {m_eye.x + aimDir.x * t, m_eye.y + aimDir.y * t,
-                       m_eye.z + aimDir.z * t};
-        }
-      }
-    }
-  }
   m_target.point = goalPoint;
   const Angles latest = calculateAnglesToPoint(m_target.point);
   m_target.yaw = latest.yaw;
@@ -1765,12 +1737,12 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
 
     if (distance > settings.range) continue;
 
-    // v50: even at 3 blocks the server sees autonomous rotation if the
-    // assist chooses a target the player is not aiming at. Logs from v49
-    // showed reason=select at 16-21 degrees while aimRange=3. Under the
-    // anti-cheat profile assist is now crosshair-only at every distance: the
-    // live ray must already intersect the actor's hitbox. Non-anti-cheat mode
-    // keeps the old cone acquisition.
+    // v51: strong aimbot inside melee reach (<= 3 blocks), with forward-cone
+    // acquisition instead of crosshair-only. Logs from v49 showed that far
+    // (>3) autonomous turns and manual hits during an unsynced turn were the
+    // ban vectors; those guards stay. Near-range acquisition is capped to a
+    // forward cone so the camera still aims itself, but never turns to an
+    // actor behind or far off-screen.
     Aabb crossBox{};
     float crossIn = 0.0f;
     float crossOut = 0.0f;
@@ -1783,7 +1755,9 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
                             actor == current.actor;
     const bool manualFocusActor = manualFocusFresh && actor == manualActor;
     const float farT = farRangeT(distance);
-    if (settings.antiCheatMode) {
+    if (settings.antiCheatMode && farActor) {
+      // More than vanilla reach: no free acquisition or hold. The attack
+      // cannot land there anyway and server rotation checks see the turn.
       if (!onCrosshair) continue;
     } else if (manualFocusActor) {
       const float manualCone =
@@ -1791,8 +1765,18 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
                    : std::min(std::max(assistFov, 80.0f), 80.0f);
       if (angular > manualCone) continue;
     } else if (keepLocked) {
-      const float holdCone = std::min(assistFov, 80.0f - 60.0f * farT);
+      const float holdCone =
+          settings.antiCheatMode
+              ? std::min(assistFov, 25.0f)
+              : std::min(assistFov, 80.0f - 60.0f * farT);
       if (angular > holdCone) continue;
+    } else if (settings.antiCheatMode) {
+      // Near range: aimbot acquisition in a forward cone. In combat allow a
+      // moderate cone; idle is tighter so it does not turn to an unrelated
+      // player. Non-anti-cheat mode keeps the full assistFov cone.
+      const float acquireCone = inCombat ? 20.0f : 10.0f;
+      if (assistFov < 359.5f && angular > assistFov) continue;
+      if (angular > acquireCone) continue;
     } else if (farActor) {
       const float farAcquire = 28.0f - 14.0f * farT;
       if (angular > std::min(assistFov, farAcquire)) continue;
@@ -1889,17 +1873,20 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
         // A 360-degree melee lock turned the camera to an actor behind the
         // player and ignored whoever was actually under the crosshair; a
         // 180-degree snap is also the clearest server rotation marker.
-        const bool antiCrosshair = settings.antiCheatMode;
+        const bool farAntiCheat =
+            settings.antiCheatMode && lockDist > kVanillaAttackReach;
         const float lockCone =
-            antiCrosshair
+            farAntiCheat
                 ? std::min(assistFov, 6.0f)
-                : std::min(assistFov,
-                           80.0f - 60.0f * farRangeT(lockDist));
-        // The hard lock must follow the same crosshair policy as the
-        // candidate loop, otherwise it would re-lock an actor that just left
-        // the crosshair and keep rotating after it.
+                : (settings.antiCheatMode
+                       ? std::min(assistFov, 25.0f)
+                       : std::min(assistFov,
+                                  80.0f - 60.0f * farRangeT(lockDist)));
+        // Far hard lock follows the crosshair-only policy of the candidate
+        // loop. Near range keeps a forward cone so the aimbot can hold a
+        // nearby target without turning around.
         bool crosshairHit = true;
-        if (antiCrosshair) {
+        if (farAntiCheat) {
           Aabb lockBox{};
           float lockIn = 0.0f;
           float lockOut = 0.0f;
@@ -2263,8 +2250,7 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
     m_target = current;
     m_target.valid = true;
     m_targetGrace = graceDraw;
-  } else if (!settings.antiCheatMode && m_target.valid &&
-             m_targetGrace > 0) {
+  } else if (m_target.valid && m_targetGrace > 0) {
     // Актёр мог выпасть из nearby-списка на кадр при проходе рядом/сзади.
     // Держим последнюю цель ещё несколько кадров, но только пока она
     // реально в пределах настроенной дистанции и видима.
