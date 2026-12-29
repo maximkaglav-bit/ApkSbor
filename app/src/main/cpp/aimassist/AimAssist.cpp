@@ -1113,6 +1113,34 @@ void AimAssist::updateVisual(float dt) {
     const float leadCap = clampf(m_sessLeadClamp, 0.055f, 0.19f) * leadFar;
     goalPoint.y += clampf(m_pointVy * leadT, -leadCap, leadCap);
   }
+  if (settings.antiCheatMode) {
+    // If the crosshair is already inside the hitbox but the configured bone
+    // point is far from it (v49 log: angle=7.86 while the ray hit the box),
+    // aim at the ray hit instead of snapping to another body part. Server
+    // rotation models read that snap as aimbot; a human does not jump from
+    // legs to chest while already touching the target.
+    Aabb aimBox{};
+    ViewAngles aimView{};
+    float aimIn = 0.0f;
+    float aimOut = 0.0f;
+    if (m_bridge.getViewAngles(player, aimView) &&
+        m_bridge.getActorBounds(m_target.actor, aimBox)) {
+      const Vec3 aimDir = directionFromAngles(aimView);
+      if (rayBoxInterval(m_eye, aimDir, aimBox, aimIn, aimOut) &&
+          aimOut > 0.0f) {
+        const Angles goalAngles = calculateAnglesToPoint(goalPoint);
+        const float dy = shortestDelta(aimView.yaw, goalAngles.yaw);
+        const float dp = goalAngles.pitch - aimView.pitch;
+        if (std::sqrt(dy * dy + dp * dp) > 3.0f) {
+          const float t =
+              clampf((std::max(aimIn, 0.0f) + std::max(aimOut, 0.0f)) * 0.5f,
+                     0.05f, 32.0f);
+          goalPoint = {m_eye.x + aimDir.x * t, m_eye.y + aimDir.y * t,
+                       m_eye.z + aimDir.z * t};
+        }
+      }
+    }
+  }
   m_target.point = goalPoint;
   const Angles latest = calculateAnglesToPoint(m_target.point);
   m_target.yaw = latest.yaw;
@@ -1508,6 +1536,7 @@ void AimAssist::updateVisual(float dt) {
     // Только applyTurnDelta. Никаких записей rotation-компонента в кадре:
     // именно они давали feedback-петлю и дрожание камеры.
     m_bridge.applyTurnDelta(player, -stepPitch, stepYaw);
+    m_lastAutoRotateMs.store(nowMs(), std::memory_order_release);
   }
   m_lastStepYaw = stepYaw;
   m_lastStepPitch = stepPitch;
@@ -1736,12 +1765,12 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
 
     if (distance > settings.range) continue;
 
-    // v49: at more than vanilla attack reach, the assist must not acquire or
-    // pull toward an actor on its own. That long-range rotation is exactly
-    // what a server rotation/ML check sees, because no melee attack can match
-    // it. Under the anti-cheat profile a far actor is assisted only while the
-    // live crosshair ray is already on its hitbox (or was just clicked), with
-    // a tiny forward hold cone. Near range (<= 3) keeps the v38 behavior.
+    // v50: even at 3 blocks the server sees autonomous rotation if the
+    // assist chooses a target the player is not aiming at. Logs from v49
+    // showed reason=select at 16-21 degrees while aimRange=3. Under the
+    // anti-cheat profile assist is now crosshair-only at every distance: the
+    // live ray must already intersect the actor's hitbox. Non-anti-cheat mode
+    // keeps the old cone acquisition.
     Aabb crossBox{};
     float crossIn = 0.0f;
     float crossOut = 0.0f;
@@ -1754,18 +1783,13 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
                             actor == current.actor;
     const bool manualFocusActor = manualFocusFresh && actor == manualActor;
     const float farT = farRangeT(distance);
-    if (manualFocusActor) {
-      // The actor the player just hit is the target even if the idle
-      // attention cone narrowed, but never beyond a small forward cone.
+    if (settings.antiCheatMode) {
+      if (!onCrosshair) continue;
+    } else if (manualFocusActor) {
       const float manualCone =
           farActor ? 6.0f
                    : std::min(std::max(assistFov, 80.0f), 80.0f);
       if (angular > manualCone) continue;
-    } else if (settings.antiCheatMode && farActor) {
-      // Strict far policy: no free acquisition and no automatic hold. The
-      // ray must already be on the hitbox; if the player looks away or the
-      // target moves off the crosshair, the assist lets go immediately.
-      if (!onCrosshair) continue;
     } else if (keepLocked) {
       const float holdCone = std::min(assistFov, 80.0f - 60.0f * farT);
       if (angular > holdCone) continue;
@@ -1865,22 +1889,21 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
         // A 360-degree melee lock turned the camera to an actor behind the
         // player and ignored whoever was actually under the crosshair; a
         // 180-degree snap is also the clearest server rotation marker.
-        const bool farAntiCheat =
-            settings.antiCheatMode && lockDist > kVanillaAttackReach;
+        const bool antiCrosshair = settings.antiCheatMode;
         const float lockCone =
-            farAntiCheat
+            antiCrosshair
                 ? std::min(assistFov, 6.0f)
                 : std::min(assistFov,
                            80.0f - 60.0f * farRangeT(lockDist));
-        // The hard lock must follow the same far policy as the candidate
-        // loop, otherwise it would re-lock an actor that just left the
-        // crosshair and keep rotating after it.
-        bool farCrosshairHit = true;
-        if (farAntiCheat) {
+        // The hard lock must follow the same crosshair policy as the
+        // candidate loop, otherwise it would re-lock an actor that just left
+        // the crosshair and keep rotating after it.
+        bool crosshairHit = true;
+        if (antiCrosshair) {
           Aabb lockBox{};
           float lockIn = 0.0f;
           float lockOut = 0.0f;
-          farCrosshairHit =
+          crosshairHit =
               m_bridge.getActorBounds(m_target.actor, lockBox) &&
               rayBoxInterval(eye, crossDir, lockBox, lockIn, lockOut) &&
               lockOut > 0.0f;
@@ -1889,7 +1912,7 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
             (focusTarget.valid && focusTarget.actor != m_target.actor)) {
           lockBroken = true;
         }
-        if (lockAng <= lockCone && farCrosshairHit && !lockBroken) {
+        if (lockAng <= lockCone && crosshairHit && !lockBroken) {
         Target locked{};
         locked.actor = m_target.actor;
         locked.point = lockPoint;
@@ -2240,7 +2263,8 @@ void AimAssist::findTargetInternal(void *player, const Settings &settings,
     m_target = current;
     m_target.valid = true;
     m_targetGrace = graceDraw;
-  } else if (m_target.valid && m_targetGrace > 0) {
+  } else if (!settings.antiCheatMode && m_target.valid &&
+             m_targetGrace > 0) {
     // Актёр мог выпасть из nearby-списка на кадр при проходе рядом/сзади.
     // Держим последнюю цель ещё несколько кадров, но только пока она
     // реально в пределах настроенной дистанции и видима.
@@ -4211,6 +4235,33 @@ bool AimAssist::allowManualAttack(void *actor) {
     }
     return false;
   }
+  const int64_t now = nowMs();
+  const int64_t autoAt =
+      m_lastAutoRotateMs.load(std::memory_order_acquire);
+  if (autoAt != 0 && now >= autoAt && now - autoAt <= 150) {
+    ViewAngles view{};
+    if (m_bridge.getViewAngles(player, view)) {
+      // The click was preceded by an automatic rotation in this frame or in
+      // the previous server tick. The server validates the hit against the
+      // last committed PlayerAuthInput rotation; if the outgoing packet is
+      // stale or the current view differs from it, cancel the click instead
+      // of producing an attack/rotation desync.
+      if (!triggerAuthViewValid(box, eye, view, now, settings, nullptr,
+                                nullptr, nullptr)) {
+        static uint64_t s_authBlockLog = 0;
+        if ((++s_authBlockLog % 8) == 1) {
+          const int64_t sentAt =
+              m_kaSentAt.load(std::memory_order_relaxed);
+          aimbot::diagLog(
+              kTag,
+              "manual attack blocked: auth-sync actor=%p sentAge=%lld",
+              actor,
+              static_cast<long long>(sentAt != 0 ? now - sentAt : -1));
+        }
+        return false;
+      }
+    }
+  }
   static uint64_t s_allowLog = 0;
   if ((++s_allowLog % 8) == 1) {
     aimbot::diagLog(kTag,
@@ -4236,7 +4287,10 @@ void AimAssist::noteManualAttack(void *actor) {
   m_manualActor.store(actor, std::memory_order_release);
   m_manualAttackMs.store(now, std::memory_order_release);
   m_lastCombatMs = now;
-  m_manualHoldUntilMs = now + triggerRandomInt(85, 180);
+  // v50: no 85-180 ms camera freeze after every click. That pause was a
+  // regular behavioral marker and is unnecessary once the attack is gated
+  // on a fresh committed rotation in allowManualAttack().
+  m_manualHoldUntilMs = 0;
   // Cancel a queued module hit and keep the trigger/killaura off the manual
   // swing's damage-immunity window: two attack transactions around one
   // click are the classic "double hit / attack rate" anticheat marker.
@@ -4253,9 +4307,8 @@ void AimAssist::noteManualAttack(void *actor) {
   static uint64_t s_manualLog = 0;
   if ((++s_manualLog % 4) == 1) {
     aimbot::diagLog(kTag,
-                    "manual attack detected; holding aim/attack %lldms "
+                    "manual attack detected; sync guard on "
                     "(lastModule=%lldms)",
-                    static_cast<long long>(m_manualHoldUntilMs - now),
                     static_cast<long long>(m_lastModuleAttackMs != 0
                                                ? now - m_lastModuleAttackMs
                                                : -1));
@@ -5886,6 +5939,7 @@ void AimAssist::applySmoothRotationInternal(float targetYaw, float targetPitch,
                       std::fabs(stepPitch) > 0.00005f)) {
       m_bridge.applyTurnDelta(rawPlayer, -stepPitch, stepYaw);
       m_fastAimTurnApplied = true;
+      m_lastAutoRotateMs.store(corrNow, std::memory_order_release);
     }
     return;
   }
