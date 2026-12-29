@@ -450,6 +450,7 @@ bool hasServerStack(const void *stack);
 int stackCount(const void *stack);
 bool openHiddenInventory(void *player, uintptr_t base, void *sender);
 bool closeHiddenInventory(uintptr_t base, void *sender, uint8_t container);
+void diagLogSceneStack(uintptr_t base);
 void notifyOffhand(void *player);
 bool snapshotFreshForTask(const PendingSwap &task);
 void advanceHiddenSession();
@@ -2530,6 +2531,7 @@ bool suppressIncomingOpen(void *packet) {
           // and closed by the native manager around the swap; the next update
           // tick submits through the native builder.
           diagLog(kTag, "native screen open delivered");
+          diagLogSceneStack(g_session.base);
           return false;
         }
         // If the required fresh snapshot already arrived (possibly before this
@@ -3454,14 +3456,14 @@ bool resolveScanLocked(PendingSwap &task) {
 
 bool beginPendingRetryLocked(const char *reason) {
   auto &task = g_pending;
-  if (!task.active || !task.packetOnly || task.cancelled || task.timedOut ||
+  if (!task.active || task.cancelled || task.timedOut ||
       task.retries >= kMaxSwapRetries || !g_session.open) {
     return false;
   }
   const int64_t now = nowMs();
   const int32_t oldRequest = task.request;
   const uint64_t sentSnapshotSeq = task.submittedSnapshotSeq;
-  if (task.submitted) retireRequest(oldRequest, now);
+  if (task.submitted && task.packetOnly) retireRequest(oldRequest, now);
   ++task.retries;
   task.request = allocateRequestId();
   diagLog(kTag,
@@ -3538,9 +3540,8 @@ void finishPendingLocked(const char *reason) {
                  task.secondResult.count == expectedSecond;
     }
   }
-  if (!accepted && task.packetOnly && task.response > 0 &&
-      task.response != 255 && !task.cancelled && !timedOut &&
-      g_session.open) {
+  if (!accepted && task.response > 0 && task.response != 255 &&
+      !task.cancelled && !timedOut && g_session.open) {
     // A rejection means at least one stack id was stale. Retire this request
     // id, allocate a fresh one, and rebuild from a snapshot newer than the one
     // we sent. A server that sends no snapshot falls back after a short settle
@@ -3736,6 +3737,66 @@ bool snapshotFreshForTask(const PendingSwap &task) {
          (!destOccupied || slotFresh(task.sourceSlot));
 }
 
+void diagLogSceneStack(uintptr_t base) {
+  void *client = ClientBridge::instance().getClientInstance();
+  if (!client || !base) return;
+  const uintptr_t stackVtable = base + 0x138C6EF0;
+  auto inspect = [&](uintptr_t holderOffset, const char *label) {
+    uintptr_t holder = 0;
+    if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(client) +
+                               holderOffset,
+                           holder) ||
+        !aimbot::mem::isPlausiblePointer(holder)) {
+      diagLog(kTag, "scene %s holder@%llx invalid", label,
+              static_cast<unsigned long long>(holderOffset));
+      return;
+    }
+    uintptr_t object = 0;
+    uintptr_t owner = 0;
+    uintptr_t vtable = 0;
+    if (!aimbot::mem::read(holder + 8, object) ||
+        !aimbot::mem::read(holder + 0x10, owner) || !object ||
+        !aimbot::mem::read(object, vtable)) {
+      diagLog(kTag, "scene %s holder=%p unreadable", label,
+              reinterpret_cast<void *>(holder));
+      return;
+    }
+    int32_t visible = -1;
+    uintptr_t begin = 0;
+    uintptr_t end = 0;
+    aimbot::mem::read(object + 0x88, visible);
+    aimbot::mem::read(object + 0x18, begin);
+    aimbot::mem::read(object + 0x20, end);
+    diagLog(kTag,
+            "scene %s holder=%p obj=%p vt=%p match=%d visible=%d vec=%p..%p",
+            label, reinterpret_cast<void *>(holder),
+            reinterpret_cast<void *>(object), reinterpret_cast<void *>(vtable),
+            vtable == stackVtable ? 1 : 0, visible,
+            reinterpret_cast<void *>(begin), reinterpret_cast<void *>(end));
+    if (vtable != stackVtable || !aimbot::mem::isPlausiblePointer(begin) ||
+        end <= begin) {
+      return;
+    }
+    const uintptr_t bytes = end - begin;
+    const int64_t slots = static_cast<int64_t>(bytes / 0x20);
+    const int limit = slots < 8 ? static_cast<int>(slots) : 8;
+    for (int i = 0; i < limit; ++i) {
+      uintptr_t scene = 0;
+      uintptr_t sceneVt = 0;
+      if (!aimbot::mem::read(begin + static_cast<uintptr_t>(i) * 0x20 + 8,
+                             scene) ||
+          !scene || !aimbot::mem::read(scene, sceneVt)) {
+        continue;
+      }
+      diagLog(kTag, "scene %s slot=%d ptr=%p vt=%p", label, i,
+              reinterpret_cast<void *>(scene),
+              reinterpret_cast<void *>(sceneVt));
+    }
+  };
+  inspect(0x5D8, "main");
+  inspect(0x1A0, "alt");
+}
+
 void advanceHiddenSession() {
   std::lock_guard<std::recursive_mutex> lock(g_mutex);
   const int64_t now = nowMs();
@@ -3823,6 +3884,24 @@ void advanceHiddenSession() {
       task.response = 255;
       finishPendingLocked("native open timeout");
       return;
+    }
+    if (!snapshotFreshForTask(task)) {
+      const int64_t settleAt =
+          task.settleSince > 0 ? task.settleSince : task.started;
+      if (now - settleAt < kOpenSettleMs) return;
+      const uint64_t baseSeq =
+          std::max(g_session.openSnapshotSeq, task.freshBaseSeq);
+      diagLog(kTag,
+              "native snapshot settle fallback after %lldms retry=%d "
+              "invSlotFresh=%d offhandFresh=%d",
+              static_cast<long long>(now - settleAt), task.retries,
+              task.sourceSlot >= 0 &&
+                      task.sourceSlot <
+                          static_cast<int>(g_invSlotSnapshotSeq.size()) &&
+                      g_invSlotSnapshotSeq[task.sourceSlot] > baseSeq
+                  ? 1
+                  : 0,
+              g_offhandSnapshotSeq > baseSeq ? 1 : 0);
     }
     void *first = task.kind == Pending::On
                       ? itemAt(task.inventory, task.sourceSlot)
