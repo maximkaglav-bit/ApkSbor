@@ -209,6 +209,7 @@ struct InventorySession {
   void *sender = nullptr;
   uintptr_t base = 0;
   bool open = false;
+  bool visibleScreen = false;
   bool acknowledged = false;
   bool closeAckPending = false;
   uint8_t openContainer = 0;
@@ -351,6 +352,10 @@ void armSprintHoldLocked(void *player) {
 // sprint normally; no synthetic movement packet or speed change is sent.
 void restoreSprintHoldLocked(const char *stage) {
   if (!g_sprintHold.armed) return;
+  // While the native inventory screen is visible, forcing sprint would make
+  // the player walk with the GUI open. The hold is restored after the screen
+  // is closed, not on open/response packets.
+  if (g_session.visibleScreen) return;
   const int64_t now = nowMs();
   const bool active = g_pending.active || g_session.open ||
                       g_session.closeAckPending;
@@ -2407,14 +2412,28 @@ void releaseSessionLocked() {
   if (!g_session.open) return;
   restoreSprintHoldLocked("hidden close");
   const bool acknowledged = g_session.acknowledged;
+  const bool visible = g_session.visibleScreen;
   void *sender = g_session.sender;
   const uintptr_t base = g_session.base;
   const int64_t now = nowMs();
   g_session.open = false;
+  g_session.visibleScreen = false;
   g_session.acknowledged = false;
   g_session.closeAckPending = false;
   g_session.openContainer = 0;
   g_session.hasOpenContainer = false;
+  if (visible) {
+    // The native ItemStackNetManager opened this screen and received its
+    // response. Let the native ContainerClose reply reach it as well, so the
+    // screen closes and releases its pending request normally instead of
+    // leaving the offhand slot locked by a swallowed reply.
+    g_session.lateUntil = 0;
+    g_session.lateRecloses = 0;
+    g_session.closeGuardUntil = 0;
+    if (sender && base) closeHiddenInventory(base, sender, 0);
+    g_session = InventorySession{};
+    return;
+  }
   // An acknowledged hidden open has already been consumed and cannot arrive
   // late. Installing a post-close guard in that case swallowed the user's own
   // next ContainerOpen (container 0) and made the real inventory unopenable.
@@ -2504,6 +2523,15 @@ bool suppressIncomingOpen(void *packet) {
                                            : 0),
                 static_cast<unsigned long long>(g_snapshotSequence -
                                                 g_session.openSnapshotSeq));
+        if (g_session.visibleScreen) {
+          // Native path: the game's own screen must be created, otherwise the
+          // ItemStackNetManager builder has no container to attach to and the
+          // request lifecycle leaks into the offhand slot. The UI is opened
+          // and closed by the native manager around the swap; the next update
+          // tick submits through the native builder.
+          diagLog(kTag, "native screen open delivered");
+          return false;
+        }
         // If the required fresh snapshot already arrived (possibly before this
         // ack) and the callback is on the game thread, try to send right now.
         if (g_gameThread != std::thread::id{} &&
@@ -2560,6 +2588,18 @@ bool suppressIncomingClose(void *packet) {
   aimbot::mem::read(reinterpret_cast<uintptr_t>(bytes) + 0x2e, serverInitiated);
   const int64_t now = nowMs();
   const bool manual = now < g_manualOpenUntil;
+  if (!manual && g_session.open && g_session.visibleScreen) {
+    g_session.open = false;
+    g_session.acknowledged = false;
+    g_session.hasOpenContainer = false;
+    if (g_pending.active && g_pending.ownsScreen) {
+      g_pending.ownsScreen = false;
+      if (!g_pending.submitted) g_pending.response = 255;
+    }
+    diagLog(kTag, "native screen close delivered server=%u",
+            static_cast<unsigned>(serverInitiated));
+    return false;
+  }
   const uint8_t wantContainer =
       g_session.hasOpenContainer ? g_session.openContainer : 0;
   if (!manual && container == wantContainer && serverInitiated == 0 &&
@@ -2752,6 +2792,7 @@ bool suppressIncomingResponse(void *packet) {
   const int64_t now = nowMs();
   const bool haveCurrent = g_pending.active && g_pending.submitted &&
                            g_pending.request != 0;
+  const bool nativeTask = g_pending.active && !g_pending.packetOnly;
   // Validate every entry before touching packet state or inventory caches.
   for (uintptr_t entry = begin; entry < end; entry += 0x30) {
     unsigned char data[0x30]{};
@@ -2784,9 +2825,15 @@ bool suppressIncomingResponse(void *packet) {
       std::memcpy(data + 0x10, &nativeOriginal, sizeof(nativeOriginal));
     }
     const int32_t request = nativePatched ? nativeOriginal : wireRequest;
-    const bool current = !nativePatched && haveCurrent &&
-                         request == g_pending.request;
-    const bool retired = !nativePatched && request != 0 &&
+    const bool pendingMatch = haveCurrent && request == g_pending.request;
+    if (nativeTask && !nativePatched && pendingMatch) {
+      // Native builder path: our request is owned by ItemStackNetManager.
+      // Parse the response for UI status, but always forward it untouched to
+      // the native manager so it can release the screen and stack ids.
+      applyResponseEntry(data, now);
+    }
+    const bool current = !nativeTask && !nativePatched && pendingMatch;
+    const bool retired = !nativeTask && !nativePatched && request != 0 &&
                          isRetired(request, now);
     if (current) {
       applyResponseEntry(data, now);
@@ -2842,6 +2889,36 @@ bool suppressIncomingResponse(void *packet) {
 bool submitPendingRequestLocked() {
   if (!g_pending.active || g_pending.submitted) return false;
   auto &task = g_pending;
+
+  if (!task.packetOnly) {
+    // The ContainerOpen reply refreshed the server-side stacks. Use those
+    // net ids before handing the action to the native builder; the values
+    // captured before opening are one server round-trip old.
+    const bool validSlot =
+        task.sourceSlot >= 0 &&
+        task.sourceSlot < static_cast<int>(g_serverInv.size());
+    if (task.kind == Pending::On) {
+      if (validSlot && g_serverInv[task.sourceSlot].present &&
+          g_serverInv[task.sourceSlot].netId > 0) {
+        task.firstNet = g_serverInv[task.sourceSlot].netId;
+        task.firstCount = g_serverInv[task.sourceSlot].count;
+      }
+      if (g_serverOffhand.present && g_serverOffhand.netId > 0) {
+        task.secondNet = g_serverOffhand.netId;
+        task.secondCount = g_serverOffhand.count;
+      }
+    } else {
+      if (g_serverOffhand.present && g_serverOffhand.netId > 0) {
+        task.firstNet = g_serverOffhand.netId;
+        task.firstCount = g_serverOffhand.count;
+      }
+      if (validSlot && g_serverInv[task.sourceSlot].present &&
+          g_serverInv[task.sourceSlot].netId > 0) {
+        task.secondNet = g_serverInv[task.sourceSlot].netId;
+        task.secondCount = g_serverInv[task.sourceSlot].count;
+      }
+    }
+  }
 
   // The hidden inventory open makes the server resend its container snapshot
   // with fresh stack net ids. A request built from the ids captured before
@@ -2976,10 +3053,74 @@ bool submitPendingRequestLocked() {
     std::memcpy(dst.netId.bytes, &secondId, sizeof(secondId));
   }
 
-  // Manual wire request, identical to the userscript PacketSwap. The native
-  // builder ties the request to an ItemStackNetManager screen; because the
-  // hidden ContainerOpen is swallowed, that pending request could never be
-  // released and blocked manual removal of the offhand item.
+  if (!task.packetOnly) {
+    // Native path: ItemStackNetManagerClient builds, stamps and flushes the
+    // request. Its real screen is open, so the response releases the pending
+    // container normally and no hand-built ItemStackRequest goes on the wire.
+    void *client = ClientBridge::instance().getClientInstance();
+    const uintptr_t builderVtable = g_session.base + kRequestBuilderVtable;
+    void *builder = nullptr;
+    uintptr_t manager = 0;
+    if (readPointer(reinterpret_cast<uintptr_t>(task.player) + 0xAB8,
+                    manager) &&
+        manager) {
+      builder = findRequestBuilder(reinterpret_cast<void *>(manager),
+                                   builderVtable);
+      diagLog(kTag, "submit native: manager=%p builder=%p",
+              reinterpret_cast<void *>(manager), builder);
+    }
+    if (!builder) builder = findRequestBuilder(client, builderVtable);
+    if (!builder) builder = findRequestBuilder(task.player, builderVtable);
+    if (!builder) {
+      diagLog(kTag, "submit native: request builder not found player=%p",
+              task.player);
+      return false;
+    }
+    void *action = nullptr;
+    reinterpret_cast<MakeSwapActionFn>(g_session.base + kMakeSwapAction)(
+        &action, &src, &dst);
+    if (!action) {
+      diagLog(kTag, "submit native: action allocation failed");
+      return false;
+    }
+    auto *initRequest =
+        reinterpret_cast<InitRequestFn>(g_session.base + kInitRequest);
+    initRequest(builder, 1);
+    uintptr_t data = 0;
+    int32_t requestId = 0;
+    if (!aimbot::mem::read(reinterpret_cast<uintptr_t>(builder) + 0x60, data) ||
+        !aimbot::mem::isPlausiblePointer(data) ||
+        !aimbot::mem::read(data + 0x08, requestId) || requestId == 0) {
+      diagLog(kTag, "submit native: init failed builder=%p data=%p", builder,
+              reinterpret_cast<void *>(data));
+      return false;
+    }
+    task.request = requestId;
+    reinterpret_cast<AddRequestActionFn>(g_session.base + kAddRequestAction)(
+        builder, &action);
+    if (action) {
+      diagLog(kTag, "submit native: action rejected type=%u",
+              static_cast<unsigned>(
+                  static_cast<unsigned char *>(action)[0x58]));
+      return false;
+    }
+    task.submitted = true;
+    task.submittedAt = nowMs();
+    task.submittedSnapshotSeq = g_snapshotSequence;
+    diagLog(kTag,
+            "submit native: req=%d builder=%p first=%u/%u id=%d "
+            "second=%u/%u id=%d",
+            task.request, builder, firstContainer, task.firstRequestSlot,
+            firstId, secondContainer, task.secondRequestSlot, secondId);
+    reinterpret_cast<RequestLifecycleFn>(g_session.base + kTakeRequest)(
+        builder);
+    reinterpret_cast<RequestLifecycleFn>(g_session.base + kFlushRequests)(
+        builder);
+    return true;
+  }
+
+  // Fallback manual wire request (kept only for diagnostics; the active path
+  // above uses the native builder).
   if (!g_session.base || !g_session.sender || task.request == 0) {
     diagLog(kTag, "submit: invalid session base=%p sender=%p req=%d",
             reinterpret_cast<void *>(g_session.base), g_session.sender,
@@ -3368,7 +3509,9 @@ void finishPendingLocked(const char *reason) {
       g_session.sender = nullptr;
       g_session.base = 0;
     }
-    if (task.submitted) retireRequest(task.request, nowMs());
+    if (task.submitted && task.packetOnly) {
+      retireRequest(task.request, nowMs());
+    }
     g_pending = PendingSwap{};
     if (g_sprintHold.armed) {
       g_sprintHold.expiresAt = nowMs() + kSprintGuardMs;
@@ -3561,7 +3704,9 @@ void finishPendingLocked(const char *reason) {
     g_session.sender = nullptr;
     g_session.base = 0;
   }
-  if (task.submitted) retireRequest(task.request, nowMs());
+  if (task.submitted && task.packetOnly) {
+    retireRequest(task.request, nowMs());
+  }
   g_pending = PendingSwap{};
   if (g_sprintHold.armed) {
     g_sprintHold.expiresAt = nowMs() + kSprintGuardMs;
@@ -3670,15 +3815,14 @@ void advanceHiddenSession() {
         }
       }
     } else {
-    if (!task.openAcknowledged && !task.openFallbackUsed &&
-        now - task.started < kOpenAckTimeoutMs) {
+    if (!task.openAcknowledged) {
+      if (now - task.started < kOpenAckTimeoutMs) return;
+      // Without the native ContainerOpen the builder has no screen and its
+      // request would never be released; abort instead of leaking the offhand.
+      diagLog(kTag, "native open ack timeout, aborting builder");
+      task.response = 255;
+      finishPendingLocked("native open timeout");
       return;
-    }
-    if (!task.openAcknowledged && !task.openFallbackUsed) {
-      // Some servers never mirror the inventory ContainerOpen. The request is
-      // valid on its own, so try it once instead of failing the whole feature.
-      task.openFallbackUsed = true;
-      diagLog(kTag, "open ack timeout, submitting without ack");
     }
     void *first = task.kind == Pending::On
                       ? itemAt(task.inventory, task.sourceSlot)
@@ -3756,11 +3900,11 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
       nowMs() < g_session.lateUntil) {
     return false;
   }
-  // Direct ItemStackRequest swap, exactly like the userscript. Do not open a
-  // hidden container window: it left the client's offhand/inventory screen
-  // stuck and made the server reject the request.
-  const bool packetOnly = true;
-  diagLog(kTag, "begin: direct wire path");
+  // Native ItemStackNetManager path: open the real player inventory so the
+  // client-owned builder and response lifecycle stay consistent, then flush a
+  // normal SwapAction. The screen is visible only for this transaction.
+  const bool packetOnly = false;
+  diagLog(kTag, "begin: native builder path");
   void *first = nullptr;
   void *second = nullptr;
   if (inventory) {
@@ -3935,6 +4079,7 @@ bool beginPendingSwap(void *player, void *inventory, int inventorySlot,
   g_session.sender = sender;
   g_session.base = base;
   g_session.open = task.ownsScreen;
+  g_session.visibleScreen = task.ownsScreen && !packetOnly;
   g_session.acknowledged = false;
   g_session.closeAckPending = false;
   g_session.lateUntil = 0;
@@ -4106,66 +4251,11 @@ void noteNativeOutgoing(void *packet) {
   if (id == 0x93) {
     uintptr_t dataBegin = 0;
     aimbot::mem::read(reinterpret_cast<uintptr_t>(packet) + 0x30, dataBegin);
-    if (!dataBegin) return;
-    int32_t requestId = 0;
-    if (!aimbot::mem::read(dataBegin + 0x08, requestId) || requestId == 0) {
-      return;
-    }
-    std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    const int64_t now = nowMs();
-    for (auto it = g_patchedPacketIds.begin();
-         it != g_patchedPacketIds.end();) {
-      if (now - it->second.at > 30000) {
-        it = g_patchedPacketIds.erase(it);
-      } else {
-        ++it;
+    if (dataBegin) {
+      int32_t requestId = 0;
+      if (aimbot::mem::read(dataBegin + 0x08, requestId)) {
+        diagLog(kTag, "out93 id=%d", requestId);
       }
-    }
-    for (auto it = g_patchedNativeResponses.begin();
-         it != g_patchedNativeResponses.end();) {
-      if (it->second.expires <= now) {
-        it = g_patchedNativeResponses.erase(it);
-      } else {
-        ++it;
-      }
-    }
-    // send/sendTo/sendToServer all see the same packet object. The second
-    // hook pass must not treat the already rewritten id as a new collision.
-    auto seen = g_patchedPacketIds.find(dataBegin);
-    if (seen != g_patchedPacketIds.end() &&
-        seen->second.wire == requestId) {
-      return;
-    }
-    // A new login restarts the native sequence around -3. Detect that jump
-    // instead of treating it as a collision and pushing it further down.
-    if (g_lastWireRequest != -1 &&
-        requestId > g_lastWireRequest + 2) {
-      diagLog(kTag, "out93 session reset id=%d", requestId);
-      g_patchedNativeResponses.clear();
-      g_patchedPacketIds.clear();
-      g_lastWireRequest = requestId;
-      g_nextRequest = requestId - 2;
-      return;
-    }
-    if (g_lastWireRequest == -1) {
-      g_lastWireRequest = requestId;
-      g_nextRequest = requestId - 2;
-      diagLog(kTag, "out93 id=%d", requestId);
-      return;
-    }
-    if (requestId >= g_lastWireRequest) {
-      const int32_t wire = allocateRequestId();
-      if (!aimbot::mem::write(dataBegin + 0x08, &wire, sizeof(wire))) {
-        diagLog(kTag, "out93 id=%d patch write failed", requestId);
-        return;
-      }
-      g_patchedNativeResponses[wire] = {wire, requestId, now + 30000};
-      g_patchedPacketIds[dataBegin] = {wire, requestId, now};
-      diagLog(kTag, "out93 id=%d patched=%d", requestId, wire);
-    } else {
-      g_lastWireRequest = requestId;
-      g_nextRequest = requestId - 2;
-      diagLog(kTag, "out93 id=%d", requestId);
     }
     return;
   }
